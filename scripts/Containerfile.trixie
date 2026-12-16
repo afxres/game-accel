@@ -1,0 +1,11 @@
+# 构建容器: 与 node-a (Debian 13 trixie) 同 ABI.
+#
+# 目的不是隔离, 而是把 glibc/libstdc++/OpenSSL 的版本钉在目标机的发行版上:
+# 开发机是滚动发行版 (glibc 2.43 + GCC 16), 直接编出来的二进制可能引用 node-a 没有
+# 的符号. 只装构建依赖, 源码在运行时只读挂载.
+FROM docker.io/library/debian:trixie
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      cmake g++ make libssl-dev ca-certificates \
+ && rm -rf /var/lib/apt/lists/*

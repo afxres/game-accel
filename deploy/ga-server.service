@@ -1,0 +1,31 @@
+[Unit]
+Description=ga tunnel server (self-contained /opt/ga)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ga
+Group=ga
+WorkingDirectory=/opt/ga
+ExecStart=/opt/ga/run.sh
+# run.sh 结尾用 exec 把 PID 换成 ga, 所以 shell 的 trap 不会被触发;
+# 清理交给这个钩子: 主进程以任何方式退出 (正常 / 崩溃 / SIGKILL) 都会执行,
+# 顺序由 systemd 保证, 不依赖信号在父子进程间的竞态.
+ExecStopPost=/opt/ga/teardown.sh
+Restart=always
+RestartSec=2
+
+# run.sh 要装 nft/iptables 规则, 所以除 NET_RAW(raw socket) 外还要 NET_ADMIN.
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+NoNewPrivileges=true
+
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+# psk 与配置在目录内, run.sh 不需要写任何东西, 但保留目录可写以便换密钥.
+ReadWritePaths=/opt/ga
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,49 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include "crypto/handshake.h"
+#include "crypto/keys.h"
+#include "crypto/session.h"
+
+// 单测专用: 在内存里跑一遍握手, 拿到两端可用的 Session.
+//
+// 流程与 `fec_tools.cpp` 里的 make_session_pair 相同, 但刻意不引用它 —
+// 那份在匿名命名空间里, 属于 `ga` 的内部结构; 测试一旦依赖它, 改工具层就会
+// 连带改测试, 而这两者本该无关.
+namespace ga::test {
+
+inline bool make_session_pair(const crypto::Psk& psk,
+                              std::unique_ptr<crypto::Session>* a,
+                              std::unique_ptr<crypto::Session>* b) {
+  crypto::Handshake hi(crypto::Role::kInitiator, psk, 1);
+  crypto::Handshake hr(crypto::Role::kResponder, psk, 2);
+  std::vector<std::uint8_t> init;
+  std::vector<std::uint8_t> resp;
+  std::vector<std::uint8_t> fin;
+  std::vector<std::uint8_t> sink;
+  if (!hi.begin(&init)) {
+    return false;
+  }
+  if (hr.feed(init, &resp) != crypto::Step::kOk) {
+    return false;
+  }
+  if (hi.feed(resp, &fin) != crypto::Step::kOk) {
+    return false;
+  }
+  if (hr.feed(fin, &sink) != crypto::Step::kOk) {
+    return false;
+  }
+  if (!hi.done() || !hr.done()) {
+    return false;
+  }
+  *a = std::make_unique<crypto::Session>(crypto::Role::kInitiator, hi.keys());
+  *b = std::make_unique<crypto::Session>(crypto::Role::kResponder, hr.keys());
+  hi.wipe();
+  hr.wipe();
+  return true;
+}
+
+}  // namespace ga::test

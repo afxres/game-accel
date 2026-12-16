@@ -1,0 +1,271 @@
+#include "carrier/tcp_header.h"
+
+#include <array>
+#include <cstring>
+
+namespace ga::carrier {
+namespace {
+
+inline uint16_t get16(const uint8_t* p) {
+  return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+}
+
+inline uint32_t get32(const uint8_t* p) {
+  return (static_cast<uint32_t>(p[0]) << 24) |
+         (static_cast<uint32_t>(p[1]) << 16) |
+         (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+}
+
+inline void put16(uint8_t* p, uint16_t v) {
+  p[0] = static_cast<uint8_t>(v >> 8);
+  p[1] = static_cast<uint8_t>(v & 0xFF);
+}
+
+inline void put32(uint8_t* p, uint32_t v) {
+  p[0] = static_cast<uint8_t>(v >> 24);
+  p[1] = static_cast<uint8_t>((v >> 16) & 0xFF);
+  p[2] = static_cast<uint8_t>((v >> 8) & 0xFF);
+  p[3] = static_cast<uint8_t>(v & 0xFF);
+}
+
+// Pseudo header accumulator: src addr, dst addr, zero, protocol, TCP length.
+uint32_t pseudo_accum(const Endpoints& ep, size_t tcp_len) {
+  std::array<uint8_t, 12> ph{};
+  put32(ph.data(), ep.src_addr);
+  put32(ph.data() + 4, ep.dst_addr);
+  ph[8] = 0;
+  ph[9] = kProtoTcp;
+  put16(ph.data() + 10, static_cast<uint16_t>(tcp_len));
+  return checksum_accum(ph.data(), ph.size(), 0);
+}
+
+}  // namespace
+
+uint32_t checksum_accum(const uint8_t* data, size_t len, uint32_t sum) {
+  size_t i = 0;
+  for (; i + 1 < len; i += 2) {
+    sum += get16(data + i);
+    if (sum > 0xFFFF) {
+      sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+  }
+  if (i < len) {
+    sum += static_cast<uint32_t>(data[i]) << 8;
+    if (sum > 0xFFFF) {
+      sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+  }
+  return sum;
+}
+
+uint16_t checksum_finish(uint32_t sum) {
+  while (sum >> 16) {
+    sum = (sum & 0xFFFF) + (sum >> 16);
+  }
+  return static_cast<uint16_t>(~sum);
+}
+
+size_t build_syn_options(std::span<uint8_t> out, uint16_t mss, uint8_t scale,
+                         uint32_t ts_val, uint32_t ts_ecr) {
+  if (out.size() < kSynOptionsLen) {
+    return 0;
+  }
+  // 布局与主流 Linux 一致: MSS | SACK_PERM | TS | NOP | WS.
+  out[0] = kOptMss;
+  out[1] = 4;
+  put16(out.data() + 2, mss);
+  out[4] = kOptSackPerm;
+  out[5] = 2;
+  out[6] = kOptTimestamp;
+  out[7] = 10;
+  put32(out.data() + 8, ts_val);
+  put32(out.data() + 12, ts_ecr);
+  out[16] = kOptNop;
+  out[17] = kOptWindowScale;
+  out[18] = 3;
+  out[19] = scale;
+  return kSynOptionsLen;
+}
+
+size_t build_data_options(std::span<uint8_t> out, uint32_t ts_val,
+                          uint32_t ts_ecr) {
+  if (out.size() < kDataOptionsLen) {
+    return 0;
+  }
+  // TS 只有 10 字节, 补两个 NOP 才凑成 4 字节对齐的 12 字节.
+  out[0] = kOptTimestamp;
+  out[1] = 10;
+  put32(out.data() + 2, ts_val);
+  put32(out.data() + 6, ts_ecr);
+  out[10] = kOptNop;
+  out[11] = kOptNop;
+  return kDataOptionsLen;
+}
+
+size_t build_segment(std::span<uint8_t> out, const TcpSegment& seg) {
+  const size_t opt_len = seg.options.size();
+  // The data offset field cannot express an unaligned option block, so refuse
+  // it here rather than emit a header whose length disagrees with itself.
+  if ((opt_len % 4) != 0 || opt_len > 40) {
+    return 0;
+  }
+  const size_t tcp_hdr = kTcpHeaderLen + opt_len;
+  const size_t tcp_len = tcp_hdr + seg.payload.size();
+  const size_t total = kIpv4HeaderLen + tcp_len;
+  if (out.size() < total || tcp_len > 0xFFFF) {
+    return 0;
+  }
+
+  uint8_t* ip = out.data();
+  ip[0] = 0x45;  // version 4, IHL 5 (no options)
+  ip[1] = 0x00;  // DSCP/ECN
+  put16(ip + 2, static_cast<uint16_t>(total));
+  put16(ip + 4, 0x0000);  // id: meaningless without fragmentation
+  put16(ip + 6, 0x4000);  // DF: we never fragment, and DF makes PMTU
+                          // discovery failures audible instead of silent
+  ip[8] = 64;             // ttl
+  ip[9] = kProtoTcp;
+  put16(ip + 10, 0);  // checksum placeholder
+  put32(ip + 12, seg.ep.src_addr);
+  put32(ip + 16, seg.ep.dst_addr);
+  put16(ip + 10, checksum(ip, kIpv4HeaderLen));
+
+  uint8_t* tcp = out.data() + kIpv4HeaderLen;
+  put16(tcp + 0, seg.ep.src_port);
+  put16(tcp + 2, seg.ep.dst_port);
+  put32(tcp + 4, seg.seq);
+  put32(tcp + 8, seg.ack);
+  tcp[12] = static_cast<uint8_t>((tcp_hdr / 4) << 4);
+  tcp[13] = seg.flags;
+  put16(tcp + 14, seg.window);
+  put16(tcp + 16, 0);  // checksum placeholder
+  put16(tcp + 18, 0);  // urgent pointer
+  if (opt_len != 0) {
+    std::memcpy(tcp + kTcpHeaderLen, seg.options.data(), opt_len);
+  }
+  if (!seg.payload.empty()) {
+    std::memcpy(tcp + tcp_hdr, seg.payload.data(), seg.payload.size());
+  }
+
+  const uint32_t seed = pseudo_accum(seg.ep, tcp_len);
+  uint32_t acc = checksum_accum(tcp, tcp_hdr, seed);
+  if (!seg.payload.empty()) {
+    acc = checksum_accum(seg.payload.data(), seg.payload.size(), acc);
+  }
+  put16(tcp + 16, checksum_finish(acc));
+  return total;
+}
+
+bool parse_segment(std::span<const uint8_t> buf, ParsedSegment* out) {
+  if (buf.size() < kIpv4HeaderLen) {
+    return false;
+  }
+  const uint8_t* ip = buf.data();
+  if ((ip[0] >> 4) != 4) {
+    return false;
+  }
+  const size_t ihl = static_cast<size_t>(ip[0] & 0x0F) * 4;
+  if (ihl < kIpv4HeaderLen || buf.size() < ihl) {
+    return false;
+  }
+  if (ip[9] != kProtoTcp) {
+    return false;
+  }
+  const size_t total = get16(ip + 2);
+  // A GRO-coalesced read is longer than the IP total length of its first
+  // segment; that is legal and the caller decides what to do with the excess.
+  if (total < ihl || total > buf.size()) {
+    return false;
+  }
+  if (total < ihl + kTcpHeaderLen) {
+    return false;
+  }
+
+  const uint8_t* tcp = ip + ihl;
+  const size_t data_off = static_cast<size_t>(tcp[12] >> 4) * 4;
+  if (data_off < kTcpHeaderLen || ihl + data_off > total) {
+    return false;
+  }
+  const size_t tcp_len = total - ihl;
+
+  out->ep.src_addr = get32(ip + 12);
+  out->ep.dst_addr = get32(ip + 16);
+  out->ep.src_port = get16(tcp + 0);
+  out->ep.dst_port = get16(tcp + 2);
+  out->seq = get32(tcp + 4);
+  out->ack = get32(tcp + 8);
+  out->flags = tcp[13];
+  out->window = get16(tcp + 14);
+  out->payload = buf.subspan(ihl + data_off, total - ihl - data_off);
+  out->ip_total_len = total;
+  out->ip_checksum_ok = checksum(ip, ihl) == 0;
+
+  // Walk the option block. Unknown kinds are skipped by their length field, so
+  // a peer that adds an option we do not model still parses cleanly -- the
+  // handshake then simply proceeds without that negotiation.
+  out->opt_mss = 0;
+  out->opt_window_scale = 0;
+  out->opt_has_mss = false;
+  out->opt_has_window_scale = false;
+  if (data_off > kTcpHeaderLen) {
+    const uint8_t* opt = tcp + kTcpHeaderLen;
+    size_t left = data_off - kTcpHeaderLen;
+    while (left > 0) {
+      const uint8_t kind = opt[0];
+      if (kind == 0) {  // end of option list
+        break;
+      }
+      if (kind == kOptNop) {
+        ++opt;
+        --left;
+        continue;
+      }
+      if (left < 2) {
+        break;
+      }
+      const uint8_t olen = opt[1];
+      if (olen < 2 || olen > left) {
+        break;  // malformed option block: stop, keep what we already have
+      }
+      if (kind == kOptMss && olen == 4) {
+        out->opt_mss = get16(opt + 2);
+        out->opt_has_mss = true;
+      } else if (kind == kOptWindowScale && olen == 3) {
+        out->opt_window_scale = opt[2];
+        out->opt_has_window_scale = true;
+      } else if (kind == kOptTimestamp && olen == 10) {
+        out->opt_ts_val = get32(opt + 2);
+        out->opt_has_ts = true;
+      }
+      opt += olen;
+      left -= olen;
+    }
+  }
+
+  // Verify by continuing the same accumulation the sender used, now including
+  // the checksum field: a correct packet folds to 0xFFFF, i.e. finishes to 0.
+  uint32_t acc = pseudo_accum(out->ep, tcp_len);
+  acc = checksum_accum(tcp, tcp_len, acc);
+  out->tcp_checksum_ok = checksum_finish(acc) == 0;
+  return true;
+}
+
+uint32_t generate_isn(const Endpoints& ep, uint64_t secret, uint64_t epoch_ns) {
+  // FNV-1a over the four-tuple, keyed with the secret, then whitened with the
+  // time bucket so that repeated connects do not reuse an ISN.
+  uint64_t h = 0xCBF29CE484222325ULL ^ secret;
+  const auto mix = [&h](uint64_t v) {
+    for (int i = 0; i < 8; ++i) {
+      h ^= (v >> (i * 8)) & 0xFF;
+      h *= 0x100000001B3ULL;
+    }
+  };
+  mix(ep.src_addr);
+  mix(ep.dst_addr);
+  mix((static_cast<uint64_t>(ep.src_port) << 16) | ep.dst_port);
+  mix(secret >> 32);
+  mix(epoch_ns / 4000000ULL);  // 4 ms bucket
+  return static_cast<uint32_t>(h ^ (h >> 32));
+}
+
+}  // namespace ga::carrier

@@ -1,0 +1,665 @@
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include "crypto/session.h"
+#include "doctest.h"
+#include "support/handshake.h"
+#include "wire/block_link.h"
+
+// 发送侧的反馈对账与配置夹取.
+//
+// 反馈对账是"唯一的丢包信息来源", 它算错时不会报错: 只会让控制环把倍率推到
+// 一个错误的值上. 配置夹取更安静 — 夹住是对的, 但夹了不留痕迹就等于参数
+// 错了一直没人知道.
+
+using ga::wire::BlockConfig;
+using ga::wire::BlockSender;
+using ga::wire::Feedback;
+
+namespace {
+
+struct Fixture {
+  std::unique_ptr<ga::crypto::Session> tx;
+  std::unique_ptr<ga::crypto::Session> rx;
+  bool ready = false;
+
+  Fixture() {
+    ga::crypto::Psk psk{};
+    ready = ga::test::make_session_pair(psk, &tx, &rx);
+  }
+};
+
+BlockConfig base_cfg() {
+  BlockConfig cfg;
+  cfg.k = 6;
+  cfg.m = 0;
+  return cfg;
+}
+
+// 基线样本: 对端结算了 100 块, 600 片, 其中 60 片缺失 (10% 擦除).
+Feedback baseline() {
+  Feedback fb;
+  fb.blocks = 100;
+  fb.shards_expected = 600;
+  fb.shards_erased = 60;
+  return fb;
+}
+
+}  // namespace
+
+TEST_SUITE("block_link") {
+  TEST_CASE("首份反馈只建基线, 不算擦除率") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockSender snd(f.tx.get(), base_cfg());
+    snd.on_feedback(baseline(), 0);
+    CHECK(snd.stats().fb_received == 1);
+    CHECK(snd.stats().fb_applied == 0);
+    CHECK(snd.stats().fb_stale == 0);
+    // 把对端开机以来的历史当成"这一瞬间"会立刻把估计值推到 10%, 所以这里必须是
+    // 0.
+    CHECK(snd.snapshot(0).pre_fec_loss == doctest::Approx(0.0));
+    CHECK(snd.parity() == 0);
+  }
+
+  TEST_CASE("反馈块计数倒退 → fb_stale 自增且决策不动") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockSender snd(f.tx.get(), base_cfg());
+    snd.on_feedback(baseline(), 0);
+    Feedback older = baseline();
+    older.blocks = 90;  // 重排 / 重放 / 对端重启后的旧包
+    snd.on_feedback(older, 0);
+    CHECK(snd.stats().fb_stale == 1);
+    CHECK(snd.stats().fb_applied == 0);
+    CHECK(snd.parity() == 0);
+  }
+
+  TEST_CASE("累计量做差: 跳过的反馈不影响区间擦除率") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockSender snd(f.tx.get(), base_cfg());
+    snd.on_feedback(baseline(), 0);
+    // 100→300 块, 600→1800 片, 60→300 缺失: 区间擦除率 = 240/1200 = 20%.
+    // 中间那份反馈丢了不影响这个数, 这正是"累计计数器"的全部意义.
+    Feedback later = baseline();
+    later.blocks = 300;
+    later.shards_expected = 1800;
+    later.shards_erased = 300;
+    snd.on_feedback(later, 0);
+    CHECK(snd.stats().fb_applied == 1);
+    CHECK(snd.snapshot(0).pre_fec_loss == doctest::Approx(0.2));
+  }
+
+  TEST_CASE("对端擦除率上升 → parity 上调且 parity_changes 自增") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockSender snd(f.tx.get(), base_cfg());
+    snd.on_feedback(baseline(), 0);
+    // 15% 擦除: 二项式解 m=4, 被 50% 上限压到 3; 又低于 25% 停码阈值,
+    // 所以这一条走的是"加冗余", 不是"护栏".
+    Feedback lossy = baseline();
+    lossy.blocks = 200;
+    lossy.shards_expected = 1200;
+    lossy.shards_erased = 150;
+    snd.on_feedback(lossy, 0);
+    CHECK(snd.parity() == 3);
+    CHECK(snd.stats().parity_changes == 1);
+  }
+
+  TEST_CASE("反馈里没有新片 → fb_stale, 而不是当成 0% 擦除") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockSender snd(f.tx.get(), base_cfg());
+    snd.on_feedback(baseline(), 0);
+    snd.on_feedback(baseline(), 0);  // 同一份样本再发一次
+    CHECK(snd.stats().fb_stale == 1);
+    CHECK(snd.stats().fb_applied == 0);
+    CHECK(snd.parity() == 0);
+  }
+
+  TEST_CASE("反馈的游程差值进入 burst_ratio") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockSender snd(f.tx.get(), base_cfg());
+    snd.on_feedback(baseline(), 0);
+    Feedback bursty = baseline();
+    bursty.blocks = 200;
+    bursty.shards_expected = 1200;
+    bursty.shards_erased = 120;
+    // 区间内 10 条游程, 共 60 片: 平均游程 6 片, 远高于 10%
+    // 擦除的独立假设 1.1.
+    bursty.run_sum = 60;
+    bursty.run_count = 10;
+    snd.on_feedback(bursty, 0);
+    CHECK(snd.snapshot(0).burst_ratio > 1.8);
+  }
+
+  TEST_CASE("shard_min=0 夹到 1") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig cfg = base_cfg();
+    cfg.shard_min = 0;
+    BlockSender snd(f.tx.get(), cfg);
+    CHECK(snd.config().shard_min == 1);
+  }
+
+  TEST_CASE("shard_max 小于 shard_min 时夹到 shard_min") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig cfg = base_cfg();
+    cfg.shard_min = 100;
+    cfg.shard_max = 10;
+    BlockSender snd(f.tx.get(), cfg);
+    CHECK(snd.config().shard_max == 100);
+  }
+
+  TEST_CASE("shard_max 超线缆上限 → 夹到 kMaxShardBody 且计数") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig cfg = base_cfg();
+    cfg.shard_max = ga::wire::kMaxShardBody + 1;
+    BlockSender snd(f.tx.get(), cfg);
+    CHECK(snd.config().shard_max == ga::wire::kMaxShardBody);
+    // 夹住比丢包好, 但必须留痕: 参数错了一直隐形才是这个仓库最贵的 bug.
+    CHECK(snd.stats().shard_max_clamped == 1);
+  }
+
+  TEST_CASE("interleave=0 夹到 1, 超 8 夹到 8 (两端都夹)") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig zero = base_cfg();
+    zero.interleave = 0;
+    BlockSender a(f.tx.get(), zero);
+    CHECK(a.config().interleave == 1);
+
+    BlockConfig big = base_cfg();
+    big.interleave = 9;
+    BlockSender b(f.tx.get(), big);
+    CHECK(b.config().interleave == 8);
+  }
+
+  TEST_CASE("garbage datagram bumps rx_shards_malformed") {
+    Fixture f;
+    REQUIRE(f.ready);
+    ga::wire::BlockReceiver rx(f.rx.get(), base_cfg());
+    const std::array<std::uint8_t, 8> junk{};
+    CHECK_FALSE(rx.feed(junk, 0, nullptr, nullptr));
+    CHECK(rx.stats().rx_shards_malformed == 1);
+  }
+
+  TEST_CASE("a record frame on the shard path is counted as outer_bad") {
+    Fixture f;
+    REQUIRE(f.ready);
+    ga::wire::BlockReceiver rx(f.rx.get(), base_cfg());
+    const std::array<std::uint8_t, 8> payload{'x', 0, 0, 0, 0, 0, 0, 0};
+    std::vector<std::uint8_t> dg;
+    REQUIRE(f.tx->seal(payload, &dg));
+    // 结构上能拆开, kind 不对: 路径配错的典型形状. 只记 malformed 会让人
+    // 以为是坏包, 所以外层头错误也必须涨.
+    CHECK_FALSE(rx.feed(dg, 0, nullptr, nullptr));
+    CHECK(f.rx->stats().rx_outer_bad == 1);
+    CHECK(rx.stats().rx_shards_malformed == 1);
+  }
+
+  TEST_CASE("shard body longer than shard_max bumps malformed") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig tx_cfg = base_cfg();
+    tx_cfg.shard_max = 1200;
+    BlockConfig rx_cfg = base_cfg();
+    rx_cfg.shard_max = 10;  // 两端参数不一致: 对端片长比这里允许的大
+    BlockSender snd(f.tx.get(), tx_cfg);
+    ga::wire::BlockReceiver rx(f.rx.get(), rx_cfg);
+
+    const std::vector<std::uint8_t> payload(300, 0x42);
+    snd.add(payload, 0);
+    std::vector<std::vector<std::uint8_t>> dgs;
+    REQUIRE(snd.flush(0, &dgs) > 0);
+    REQUIRE(!dgs.empty());
+    CHECK_FALSE(rx.feed(dgs[0], 0, nullptr, nullptr));
+    CHECK(rx.stats().rx_shards_malformed == 1);
+  }
+
+  TEST_CASE("duplicate shard bumps rx_shards_dup") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig cfg = base_cfg();
+    cfg.shard_max = 1200;
+    BlockSender snd(f.tx.get(), cfg);
+    ga::wire::BlockReceiver rx(f.rx.get(), cfg);
+    const std::vector<std::uint8_t> payload(300, 0x42);
+    snd.add(payload, 0);
+    std::vector<std::vector<std::uint8_t>> dgs;
+    REQUIRE(snd.flush(0, &dgs) > 0);
+    REQUIRE(!dgs.empty());
+
+    std::vector<std::uint8_t> out;
+    std::uint32_t bid = 0;
+    rx.feed(dgs[0], 0, &out, &bid);
+    CHECK_FALSE(rx.feed(dgs[0], 0, &out, &bid));
+    CHECK(rx.stats().rx_shards_dup == 1);
+  }
+
+  // 事件驱动主循环靠 next_deadline_ns 决定"睡多久", 而它和 poll() 是两处
+  // 独立实现. 两边一旦分叉, 症状是"块比配置的死线晚半拍"— 不报错, 只是
+  // 延迟悄悄变差. 所以这里钉的是契约本身: 睡到它给的时刻, poll 必须出块.
+  TEST_CASE("发送侧死线 = 开块时刻 + 攒批上限, 睡到点再 poll 一定出块") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig cfg = base_cfg();
+    cfg.block_delay_ns = 12'000'000;
+    BlockSender snd(f.tx.get(), cfg);
+    const std::int64_t t0 = 1'000'000'000;
+    CHECK(snd.next_deadline_ns(t0) == ga::wire::kNoDeadlineNs);
+
+    const std::vector<std::uint8_t> payload(100, 0x42);
+    snd.add(payload, t0);
+    const std::int64_t due = snd.next_deadline_ns(t0);
+    CHECK(due == t0 + cfg.block_delay_ns);
+
+    std::vector<std::vector<std::uint8_t>> out;
+    CHECK(snd.poll(due - 1, &out) == 0);  // 差 1ns 也不该出块
+    CHECK(out.empty());
+    CHECK(snd.poll(due, &out) == 1);
+    CHECK_FALSE(out.empty());
+    CHECK(snd.next_deadline_ns(due) == ga::wire::kNoDeadlineNs);
+  }
+
+  TEST_CASE("接收侧死线 = 半块开槽时刻 + 重组死线, 到期 poll 才记超时") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig cfg = base_cfg();
+    cfg.shard_max = 1200;
+    cfg.reassembly_ns = 60'000'000;
+    BlockSender snd(f.tx.get(), cfg);
+    ga::wire::BlockReceiver rx(f.rx.get(), cfg);
+    const std::int64_t t0 = 2'000'000'000;
+    CHECK(rx.next_deadline_ns(t0) == ga::wire::kNoDeadlineNs);
+
+    const std::vector<std::uint8_t> payload(600, 0x42);  // 多片, 只喂第一片
+    snd.add(payload, t0);
+    std::vector<std::vector<std::uint8_t>> dgs;
+    REQUIRE(snd.flush(t0, &dgs) > 0);
+    REQUIRE(dgs.size() > 1);
+    std::vector<std::uint8_t> out;
+    std::uint32_t bid = 0;
+    REQUIRE_FALSE(rx.feed(dgs[0], t0, &out, &bid));
+
+    const std::int64_t due = rx.next_deadline_ns(t0);
+    CHECK(due == t0 + cfg.reassembly_ns);
+    rx.poll(due - 1);
+    CHECK(rx.stats().rx_timeouts == 0);  // 差 1ns 也不能判死
+    rx.poll(due);
+    CHECK(rx.stats().rx_timeouts == 1);
+    // 结算之后还有一段宽限期 (尾片可能还在路上), 所以死线顺延, 不是清空.
+    CHECK(rx.next_deadline_ns(due) == due + cfg.reassembly_ns);
+  }
+}
+
+// ── 关键类的自适应副本数 ────────────────────────────────────────────────────
+//
+// 这一段钉的是"低丢包不加税"与"丢包才加副本"两件事: 干净链路上 m 必须一直是 0
+// (与直通同形), 全丢块出现后才逐级升档; 丢包消失后必须能退回 0, 且 1→0 要
+// 攒够 500 块无丢失的证据.
+namespace {
+
+struct CritRig {
+  Fixture f;
+  std::unique_ptr<ga::wire::LayeredSender> snd;
+  std::vector<std::vector<std::uint8_t>> out;
+  std::array<std::uint8_t, 8> pkt{};
+  std::uint64_t sealed = 0;
+  std::uint64_t lost = 0;
+  std::int64_t now = 0;
+
+  CritRig() {
+    ga::wire::BlockConfig sc;
+    sc.k = 6;
+    sc.m = 0;
+    sc.max_m = 3;
+    sc.target_ppm = 1000;
+    snd = std::make_unique<ga::wire::LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+  }
+
+  // 封一块; drop 表示这一块的所有副本都丢了.
+  void seal(bool drop) {
+    snd->add(ga::fec::kClassCritical, pkt, now);
+    snd->flush(now, &out);
+    sealed = snd->critical().stats().blocks;
+    if (drop) {
+      ++lost;
+    }
+  }
+
+  // 交一份反馈: 前沿取最新块号 (最新一块总是交到了), 交付数扣掉丢块.
+  void feedback() {
+    Feedback fb;
+    fb.highest_ok = static_cast<std::uint32_t>(sealed - 1);
+    fb.crit_delivered = static_cast<std::uint32_t>(sealed - lost);
+    // m=0 时全丢块不建槽位, 片级分母里没有它.
+    fb.crit_expected = fb.crit_delivered;
+    fb.crit_erased = 0;
+    snd->on_feedback(fb, now);
+  }
+};
+
+}  // namespace
+
+TEST_SUITE("critical adaptive parity") {
+  TEST_CASE("干净链路: m 停在 0, 一次都不换档") {
+    CritRig r;
+    REQUIRE(r.f.ready);
+    // 丢块落在窗口中间, 保证窗口最后一块总是交到的 (前沿才推得动).
+    for (int i = 0; i < 300; ++i) {
+      r.seal(false);
+      if (i % 20 == 19) {
+        r.now += 1'000'000'000;
+        r.feedback();
+      }
+    }
+    CHECK(r.snd->critical_ctl().parity() == 0);
+    CHECK(r.snd->critical_ctl().changes() == 0);
+    CHECK(r.snd->critical_settled() > 200);
+    // m=0 的合同是"线上片数 == 业务包数": 不加副本, 也不多发空片.
+    // 只看 parity==0 挡不住"配置里悄悄带了 m"这类回归.
+    CHECK(r.snd->critical().stats().crit_shards == 300);
+    CHECK(r.out.size() == 300);
+  }
+
+  TEST_CASE("低速链路: 20 块里丢 3 块就升档, 不等 100 块") {
+    CritRig r;
+    REQUIRE(r.f.ready);
+    // 10 pps 的业务攒 100 块要 10 秒; 这 10 秒里每个包都没有副本.
+    // 第一份反馈只立基准, 所以喂两份; 第二份窗口里丢 3 块 (共 5 块).
+    for (int i = 0; i < 10; ++i) {
+      r.seal(i == 2 || i == 5 || i == 6 || i == 8);
+      if (i == 4 || i == 9) {
+        r.now += 1'000'000'000;
+        r.feedback();
+      }
+    }
+    CHECK(r.snd->critical_ctl().changes() == 1);
+    CHECK(r.snd->critical_ctl().parity() >= 2);
+  }
+
+  TEST_CASE("全丢块持续出现: m 升到上限") {
+    CritRig r;
+    REQUIRE(r.f.ready);
+    for (int i = 0; i < 400; ++i) {
+      r.seal(i % 10 == 4);
+      if (i % 20 == 19) {
+        r.now += 500'000'000;
+        r.feedback();
+      }
+    }
+    // 每 10 块丢 1 块 = 10% 整块全丢. 副本上限 3, 控制环必须走到满档.
+    CHECK(r.snd->critical_ctl().parity() == 3);
+    CHECK(r.snd->critical_ctl().changes() >= 1);
+    CHECK(r.snd->critical().parity() == 3);
+  }
+
+  TEST_CASE("丢包消失: m 退回 0, 但 1→0 要攒够证据") {
+    CritRig r;
+    REQUIRE(r.f.ready);
+    for (int i = 0; i < 400; ++i) {
+      r.seal(i % 10 == 4);
+      if (i % 20 == 19) {
+        r.now += 500'000'000;
+        r.feedback();
+      }
+    }
+    REQUIRE(r.snd->critical_ctl().parity() == 3);
+    // 之后一路干净: 每 20 块一份反馈, 0.5s 一份. 3→2→1 各需 2.5s 停留,
+    // 1→0 还要 500 块无丢失, 所以给足 2000 块.
+    for (int i = 0; i < 2000; ++i) {
+      r.seal(false);
+      if (i % 20 == 19) {
+        r.now += 500'000'000;
+        r.feedback();
+      }
+    }
+    CHECK(r.snd->critical_ctl().parity() == 0);
+    CHECK(r.snd->critical_settled() > 2000);
+  }
+
+  TEST_CASE("前沿没动: 没有新定论就不决策") {
+    CritRig r;
+    REQUIRE(r.f.ready);
+    for (int i = 0; i < 60; ++i) {
+      r.seal(false);
+    }
+    Feedback fb;
+    fb.highest_ok = 0;  // 一块都还没定的样子 (id 0 也可能真没到)
+    fb.crit_delivered = 0;
+    fb.crit_expected = 0;
+    r.snd->on_feedback(fb, 1'000'000'000);
+    CHECK(r.snd->critical_ctl().changes() == 0);
+    CHECK(r.snd->critical_ctl().parity() == 0);
+  }
+}
+
+// ── 关键类校验片延迟发出 ────────────────────────────────────────────────────
+//
+// m=3 时数据片立即发, 3 份校验片依次晚 1ms. 这里钉住三件事:
+// 每片只在 due_ns 之后放行; 死线与实际放行一一对应; flush 收尾不被间隔拖住.
+TEST_SUITE("critical parity gap") {
+  TEST_CASE("校验片按 1ms 依次发出, 死线逐个推进") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig sc;
+    sc.k = 6;
+    sc.max_m = 3;
+    const BlockConfig cc = ga::wire::make_critical_config(sc);
+    CHECK(cc.m == 3);
+    CHECK(cc.parity_gap_ns == ga::wire::kCriticalParityGapNs);
+    BlockSender snd(f.tx.get(), cc);
+    const std::vector<std::uint8_t> pkt(12, 0x5a);
+    const std::int64_t t0 = 1'000'000'000;
+    const std::int64_t gap = cc.parity_gap_ns;
+    snd.add(pkt, t0);
+    std::vector<std::vector<std::uint8_t>> out;
+    auto at = [&](std::int64_t now) {
+      out.clear();
+      snd.poll(now, &out);
+      return out.size();
+    };
+    CHECK(at(t0) == 1);
+    CHECK(snd.next_deadline_ns(t0) == t0 + gap);
+    CHECK(at(t0 + gap - 1) == 0);
+    CHECK(at(t0 + gap) == 1);
+    CHECK(snd.next_deadline_ns(t0 + gap) == t0 + 2 * gap);
+    CHECK(at(t0 + 2 * gap) == 1);
+    CHECK(snd.next_deadline_ns(t0 + 2 * gap) == t0 + 3 * gap);
+    CHECK(at(t0 + 3 * gap) == 1);
+    CHECK(snd.next_deadline_ns(t0 + 3 * gap) == ga::wire::kNoDeadlineNs);
+    CHECK(snd.stats().blocks == 1);
+    CHECK(snd.stats().crit_shards == 4);
+  }
+
+  TEST_CASE("后封出的关键块数据片不被前一块的校验片堵住") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig sc;
+    sc.k = 6;
+    sc.max_m = 3;
+    BlockSender snd(f.tx.get(), ga::wire::make_critical_config(sc));
+    const std::vector<std::uint8_t> pkt(12, 0x33);
+    const std::int64_t t0 = 1'000'000'000;
+    std::vector<std::vector<std::uint8_t>> out;
+    snd.add(pkt, t0);
+    snd.poll(t0, &out);
+    CHECK(out.size() == 1);  // 第一块的数据片
+    out.clear();
+    snd.add(pkt, t0 + 500'000);
+    snd.poll(t0 + 500'000, &out);
+    CHECK(out.size() == 1);  // 第二块的数据片立即发, 不等第一块的校验片
+    // 下一片是 0.5ms 后第一块的第一份校验片, 不是第二块的 1.5ms.
+    CHECK(snd.next_deadline_ns(t0 + 500'000) == t0 + 1'000'000);
+  }
+
+  TEST_CASE("flush 收尾绕过间隔, 一次吐出剩余副本") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig sc;
+    sc.k = 6;
+    sc.max_m = 3;
+    BlockSender snd(f.tx.get(), ga::wire::make_critical_config(sc));
+    const std::vector<std::uint8_t> pkt(12, 0x77);
+    const std::int64_t t0 = 1'000'000'000;
+    snd.add(pkt, t0);
+    std::vector<std::vector<std::uint8_t>> out;
+    REQUIRE(snd.flush(t0, &out) > 0);
+    CHECK(out.size() == 4);
+    CHECK(snd.next_deadline_ns(t0) == ga::wire::kNoDeadlineNs);
+  }
+
+  TEST_CASE("间隔为 0 时仍一次全吐") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig sc;
+    sc.k = 6;
+    sc.max_m = 3;
+    BlockConfig cc = ga::wire::make_critical_config(sc);
+    cc.parity_gap_ns = 0;
+    BlockSender snd(f.tx.get(), cc);
+    const std::vector<std::uint8_t> pkt(12, 0x11);
+    const std::int64_t t0 = 1'000'000'000;
+    snd.add(pkt, t0);
+    std::vector<std::vector<std::uint8_t>> out;
+    snd.poll(t0, &out);
+    CHECK(out.size() == 4);
+    CHECK(snd.next_deadline_ns(t0) == ga::wire::kNoDeadlineNs);
+  }
+}
+
+// ── 空输入, 畸形片头, 退化配置 ─────────────────────────────────────────────
+TEST_SUITE("block link malformed") {
+  TEST_CASE("空载荷 / 空出口 / 不存在的块号都是无害的") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig cfg = base_cfg();
+    cfg.block_delay_ns = 0;  // 走 effective_hold_ns 的 <=0 分支
+    BlockSender snd(f.tx.get(), cfg);
+    const std::int64_t t0 = 1'000'000'000;
+    snd.add({}, t0);
+    CHECK(snd.sealed_total() == 0);
+    CHECK(snd.poll(t0, nullptr) == 0);
+    std::uint32_t id = 0;
+    CHECK_FALSE(snd.sealed_id(0, &id));
+
+    // 关掉攒批后, 正常包在 add() 里立刻封块, 计数留下痕迹.
+    const std::uint8_t p[4] = {1, 2, 3, 4};
+    snd.add(p, t0);
+    CHECK(snd.stats().hold_disabled == 1);
+    CHECK(snd.sealed_total() == 1);
+    CHECK_FALSE(snd.sealed_id(1, &id));
+    CHECK(snd.sealed_id(0, &id));
+    CHECK(id == 0);
+    std::vector<std::vector<std::uint8_t>> out;
+    CHECK(snd.poll(t0, &out) == 1);
+    CHECK(out.size() == 1);
+  }
+
+  TEST_CASE("参数自相矛盾装不下时丢包并计入 dropped_oversize") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig cfg = base_cfg();
+    cfg.k = 1;
+    cfg.shard_min = 100;
+    cfg.shard_max = 100;
+    cfg.block_delay_ns = 0;
+    BlockSender snd(f.tx.get(), cfg);
+    const std::vector<std::uint8_t> big(200, 0xaa);
+    snd.add(big, 0);
+    CHECK(snd.stats().dropped_oversize == 1);
+    CHECK(snd.sealed_total() == 0);
+    std::vector<std::vector<std::uint8_t>> out;
+    CHECK(snd.poll(0, &out) == 0);
+    CHECK(out.empty());
+  }
+
+  TEST_CASE("流式交织凑不够组时按 hold 上限退化放行") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig cfg = base_cfg();
+    cfg.block_delay_ns = 12'000'000;
+    cfg.interleave = 2;
+    cfg.interleave_hold_ns = -1;  // 构造时按 d * block_delay 算
+    BlockSender snd(f.tx.get(), cfg);
+    const std::vector<std::uint8_t> pkt(12, 0x22);
+    const std::int64_t t0 = 1'000'000'000;
+    snd.add(pkt, t0);
+    std::vector<std::vector<std::uint8_t>> out;
+    // 还没到 block_delay, 一块都还没封.
+    CHECK(snd.poll(t0, &out) == 0);
+    CHECK(out.empty());
+    CHECK(snd.next_deadline_ns(t0) == t0 + 12'000'000);
+
+    // 到点封出第一块, 但 depth=2 只凑到 1 块: 先等交织.
+    const std::int64_t t1 = t0 + 12'000'000;
+    CHECK(snd.poll(t1, &out) == 0);
+    CHECK(out.empty());
+    CHECK(snd.next_deadline_ns(t1) == t1 + 24'000'000);
+
+    // 超过交织等待上限后必须退化放行, 不能把包永远扣住.
+    CHECK(snd.poll(t1 + 24'000'000, &out) == 1);
+    CHECK(out.size() == 1);
+    CHECK(snd.stats().ilv_fallbacks == 1);
+  }
+
+  TEST_CASE("畸形片头全部计入 rx_shards_malformed 且不产出数据") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig cfg = base_cfg();
+    cfg.k = 2;
+    ga::wire::BlockReceiver rcv(f.rx.get(), cfg);
+    ga::fec::ShardHeader h;
+    h.cls = ga::fec::kClassStream;
+    h.block_id = 1;
+    h.index = 0;
+    h.k = 2;
+    h.m = 1;
+    h.plain_len = 8;
+    std::vector<std::uint8_t> body(8, 0x5a);
+    std::vector<std::uint8_t> out;
+    std::uint32_t bid = 0;
+
+    CHECK_FALSE(rcv.feed(h, body, f.rx.get(), 0, nullptr, &bid));
+    h.k = 17;  // k 超上限
+    CHECK_FALSE(rcv.feed(h, body, f.rx.get(), 0, &out, &bid));
+    h.k = 16;
+    h.m = 17;  // k+m 超上限
+    CHECK_FALSE(rcv.feed(h, body, f.rx.get(), 0, &out, &bid));
+    h.k = 2;
+    h.m = 1;
+
+    std::vector<std::uint8_t> empty;
+    CHECK_FALSE(rcv.feed(h, empty, f.rx.get(), 0, &out, &bid));  // 片体为空
+    std::vector<std::uint8_t> huge(cfg.shard_max + 1, 0);
+    CHECK_FALSE(rcv.feed(h, huge, f.rx.get(), 0, &out, &bid));  // 片体超长
+
+    // 第一片立住槽位 (k=2 还差一片, 不触发解密).
+    CHECK_FALSE(rcv.feed(h, body, f.rx.get(), 0, &out, &bid));
+    // 同块后续片的 k/m/plain_len/片长任一不一致都拒收.
+    h.k = 3;
+    CHECK_FALSE(rcv.feed(h, body, f.rx.get(), 0, &out, &bid));
+    h.k = 2;
+    h.plain_len = 9;
+    CHECK_FALSE(rcv.feed(h, body, f.rx.get(), 0, &out, &bid));
+    h.plain_len = 8;
+    h.m = 2;
+    CHECK_FALSE(rcv.feed(h, body, f.rx.get(), 0, &out, &bid));
+    h.m = 1;
+    std::vector<std::uint8_t> other(9, 0x5a);
+    CHECK_FALSE(rcv.feed(h, other, f.rx.get(), 0, &out, &bid));
+    // 重复 index 只计 dup.
+    CHECK_FALSE(rcv.feed(h, body, f.rx.get(), 0, &out, &bid));
+    CHECK(rcv.stats().rx_shards_dup == 1);
+    CHECK(rcv.stats().rx_shards_malformed >= 8);
+    CHECK(out.empty());
+  }
+}

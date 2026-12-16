@@ -1,0 +1,171 @@
+# 运维: 构建, 测试台, 升级与回滚
+
+**通用构建/安装/防火墙**在根 `README.md` (`## 构建`, `## netns 测试台`, `## 部署`).
+本文只写跟跨机器部署绑定的东西: 跨机 ABI 构建, netns 台, 上真机的纪律, 升级与回滚, 现场命令.
+机器名与地址一律用代号 (定义见 `AGENTS.md` §4), 真实主机名与 IP 不入库; **不留两端现状快照**,
+端口, 路径, 版本以现场配置为准.
+出问题时先看 `PITFALLS.md`, 那里按症状索引.
+
+## 1. 跨机构建 (钉 ABI)
+
+部署机与开发机的发行版, glibc, GCC, OpenSSL 版本各不相同.
+直接拿开发机编的二进制能跑是"恰好没用到新符号", 不是保证; 就地编译慢且环境不可控. 所以用容器钉 ABI:
+
+```bash
+scripts/build-trixie.sh       # podman + debian:trixie, 产物 build-trixie/ga (容器内跑过 selftest)
+# 部署: 两端用同一个二进制
+scp build-trixie/ga node-b:/tmp/ga
+ssh node-b 'sudo install -m755 /tmp/ga /opt/ga/bin/ga'
+# node-a 经 node-b 中转 (跳板见本地 ssh config); 装完 systemctl restart 对应服务
+```
+
+两端不存源码副本: 构建只在 `scripts/build-trixie.sh` 里做, 只把二进制 scp 过去.
+
+首次 `podman build` 约 1 分钟 (拉 `debian:trixie` + 装 cmake/g++/libssl-dev), 之后一次构建约 30 秒.
+产物需要的符号版本由容器镜像决定; 升级镜像或目标机发行版前先核对两端的 glibc/libstdc++/OpenSSL.
+
+发布是**动态链接** (在上面的 trixie 容器里构建, ABI 由容器钉住), 不是 `-static`. 二进制参数
+解析走 `inet_pton`, 但 `--peer` 也接受域名: 数字地址优先, 否则 `getaddrinfo`. 进程内还有
+出口中继的 SOCKS5 ATYP=3 (`resolve_domain`) 用同一个接口. 两者都依赖系统 NSS: 动态发布下
+可用, **如果以后改全静态构建, 必须先在程序自带 DNS 解析器**, 否则域名目标会在解析处失败,
+而 IP 目标正常 — 又是一次静默故障.
+
+客户端的 `PEER` 可以写域名: `deploy/run.sh` 原样传给 `--peer`, 程序启动时解析一次, 之后
+**每次重连都重新解析** — 服务端换 IP 后不用重启客户端, 开机时 DNS 未就绪的失败由程序自己
+的退避重试吸收, 不再依赖 systemd 的 `Restart=` 拉起.
+
+日常开发构建与 `selftest` 基线见 `README.md` 的"构建"一节与 `AGENTS.md` 第 1 节.
+
+## 2. 本地验证的唯一手段: netns 测试台
+
+`README.md` 的"netns 测试台"一节给了 `up / status / rstdrop / exec / down` 的完整命令.
+这里只记两条上机纪律:
+
+- 每次 `up` 之后都要确认 `rstdrop` 两端都挂; 漏一端, 内核会删掉对方半连接.
+- netns 里没有 `tcpdump`, Python 探针直接在 namespace 里起 socket.
+
+**不用 root 的那一半**: `scripts/regress-relay.sh` 在 `127.0.0.1` 上用 `--cable udp` 跑完整链路
+(SOCKS5 → 隧道 → 出口中继 → 目标), 验三件事: in-MTU 载荷双向通, 超长载荷丢弃并计 `trunc`,
+两端无认证失败. 约 10 秒, 不碰 netns, 不需要权限 — 改中继/信封/记录层之后先跑它, 再上 netns.
+
+## 3. 在共享 IP 的 VPS 上的纪律
+
+这套东西的两个组成部分 — raw socket 和 iptables — 本身就"看起来像攻击". 在共享 IP 的 VPS 上,
+一次配错可能直接换来滥用工单; 而没有物理接触, 出事只能走服务商控制台救援.
+
+1. **不扫端口.** fakeTCP 只发往配置里写死的端口. 让 raw socket 向未知端口发 SYN, 在 IDS 看来就是端口扫描.
+2. **不压测.** 单条连接, 速率 ≤2 Mbps, 包率 ≤1000pps. 要测吞吐就在 loopback 上测.
+3. **防火墙规则精确到源 / 目的 / 端口.** 无差别 `-j DROP` 会把自己的 SSH 一起断掉. 抑制内核 RST 是
+   **出向**规则 (写成 INPUT 就自断隧道, 症状见 `PITFALLS.md` 3.6); 规则语法见 `README.md` 的
+   "防火墙"一节. 手工加的规则要配 `trap ... EXIT` 清理, 别指望下次登录还记得.
+4. **先在 loopback 跑通, 再上公网.** 任何新功能的第一轮测试都在 `127.0.0.1`.
+5. **不用 `--raw-mode icmp`.** ICMP 伪装最容易触发滥用检测, 收益也最低.
+6. **不对第三方目标做任何测试.** 只连自己那两台机器.
+
+开发机里没有 `iptables`, 只有 `nft`; 真机上两者的路径都在 `/usr/sbin`, 普通用户 PATH 不含
+(这个假阴性见 `PITFALLS.md` 2). 上真机后同一条规则**两端都要配**, 缺一边就会被自己的内核删掉
+半连接; 两种后端的写法见 `README.md` 的"防火墙"一节.
+
+真机上还应加 `-s <对端地址>` 限定: 无差别丢 RST 会影响宿主其它 TCP 流.
+
+## 4. 升级与回滚
+
+升级必须**两端一起**(见 `AGENTS.md` 代码纪律): 不做跨版本兼容, 单端升级等于留下两套行为;
+握手线格式 (`mac1`) 也改过一次, 单端升级 = 握手必然失败.
+
+```bash
+scripts/build-trixie.sh
+scp build-trixie/ga node-b:/tmp/ga
+ssh node-b 'sudo install -m755 /tmp/ga /opt/ga/bin/ga && sudo systemctl restart ga-client@<profile>'
+# 再从 node-b 把同一个二进制送到 node-a, 装好后 restart ga-server
+sha256sum /opt/ga/bin/ga     # 两端必须一致
+/opt/ga/bin/ga version       # commit 行应是同一修订 (含未提交改动的 -dirty 后缀)
+```
+
+客户端有几个 profile 就重启几个 (`ga-client@<profile-a>`, `ga-client@<profile-b>`, ...); 二进制是共享的,
+所以升级必须让所有实例都重启, 否则一半新一半旧.
+
+装之前先把旧二进制留一份, 后缀用时间而不是原因 — 原因名每换一次就得改文档里的示例,
+时间后缀用占位符就够了:
+
+```bash
+sudo cp /opt/ga/bin/ga "/opt/ga/bin/ga.pre-$(date +%Y%m%d-%H%M)"
+```
+
+客户端的 conf 也一起留: `sudo cp /opt/ga/profiles/<profile>/ga.conf "/opt/ga/profiles/<profile>/ga.conf.pre-$(date +%Y%m%d-%H%M)"`.
+
+回滚同样是两端一起: `sudo cp /opt/ga/bin/ga.pre-<YYYYMMDD-HHMM> /opt/ga/bin/ga && sudo systemctl restart <unit>`.
+`4dd848a` (`mac1`) 回滚需注意: 那次改的是握手线格式, **不能只回滚一端**.
+
+验收 (两端 `NRestarts=0` 且下列探针通过才算完):
+
+```bash
+# 先在出口侧起临时回显
+/opt/ga/bin/ga socks-probe echo --port 9999
+# 再从客户端打: 本机路径
+/opt/ga/bin/ga socks-probe probe --proxy 127.0.0.1:<SOCKS5端口> --target 127.0.0.1:9999 --count 30 --interval 0.02
+# 局域网路径 (从同网段的另一台机器跑; BND 应回客户端的局域网地址, 而不是 0.0.0.0)
+/opt/ga/bin/ga socks-probe probe --proxy 192.0.2.20:<SOCKS5端口> --target 127.0.0.1:9999 --count 30 --interval 0.02
+```
+
+## 5. 常用命令
+
+```bash
+# node-a (服务端)
+sudo systemctl status ga-server
+sudo journalctl -u ga-server -f            # 面板 2 秒一行, 标签带 worker 号 [srvN]
+sudo systemctl restart ga-server           # 也是"清认领槽"的手段, 见 PITFALLS 3.7
+
+# node-b (客户端)
+sudo systemctl status ga-client@<profile>
+sudo journalctl -u ga-client@<profile> -f   # [client CABLE] / [socks5] / [client FEC]
+```
+
+`README.md` 的"日志字段"一节是面板缩写对照表; `CABLE` 行的 `trunc` 非 0 说明有超过 1500 B 的
+datagram 被丢弃 (不是链路坏了, 是有人发了不该发的尺寸).
+
+## 6. 部署前检查
+
+1. **端口被占**: `ss -lntup` 再定端口, 否则表现为"连上了但没流量".
+2. **RST 抑制 / PSK / 启动限流**: 按 `README.md` 的"部署"一节逐项核对.
+
+## 7. 多实例: 一台客户端挂多个服务端
+
+同时连多个出口时, **一个 profile 一个进程**, 不把多个 peer 塞进一个进程: 外层会话断了,
+游戏那条连接照样断, 进程内多 peer 救不回来, 只会把会话表, `peer_id`, 出口选择和 rekey
+全搅在一起. 服务端不参与这件事, 仍然一台一个.
+
+```
+/opt/ga/bin/ga                  # 共享
+/opt/ga/{run.sh,teardown.sh,lib.sh,nftables.conf}
+/opt/ga/profiles/<name>/ga.conf # 0700 目录, 0600 配置
+/opt/ga/profiles/<name>/psk     # 每个 profile 一把, 不共享
+```
+
+```bash
+sudo deploy/install.sh --profile lab      # 建目录, 拷模板, 注册 ga-client@.service
+sudo $EDITOR /opt/ga/profiles/lab/ga.conf
+sudo scp <server>:/opt/ga/psk /opt/ga/profiles/lab/psk   # 权限 0600
+sudo deploy/install.sh --profile lab      # 有 psk 后再跑一次, 这次才 enable
+sudo systemctl enable --now ga-client@lab
+journalctl -u ga-client@lab -f
+```
+
+三条容易踩的:
+
+- **端口必须各用一套**: `LOCAL_PORT`, `SOCKS5`, 每条 `UDP_FORWARD_n` 的本地端口都不能和别的
+  profile 相同. 建议按 profile 分号段 (例如一个用 12xx, 另一个用 22xx), 比临时找空闲端口好记.
+  `SOCKS5` 端口同时被 TCP 控制监听与 UDP relay 占用, 放行防火墙时 TCP 与 UDP 都要开;
+  同一条 `SOCKS5` 与 `UDP_FORWARD_n` 也不能同端口 (地址重叠时启动校验直接报冲突).
+- **`FW_NAME` 默认已经按 profile 生成 `ga_<name>`**, 不要显式写成同一个名字. 两个实例都叫
+  `ga` 时, 后启动的会先 `nft delete table ip ga` / `iptables -F ga`, 把前一个的 RST 抑制规则
+  一起删掉 — 症状是"另一个 profile 突然不通", 两边日志都干净.
+- **FEC 是客户端的策略, 服务端跟随握手**: 服务端没有 FEC 参数 (配置里留着 `FEC`/`FEC_K`/
+  `FEC_M`/`FB_MS`/`CRIT_GAP_MS`/`RELAY_CLASS` 会直接拒启), 块层是否建立、k 与 m 的上限、
+  片长与校验片间隔全部来自客户端.
+  所以同一台服务端可以同时服务开与关 FEC 的客户端. 但**二进制版本仍要两端一致**: 握手是
+  ga/4, 旧端连不上新端.
+
+客户端只有模板单元一种形态: 单实例就是"只装一个 profile". `run.sh` 不带参数时读
+`/opt/ga/ga.conf`, 那条路径留给服务端和手工排查, 客户端单元始终带 `%i`.
+回归: `bash scripts/regress-multi.sh` (不需要 root).

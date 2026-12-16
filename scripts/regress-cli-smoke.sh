@@ -1,0 +1,100 @@
+#!/bin/bash
+# `ga` 子命令冒烟.
+#
+# 这些入口都在 main.cpp 的匿名 namespace 里, 单测链接不到; ctest 里跑一遍
+# 是它们唯一的"改坏了会红"的机会. 只挑不需要 CAP_NET_RAW 的路径: raw-*,
+# tcp-* 的报错分支在开 socket 之前就返回, 也能跑; 真正的收发留在
+# scripts/regress-*.sh.
+set -u
+
+BIN=${1:?usage: regress-cli-smoke.sh <path-to-ga>}
+TMP=$(mktemp -d)
+SERVER_PID=
+
+cleanup() {
+  if [ -n "$SERVER_PID" ]; then
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+  fi
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+fail() {
+  echo "regress-cli-smoke: FAIL: $*" >&2
+  exit 1
+}
+
+expect_status() {
+  local want=$1
+  shift
+  "$@" >"$TMP/out" 2>"$TMP/err"
+  local got=$?
+  [ "$got" -eq "$want" ] || fail "expected exit $want, got $got: $*"
+}
+
+expect_status 0 "$BIN" version
+"$BIN" version >"$TMP/ver" || fail "version output"
+grep -qE '^commit   [^[:space:]]+$' "$TMP/ver" ||
+  fail "version output has no commit line"
+expect_status 0 "$BIN" --version
+expect_status 0 "$BIN" -v
+expect_status 2 "$BIN"
+expect_status 2 "$BIN" no-such-command
+
+# keygen: 输出必须是一行 64 个十六进制字符; 落盘时是 0600.
+hex=$("$BIN" keygen) || fail "keygen to stdout"
+[ "${#hex}" -eq 64 ] || fail "keygen printed ${#hex} chars, want 64"
+"$BIN" keygen --out "$TMP/psk" >/dev/null || fail "keygen --out"
+[ "$(wc -c <"$TMP/psk")" -eq 65 ] || fail "psk file is not one 64-char line"
+[ "$(stat -c %a "$TMP/psk")" -eq 600 ] || fail "psk file mode is not 0600"
+expect_status 2 "$BIN" keygen --out
+
+# 观测层仿真器: 两种模式各跑一次, 以及三条参数错误.
+expect_status 0 "$BIN" stats-sim --table
+expect_status 0 "$BIN" stats-sim --trace --seconds 0.05 --rate-kbps 5000 \
+  --shard-bytes 200 --loss 0.1 --burst 1.4 --k 6 --seed 7
+expect_status 2 "$BIN" stats-sim
+expect_status 2 "$BIN" stats-sim --table --loss 1.0
+expect_status 2 "$BIN" stats-sim --table --rate-kbps 0
+expect_status 2 "$BIN" stats-sim --bogus
+
+# FEC 离线台: 最短的一轮, 以及参数非法.
+expect_status 0 "$BIN" fec-sim --seconds 0.02 --m 1 --loss 0.1 \
+  --rate-kbps 2000 --pkt-size 120
+expect_status 2 "$BIN" fec-sim --k 0
+
+# 需要 root 的入口只验"参数不对就退出": 它们在 open() 之前就返回 2.
+expect_status 2 "$BIN" raw-listen
+expect_status 2 "$BIN" raw-listen --bogus
+expect_status 2 "$BIN" raw-probe
+expect_status 2 "$BIN" tcp-accept
+expect_status 2 "$BIN" tcp-connect
+expect_status 2 "$BIN" socks-probe
+expect_status 2 "$BIN" socks-probe probe
+expect_status 2 "$BIN" socks-probe echo
+
+# udp-echo 的本机回环: 服务端和客户端都是这条命令自己, 不需要 root.
+ok=0
+for attempt in 1 2 3 4 5; do
+  port=$((20000 + ($$ + attempt * 7919) % 20000))
+  "$BIN" udp-echo --listen "$port" >"$TMP/echo.log" 2>&1 &
+  SERVER_PID=$!
+  sleep 0.15
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    SERVER_PID=
+    continue
+  fi
+  if "$BIN" udp-echo --peer "127.0.0.1:$port" --count 3 \
+    >"$TMP/client.log" 2>&1 && grep -q "done: 3 sent, 0 lost" \
+    "$TMP/client.log"; then
+    ok=1
+    break
+  fi
+  kill "$SERVER_PID" 2>/dev/null || true
+  wait "$SERVER_PID" 2>/dev/null || true
+  SERVER_PID=
+done
+[ "$ok" -eq 1 ] || fail "udp-echo loopback (3 sent, 0 lost)"
+
+echo "regress-cli-smoke: PASS"

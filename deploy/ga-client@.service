@@ -1,0 +1,43 @@
+[Unit]
+Description=ga tunnel client (profile %i)
+After=network-online.target
+Wants=network-online.target
+
+# 客户端最常见的一次失败是"服务端还没起来 / 正在重启", 那是暂时的.
+# systemd 默认 5 次 / 10 秒的启动限流会把它锁成 failed 并**不再重试** —
+# 服务端回来了, 客户端却永远不回来. 这正是隧道客户端最不该有的行为,
+# 所以关掉限流: 只要没被 stop, 就一直按 RestartSec 重试.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=ga
+Group=ga
+WorkingDirectory=/opt/ga
+# %i 是 profile 名: 配置, 密钥, 防火墙名字都按它分开 (见 run.sh).
+ExecStart=/opt/ga/run.sh %i
+# run.sh 结尾用 exec 把 PID 换成 ga, 所以 shell 的 trap 不会被触发;
+# 清理交给这个钩子: 主进程以任何方式退出 (正常 / 崩溃 / SIGKILL) 都会执行.
+# 必须带 %i, 否则撤的是单实例那份 `ga` 表, 这个 profile 的规则会留在内核里.
+ExecStopPost=/opt/ga/teardown.sh %i
+Restart=always
+# 恢复延迟是用户可感知的 (SOCKS5 端口没监听时, 游戏那一下就连不上),
+# 所以比服务端更积极. 服务端不可达时这个值就是重连节奏, 2 秒不会烧 CPU.
+RestartSec=2
+
+# NET_RAW 给 fakeTCP 的 raw socket, NET_ADMIN 给 run.sh 装 RST 抑制规则.
+# NET_BIND_SERVICE 是为了 SOCKS5: 示例配置用的是 1080, 非 root 绑不上,
+# 报错是 "socks5 listen failed: Permission denied", 很像端口被占用 — 实际不是.
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+# 每个实例只写自己的 profile 目录; 目录不存在时 systemd 会直接起不来,
+# 所以 install.sh 先建目录再 enable.
+ReadWritePaths=/opt/ga/profiles/%i
+
+[Install]
+WantedBy=multi-user.target

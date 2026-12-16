@@ -1,0 +1,133 @@
+cmake_minimum_required(VERSION 3.20)
+project(game_accel CXX C)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo)
+endif()
+
+# 只剩 OpenSSL 一个外部依赖, 而且只用到 EVP 原语这一层. ngtcp2 随 QUIC 一起
+# 移除了 — 这不是"少装一个包", 而是说项目里再没有别的东西"替我们决定"重传,
+# 拥塞控制和丢包恢复这三件本来就不该由库来决定的事.
+#
+# 链接的是 OpenSSL::Crypto 而不是 OpenSSL::SSL: 我们不需要 libssl 的任何一个
+# 符号, 包括它的证书验证栈.
+find_package(OpenSSL 3.5 REQUIRED)
+
+# 实现编成静态库, `ga` 只是它的壳. 拆库的唯一理由是单测: `ga` 的绝大多数逻辑
+# 要走真实 socket 和事件循环, 而 tests/ 需要直接构造 Session, BlockSender,
+# LossMonitor 这些对象. 库和可执行文件编的是同一批源码, 不存在两套路径.
+add_library(ga_core STATIC
+  src/carrier/raw_tcp_socket.cpp
+  src/net/accept_gate.cpp
+  src/carrier/tcp_header.cpp
+  src/carrier/tcp_state.cpp
+  src/crypto/handshake.cpp
+  src/crypto/keys.cpp
+  src/crypto/record.cpp
+  src/crypto/session.cpp
+  src/crypto/session_set.cpp
+  src/fec/block_codec.cpp
+  src/fec/gf256.cpp
+  src/metrics/loss_monitor.cpp
+  src/net/cable.cpp
+  src/net/udp_socket.cpp
+  src/proxy/socks5.cpp
+  src/tools/cli.cpp
+  src/tools/fec_tools.cpp
+  src/wire/block_link.cpp
+  src/wire/fec_negotiation.cpp
+  src/wire/feedback.cpp
+)
+
+target_include_directories(ga_core PUBLIC src)
+target_link_libraries(ga_core PUBLIC OpenSSL::Crypto)
+# 零警告是基线 (见 AGENTS.md §1). -Werror 把"下次再说"变成构建失败 — 这个仓库的
+# 失败大多不带症状, 警告是唯一提前出现的信号.
+target_compile_options(ga_core PRIVATE
+                       -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror)
+
+add_executable(ga src/main.cpp)
+target_link_libraries(ga PRIVATE ga_core)
+# 版本信息里嵌构建时的 git 修订. 发布容器内没有 git, 由 build-trixie.sh 在宿主机
+# 算出后经 GA_GIT_REV 传入; 本地构建直接从仓库读, 读不到就写 unknown.
+if(DEFINED ENV{GA_GIT_REV} AND NOT "$ENV{GA_GIT_REV}" STREQUAL "")
+  set(GA_GIT_REV "$ENV{GA_GIT_REV}")
+else()
+  find_package(Git QUIET)
+  set(GA_GIT_REV "unknown")
+  if(GIT_FOUND)
+    execute_process(
+      COMMAND "${GIT_EXECUTABLE}" -C "${CMAKE_CURRENT_SOURCE_DIR}" describe
+              --always --dirty
+      OUTPUT_VARIABLE GA_GIT_REV
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET)
+    if(NOT GA_GIT_REV)
+      set(GA_GIT_REV "unknown")
+    endif()
+  endif()
+endif()
+message(STATUS "git revision: ${GA_GIT_REV}")
+target_compile_definitions(ga PRIVATE GA_GIT_REV="${GA_GIT_REV}")
+target_compile_options(ga PRIVATE
+                       -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror)
+
+# 覆盖率构建, 只给本地/CI 统计用, 默认关.
+#
+# 开着它不只是加 --coverage, 还会把 GA_COVERAGE 定义递给 main.cpp: gcov 只在
+# exit() 时把计数器写盘, 而 tunnel-server 按设计永不退出, 所有端到端回归又都是
+# kill 收场 — 没有那个 SIGTERM 钩子, 服务端整条路径在报表上永远是 0, 覆盖率
+# 会系统性地骗人 (见 AGENTS.md 的"覆盖率"一节).
+option(GA_COVERAGE "instrument with gcov and dump profiles on SIGTERM" OFF)
+if(GA_COVERAGE)
+  target_compile_options(ga_core PUBLIC --coverage -O0 -g)
+  target_link_options(ga_core PUBLIC --coverage)
+  target_compile_definitions(ga_core PUBLIC GA_COVERAGE)
+endif()
+
+# `ctest` 是统一的测试入口. 需要 root 的检查 (netns 台,
+# regress-open-fatal.sh) 不挂在这里 — ctest 应当能在无权限环境下跑完.
+enable_testing()
+
+option(GA_BUILD_TESTS "build tests/ (vendored doctest)" ON)
+if(GA_BUILD_TESTS)
+  add_executable(ga_tests
+    tests/main.cpp
+    tests/test_loss_monitor.cpp
+    tests/test_block_link.cpp
+    tests/test_session_record.cpp
+    tests/test_session_set.cpp
+    tests/test_metrics_helpers.cpp
+    tests/test_net_socket.cpp
+    tests/test_socks5.cpp
+    tests/test_cli.cpp
+    tests/test_fec_negotiation.cpp
+    tests/test_fec_tools.cpp
+    tests/test_session_edge.cpp
+    tests/test_crypto_malformed.cpp
+    tests/test_carrier_malformed.cpp
+    tests/test_raw_socket.cpp
+    tests/test_forward_spec.cpp
+    tests/test_flow_table.cpp
+    tests/test_accept_gate.cpp
+  )
+  target_link_libraries(ga_tests PRIVATE ga_core)
+  target_include_directories(ga_tests PRIVATE tests)
+  # doctest 是 vendored 的第三方单头. SYSTEM 只挡它自己的实现, tests/ 下的代码
+  # 仍然吃 -Werror — 否则一个"从框架里漏出来的警告"会把我们的基线弄脏.
+  target_include_directories(ga_tests SYSTEM PRIVATE tests/third_party)
+  target_compile_options(ga_tests PRIVATE
+                         -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror)
+  add_test(NAME unit COMMAND ga_tests)
+endif()
+
+add_test(NAME selftest COMMAND ga selftest)
+# main.cpp 的子命令是匿名 namespace 里的静态函数, 单测链接不到 — 只能从
+# 可执行文件这一层冒烟. 不需要 root, 也不碰 netns.
+add_test(NAME cli_smoke
+         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/scripts/regress-cli-smoke.sh
+                 $<TARGET_FILE:ga>)

@@ -1,0 +1,136 @@
+# AGENTS.md
+
+在这个仓库里动东西之前先读这一页. **为什么**长成这样见 `docs/DESIGN.md`; 出问题按症状查
+`docs/PITFALLS.md`; 下一步该做什么见 `docs/ISSUES.md`. 工具怎么用看 `README.md`.
+
+## 1. 提交前检查
+
+### 每次都跑: 五个体检脚本
+
+| 命令 | 查什么 | 不绿怎么办 |
+|---|---|---|
+| `bash scripts/check-shell.sh` | `scripts/`, `deploy/` 下每个 `.sh` 的语法, `shfmt` 风格, shebang, 755, shellcheck | `--fix` 能改掉格式, mode, shebang; 剩下的手工改 |
+| `bash scripts/check-format.sh` | `src/` 下 C++ 源码是否符合 `.clang-format` | 跑 `--fix`; 没装 `clang-format` 先装 |
+| `bash scripts/check-docs.sh` | 文档死链, 孤儿页, `源文件:<行号>` 锚点, `selftest N 项` / `代码 N 行` / `N 个提交` | 删数字换指针, 见 §3 |
+| `bash scripts/check-secrets.sh` | 真实 IP, 真实主机名, 邮箱, 家目录, 私钥 | 换代号或文档保留段, 见 §4; `--report-only` 只在脱敏进行中临时用 |
+| `bash scripts/check-text.sh` | 全角标点, `——`, 中英接缝与 `)` 后缺空格, `)(` 相邻, 同级列表项之间的空行与 marker 不一致 (散文, 注释, `ga --help` 输出; 代码块与行内代码豁免) | 换半角标点, 接缝处补一个空格, 列表收紧 |
+
+五个都 `ok` / `clean` 才算完.
+
+### 构建与测试
+
+- `./build/ga selftest` 末尾必须是 `selftest: 0 failure(s)`;
+- `ctest` 里 `unit`, `selftest`, `cli_smoke` 都绿: `unit` 是 `tests/` 下的单测
+  (vendored doctest), 它不跑 `ga` 本体; `cli_smoke` 反过来只从可执行文件这一层
+  点一遍子命令 (含本机 UDP 回环), 三者谁也替代不了谁.
+
+### 按改动面追加的回归
+
+| 碰过什么 | 跑什么 | 查什么 | 要 root |
+|---|---|---|---|
+| 中继, 信封, 记录层 | `bash scripts/regress-relay.sh` | 完整链路 (SOCKS5 → 隧道 → 出口 → 目标), 超长丢弃, 无认证失败; 约 10 秒, 不碰 netns | 否 |
+| fakeTCP 承载 (`src/net/cable.cpp`, `src/carrier/`) | `sudo scripts/regress-rst.sh build/ga` + `sudo scripts/regress-open-fatal.sh build/ga` | 重建 netns lab; 伪造 RST 打不掉已建立连接; 两个客户端并发各落一个 worker; 单个 worker 的 `open()` 失败不带走整池 | 是 |
+| seq/ack 形状 (高水位 ACK, 模拟重传) | `sudo scripts/regress-retx.sh build/ga` | retx/dup 随丢包率变化 | 是 |
+| 部署脚本 (`deploy/`) | `bash scripts/regress-multi.sh` | profile 路径锚点, 默认防火墙名不互相覆盖, FEC 关掉时链路仍通 | 否 |
+| 主循环计时, PING/PONG, 探活面板 | `sudo scripts/regress-rtt.sh` | netns 间 70ms 单程延迟下, 面板 rtt 落在真实往返区间 | 是 |
+| PING/PONG 载荷或 `hbloss` | `sudo scripts/regress-hbloss.sh` | 直通模式 + 20% 双向丢包, 面板报出 hbloss 且落在真实区间 | 是 |
+| FEC 控制环, 丢包率与倍率的联动 (`metrics/loss_monitor`, `wire/block_link`, `wire/fec_negotiation`) | `sudo scripts/regress-fec-loss.sh build/ga` | 干净链路上 m 停在初值 0 且 mchg 为 0 (块层与直通同形); 双向 10% 丢包下 m>0 且面板 loss 命中; 撤掉丢包后 m 退回 0; 三段自动切换, 业务回程 ≥90% | 是 |
+| 握手版本/会话选项 (`crypto/handshake`, `crypto/session`, `wire/fec_negotiation`) | `ctest -R unit` + 手工 loopback (见下) | 两端都按 RESP 回显的生效值建块层; 服务端收 `--fec` 必须报错; 非法选项拒绝会话并指出是哪一项 | 否 |
+| 中继, SOCKS5 UDP 封装, 业务路径 | `sudo scripts/regress-socks-udp.sh` | 真实 SOCKS5 UDP → relay → 目标 echo; 零丢包, 往返与面板 rtt 相差 ≤40ms | 是 |
+| fakeTCP 手工诊断 (`raw-*`, `tcp-*`) | `sudo scripts/regress-raw-tcp.sh build/ga` + `sudo scripts/regress-raw-probe.sh build/ga` | 手搓的 IPv4+TCP 被真实内核接受 (RST); 坏校验和必须被静默丢掉; accept/connect 完成三次握手并原样回显 | 是 |
+| SOCKS5 UDP 探针, 静态映射, 流表回收 | `sudo scripts/regress-socks-probe.sh build/ga` | UDP ASSOCIATE 后 5 发全回; 空闲超过 TTL 后两端 expired 增长且新包仍通; 第 65 条流触发淘汰后两端的流表稳定在 64, pinned 流不被换掉 | 是 |
+| 业务闲时断连, 客户端按需重连 (`--business-idle-ms`) | `sudo scripts/regress-reconnect.sh build/ga` | 两端空载到点各自结束会话; 客户端进程不退出, 本地映射端口不动, 空载期间不主动重连; 第一个本地包触发新会话并原样走完来回, 且首包 ≤150ms, 握手 <80ms (防首个 SYN 被被动端读走, 延迟 ACK 拖后 PING) | 是 |
+| 业务闲时重连 soak | `sudo scripts/soak-reconnect.sh build/ga` | 30 轮闲时↔建链后 fd/RSS 不增长; 等待状态空载 10s 的 CPU 增量为 0 jiffies; 空闲后 50 发 burst 全回 | 是 |
+| 业务闲时重连并发压测 | `sudo scripts/stress-reconnect.sh build/ga` | 6 客户端各 10 轮"活动几发 → 静默 → 按需重连"风暴: 180/180 发都有回包; 服务端不退出, 无致命/环境错误, 无跨客户端 slot 抢占; fd 不增长 | 是 |
+
+rtt 只卡上限不够: 用错时间戳也可能报出**低于物理可能**的往返, 所以上下界都要卡.
+socks-udp 同时比对面板与 netem 设定, 两边都在骗人的时候才会同时偏.
+
+标 `是` 的需要 root; 本机有 `sudo` + `nft` + `ip netns` 就能跑, 缺 `nft` 时只能跳过 —
+跳过要在汇报里写明, 别默认"没跑就是过了".
+
+### 覆盖率
+
+想看覆盖率, 必须先确认统计没有撒谎: `gcov` 只在 `exit()` 落盘, 而
+`tunnel-server` 按设计永不退出, 端到端脚本又都是 kill 收场. 所以只能用
+`cmake -B /tmp/ga-cov -DGA_COVERAGE=ON` 构建 (它给 `main.cpp` 装了一个
+`SIGTERM → __gcov_dump()` 的钩子), 再把 `ctest` (unit / selftest / cli_smoke),
+`regress-relay.sh`, `regress-rst.sh` 全部跑一遍, 最后 `lcov --capture`.
+主循环和 raw 真收发的大头在 netns 回归里, 只跑前两条不会覆盖它们: 要量这部分,
+把 `regress-hbloss.sh`, `regress-rtt.sh`, `regress-retx.sh`, `regress-rekey.sh`,
+`regress-rekey-loss.sh`, `regress-fec-loss.sh`, `regress-socks-udp.sh`,
+`regress-open-fatal.sh`, `regress-raw-tcp.sh`, `regress-raw-probe.sh`,
+`regress-socks-probe.sh`, `regress-reconnect.sh`, `soak-reconnect.sh` 也按
+"按改动面追加的回归"那一节的方式跑一遍 (都要 root).
+用普通构建量出来的数字会把服务端整条路径报成 0; `-DGA_COVERAGE=ON` 的产物
+也**不是**发布包 (`-O0` + 信号钩子).
+
+零警告是基线. 用 `-w` 糊过去只是把警告改成"下次再说", 而这个项目的失败绝大多数不带症状.
+
+## 2. 代码纪律
+
+- **两端必须同版本, 不做跨版本兼容.** 线上格式或语义一变, 客户端与服务端就一起换;
+  不为"旧端还能跑"多写任何代码 (标记位兜底, 双格式解析, 回退分支都算). 留兼容层的
+  代价是每次改动都变成两套行为, 而两套行为在面板上长得一样, 没人分得出来.
+- `src/carrier/` 是冻结层 (理由见 `docs/DESIGN.md` 硬约束 1). 想改它, 先说明为什么载荷层或调度层做不到.
+- 依赖只有 `libcrypto`. 不引 `libssl`, 不引第三方网络库. 这条**只约束 `ga` 的依赖面**:
+  测试目标可以用 vendored 的单头 doctest (`tests/third_party/`, MIT), 它只被 `ga_tests`
+  链接, `ga` 一行都不沾. 纯函数的轻量断言仍优先写 `main.cpp` 的 `check(名称, 条件)`;
+  需要构造对象, 喂畸形字节的, 写进 `tests/`, 别把 selftest 撑成第二个测试框架.
+- **新增一条路径, 先问"它失败时哪个计数器会动".** 这个仓库最贵的 bug 全是静默失败:
+  截断, `seal()` 返回 false, `send` 返回值没人看, 面板整段被 `if` 关掉. 要么计数, 要么打印,
+  两个都不做的路径等于不存在.
+- 配置永不 `source` (`deploy/lib.sh` 只做字面解析). 给 conf 加一行不该等于给代码执行权.
+
+## 3. 文档纪律
+
+一个事实只有一个家, 别处只放指针. 每份文档管什么见 `README.md` 开头的文档表; 这里只记
+写作纪律.
+
+- **部署不写流水账.** `OPERATIONS.md` 只回答"怎么升, 怎么退, 哪里会踩坑": 版本, 端口,
+  路径以现场配置为准, 不留两端现状快照. 换了哪个 sha, 备份叫什么, 面板打了什么数字,
+  都不单独记. 部署时量的延迟, 丢包, 容量属于证据, 记进 `STAGES.md`, 写成"条件 + 数字 +
+  结论", 不写操作旁白.
+- **不写会漂的数字**: 项数, 代码行数, 提交数, `文件:行号`, 两端当前部署的版本与 sha. 行数要现算, 引用代码用符号名
+  (`ExitRelay`, `fp->sock.recv`). 这些一写下来, 下一个提交就让它变成谎话.
+- **改代码顺手改注释**. 注释里"见 README 某节""见 ISSUES 的 Pn"这类指向, 迁移一次就会失效;
+  要么指章节标题 (能在目录里搜到), 要么干脆把结论写进注释.
+- 文档和代码在同一个仓库, 同一次提交里改. 这是当初把交接目录并进来的唯一理由.
+
+## 4. 脱敏
+
+仓库已经公开, 所以**任何一句都要能公开**.
+
+**代号**: `node-a` = 公网侧服务端, `node-b` = 内网侧的跳板兼客户端. 新增机器照这个模式往下排
+(`node-c`...). 真实主机名, IP, 网段, SSH 别名一律不入库; 本地 `~/.ssh/config` 里给代号配
+`Host` 别名, 文档里的命令就能原样跑. 不在文档里留具体机器的现状快照 (端口, 路径, 版本),
+只留结论与坑.
+
+**可以写的地址**:
+
+| 段 | 用途 |
+|---|---|
+| `127.0.0.0/8`, `0.0.0.0` | 本机 |
+| `10.99.0.0/24` | netns 测试台 (`scripts/netns-lab.sh` 建的) |
+| `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24` | RFC 5737 文档保留段, 当占位符用 |
+| `1.2.3.4` | 教科书示例地址 |
+
+**不许写**: 真实公网/内网 IP, 真实主机名, 域名, 邮箱, 家目录路径 (Linux 的家目录, Windows 的用户目录),
+任何 PSK 或私钥, 以及"某台机器上还跑着 X 服务"这种能拼出拓扑的描述 (换成"本机另一个代理占着 1080").
+
+**端口可以写** (协议默认值和部署端口不是秘密), 只要不跟真实主机名绑在一起.
+
+`scripts/check-secrets.sh` 能机械拦住大部分, 但它拦不住"这两句拼起来就暴露了" — 那一层靠自觉.
+现在是**默认严格** (有命中就 exit 1); `--report-only` 只用于脱敏进行中的临时排查, 不要拿它过提交.
+
+**提交信息也算泄露面**: 提交信息同样会进入公开历史, 不要写真实主机名和 IP.
+
+## 5. 提交纪律
+
+- **提交前先征得用户确认**. 改完代码或文档后不要擅自提交; 推送同样要用户明确同意.
+- 提交信息用中文, 第一行 `type(scope): 摘要` (`fix(relay):`, `docs(ops):`, `test:`, `build:`),
+  正文写清**为什么错, 改了什么, 怎么验的** (带实测数字, 别写"已验证").
+- 一次提交一个主题. 混在一起, 回滚时就只能在"全留"和"全丢"之间选.
+- **不改写已提交的历史**(不用 `--amend`, 不 rebase 已推送的东西). 发现前一次判断错了,
+  就再提交一次, 并在正文里写明"更正 `abc1234` 的哪一句" — 那比悄悄修掉诚实, 也留下了"为什么会错".
+- 提交前跑 §1 的五项 + `selftest`.
