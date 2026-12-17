@@ -61,7 +61,7 @@ TEST_CASE("tunnel cli: defaults") {
   CHECK_FALSE(a.fec);
   CHECK(a.fec_k == 6);
   CHECK(a.fec_m == 3);
-  CHECK(a.fec_target_pct == 0.1);
+  CHECK(a.fec_target_pct == 0.8);
   CHECK(a.crit_gap_ms == 1);
   CHECK(a.shard_max == 1200);
   CHECK_FALSE(a.shard_max_set);
@@ -75,7 +75,7 @@ TEST_CASE("tunnel cli: defaults") {
   CHECK_FALSE(a.relay);
   CHECK(a.relay_bind == "0.0.0.0");
   CHECK(a.workers == 8);
-  CHECK(a.relay_class == "critical");
+  CHECK(a.relay_class == "adaptive");
   CHECK(a.socks5_port == 0);
   CHECK(a.socks5_bind == "127.0.0.1");
   CHECK(a.udp_forwards.empty());
@@ -106,7 +106,7 @@ TEST_CASE("tunnel cli: help is rendered from the same table") {
   CHECK(help.find("(默认 faketcp)") != std::string::npos);
   CHECK(help.find("(默认 15000)") != std::string::npos);
   CHECK(help.find("(默认 600000)") != std::string::npos);
-  CHECK(help.find("(默认 critical)") != std::string::npos);
+  CHECK(help.find("(默认 adaptive)") != std::string::npos);
 }
 
 TEST_CASE("tunnel cli: flags turn on switches") {
@@ -317,8 +317,10 @@ TEST_CASE("tunnel cli: validate rejects instead of clamping") {
 
   a.relay_class = "fast";
   CHECK_FALSE(ga::cli::validate_tunnel_args(a, &err));
-  CHECK(err == "--relay-class must be critical or stream");
+  CHECK(err == "--relay-class must be critical, stream or adaptive");
   a.relay_class = "stream";
+  CHECK(ga::cli::validate_tunnel_args(a, &err));
+  a.relay_class = "adaptive";
   CHECK(ga::cli::validate_tunnel_args(a, &err));
 }
 

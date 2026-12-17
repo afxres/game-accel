@@ -149,3 +149,24 @@ TEST_CASE("fec opts: 合法参数原样生效") {
   CHECK(d.effective.target_ppm == 1000);
   CHECK(d.effective.crit_gap_ms == 2);
 }
+
+TEST_CASE("fec opts: adaptive 模式往返与夹住") {
+  FecParams p = base();
+  p.cls = ga::fec::kAdaptiveMode;
+  std::array<std::uint8_t, kFecParamsLen> bytes{};
+  ga::wire::encode_fec_params(p, &bytes);
+  FecParams out;
+  REQUIRE(ga::wire::decode_fec_params(bytes, &out));
+  CHECK(out.cls == ga::fec::kAdaptiveMode);
+
+  // adaptive 含块编码, max_m 仍受 k/2 夹住.
+  p.max_m = 9;
+  const auto d = ga::wire::decide_fec_params(p);
+  CHECK(d.ok);
+  CHECK(d.effective.cls == ga::fec::kAdaptiveMode);
+  CHECK(d.effective.max_m == 3);
+
+  p = base();
+  p.cls = 0x7f;
+  CHECK_FALSE(ga::wire::decide_fec_params(p).ok);
+}

@@ -17,6 +17,7 @@
 using ga::wire::BlockConfig;
 using ga::wire::BlockSender;
 using ga::wire::Feedback;
+using ga::wire::LayeredSender;
 
 namespace {
 
@@ -45,6 +46,39 @@ Feedback baseline() {
   fb.shards_expected = 600;
   fb.shards_erased = 60;
   return fb;
+}
+
+BlockConfig adaptive_cfg(std::uint16_t target_ppm = 8000,
+                         std::size_t shard_max = 1200) {
+  BlockConfig cfg;
+  cfg.k = 6;
+  cfg.m = 0;
+  cfg.max_m = 3;
+  cfg.target_ppm = target_ppm;
+  cfg.shard_max = shard_max;
+  cfg.cls = ga::fec::kAdaptiveMode;
+  return cfg;
+}
+
+// 先发 50 个直包把关键类计数立起来, 再用两份反馈把关键控制环的 p 定到 p.
+// 第一份只建基线, 第二份刚好满足主证据门槛 (≥50 块定论 + ≥4n 片样本).
+void setup_adaptive_loss(LayeredSender& snd, double p, std::int64_t now_ns) {
+  const std::vector<std::uint8_t> probe(8, 0x5a);
+  std::vector<std::vector<std::uint8_t>> out;
+  for (int i = 0; i < 50; ++i) {
+    snd.add(ga::fec::kAdaptiveMode, probe, now_ns, 0xffffu);
+    snd.poll(now_ns, &out);
+  }
+  Feedback base;
+  base.blocks = 100;
+  snd.on_feedback(base, now_ns);
+  Feedback lossy;
+  lossy.blocks = 200;
+  lossy.highest_ok = 49;
+  lossy.crit_delivered = 50;
+  lossy.crit_expected = 400;
+  lossy.crit_erased = static_cast<std::uint32_t>(p * 400.0 + 0.5);
+  snd.on_feedback(lossy, now_ns);
 }
 
 }  // namespace
@@ -661,5 +695,366 @@ TEST_SUITE("block link malformed") {
     CHECK(rcv.stats().rx_shards_dup == 1);
     CHECK(rcv.stats().rx_shards_malformed >= 8);
     CHECK(out.empty());
+  }
+}
+
+TEST_SUITE("adaptive relay sender") {
+  TEST_CASE("干净稀疏 60Hz: 直通 k=1 m=0, 不攒批") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig sc;
+    sc.k = 6;
+    sc.m = 0;
+    sc.max_m = 3;
+    sc.target_ppm = 5000;
+    sc.cls = ga::fec::kAdaptiveMode;
+    auto snd = std::make_unique<ga::wire::LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    CHECK(snd->adaptive());
+    const std::vector<std::uint8_t> pkt(8, 0x42);
+    std::vector<std::vector<std::uint8_t>> out;
+    std::int64_t now = 1'000'000'000;
+    for (int i = 0; i < 30; ++i) {
+      snd->add(ga::fec::kAdaptiveMode, pkt, now, 7);
+      snd->poll(now, &out);
+      now += 16'666'667;
+    }
+    CHECK(snd->critical().stats().crit_blocks == 30);
+    CHECK(snd->critical().stats().crit_shards == 30);
+    CHECK(snd->stream().stats().blocks == 0);
+    CHECK(snd->critical().parity() == 0);
+  }
+
+  TEST_CASE("密集流在丢包反馈后加冗余, 不再裸发") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig sc;
+    sc.k = 6;
+    sc.m = 0;
+    sc.max_m = 3;
+    sc.target_ppm = 1000;
+    sc.block_delay_ns = 12'000'000;
+    sc.cls = ga::fec::kAdaptiveMode;
+    auto snd = std::make_unique<ga::wire::LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    const std::vector<std::uint8_t> pkt(80, 0x42);
+    std::vector<std::vector<std::uint8_t>> out;
+    std::int64_t now = 2'000'000'000;
+    auto send_sparse = [&]() {
+      snd->add(ga::fec::kAdaptiveMode, pkt, now, 1);
+      snd->poll(now, &out);
+      now += 20'000'000;
+    };
+    for (int i = 0; i < 5; ++i) {
+      send_sparse();
+    }
+    Feedback fb;
+    fb.highest_ok = static_cast<std::uint32_t>(
+        snd->critical().stats().crit_blocks - 1);
+    fb.crit_delivered = fb.highest_ok + 1;
+    fb.crit_expected = fb.crit_delivered;
+    snd->on_feedback(fb, now);
+    for (int i = 0; i < 4; ++i) {
+      send_sparse();
+    }
+    const std::uint64_t sealed = snd->critical().stats().crit_blocks;
+    fb.highest_ok = static_cast<std::uint32_t>(sealed - 1);
+    fb.crit_delivered = static_cast<std::uint32_t>(sealed - 3);
+    fb.crit_expected = fb.crit_delivered;
+    snd->on_feedback(fb, now);
+
+    // 5ms 间隔: 密集到可以攒批, p 已被反馈抬到 75%, 必须加冗余而不是 m=0.
+    for (int i = 0; i < 20; ++i) {
+      snd->add(ga::fec::kAdaptiveMode, pkt, now, 2);
+      snd->poll(now, &out);
+      now += 5'000'000;
+    }
+    snd->flush(now, &out);
+    const std::uint64_t shards =
+        snd->critical().stats().crit_shards + snd->stream().stats().shards;
+    const std::uint64_t blocks =
+        snd->critical().stats().crit_blocks + snd->stream().stats().blocks;
+    CHECK(blocks >= 20);
+    CHECK(shards > blocks);  // 至少有些块带了校验片, 不是 m=0 裸发
+  }
+
+  TEST_CASE("低丢包密集流同样直发: 不进池、不加副本") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig sc = adaptive_cfg();
+    auto snd = std::make_unique<LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    const std::int64_t t0 = 1'000'000'000;
+    setup_adaptive_loss(*snd, 0.0, t0);
+    const std::uint64_t base_blocks = snd->critical().stats().crit_blocks;
+    const std::uint64_t base_shards = snd->critical().stats().crit_shards;
+    const std::vector<std::uint8_t> pkt(120, 0x33);
+    std::vector<std::vector<std::uint8_t>> out;
+    for (int i = 0; i < 12; ++i) {
+      const std::int64_t now = t0 + static_cast<std::int64_t>(i) * 1'000'000;
+      snd->add(ga::fec::kAdaptiveMode, pkt, now, 3);
+      snd->poll(now, &out);
+      CHECK(snd->idle());
+    }
+    CHECK(snd->critical().stats().crit_blocks == base_blocks + 12);
+    CHECK(snd->critical().stats().crit_shards == base_shards + 12);
+    CHECK(snd->stream().stats().blocks == 0);
+    CHECK(snd->critical().parity() == 0);
+    CHECK(snd->next_deadline_ns(t0 + 12'000'000) == ga::wire::kNoDeadlineNs);
+  }
+
+  TEST_CASE("密集池到期 flush 走块编码并暴露死线") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig sc = adaptive_cfg();
+    auto snd = std::make_unique<LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    const std::int64_t t0 = 2'000'000'000;
+    setup_adaptive_loss(*snd, 0.02, t0);
+    const std::uint64_t base_blocks = snd->critical().stats().crit_blocks;
+    const std::vector<std::uint8_t> pkt(120, 0x42);
+    std::vector<std::vector<std::uint8_t>> out;
+    for (int i = 0; i < 5; ++i) {
+      const std::int64_t now = t0 + static_cast<std::int64_t>(i) * 1'000'000;
+      snd->add(ga::fec::kAdaptiveMode, pkt, now, 1);
+      snd->poll(now, &out);
+    }
+    CHECK(snd->critical().stats().crit_blocks == base_blocks + 1);
+    CHECK(snd->stream().stats().blocks == 0);
+    CHECK_FALSE(snd->idle());
+    const std::int64_t deadline = t0 + 1'000'000 + 4'000'000;
+    CHECK(snd->next_deadline_ns(t0 + 4'000'000) == deadline);
+    out.clear();
+    CHECK(snd->poll(deadline, &out) > 0);
+    CHECK(snd->stream().stats().blocks == 1);
+    CHECK(snd->stream().parity() >= 1);
+    CHECK(snd->stream().stats().shards == 6 + snd->stream().parity());
+    CHECK(snd->critical().stats().crit_blocks == base_blocks + 1);
+    CHECK(snd->idle());
+  }
+
+  TEST_CASE("池满在死线之前触发 flush") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig sc = adaptive_cfg(8000, 128);
+    sc.k = 2;
+    auto snd = std::make_unique<LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    const std::int64_t t0 = 3'000'000'000;
+    setup_adaptive_loss(*snd, 0.02, t0);
+    const std::uint64_t base_blocks = snd->critical().stats().crit_blocks;
+    const std::vector<std::uint8_t> pkt(80, 0x44);
+    std::vector<std::vector<std::uint8_t>> out;
+    snd->add(ga::fec::kAdaptiveMode, pkt, t0, 5);
+    snd->poll(t0, &out);
+    for (int i = 1; i <= 3; ++i) {
+      const std::int64_t now = t0 + static_cast<std::int64_t>(i) * 1'000'000;
+      snd->add(ga::fec::kAdaptiveMode, pkt, now, 5);
+      snd->poll(now, &out);
+    }
+    const std::uint64_t blocks =
+        snd->critical().stats().crit_blocks + snd->stream().stats().blocks;
+    CHECK(blocks >= base_blocks + 2);  // 首包一份 + 池满提前 flush 出的批
+    CHECK(snd->idle());
+    CHECK(snd->next_deadline_ns(t0 + 3'000'000) == ga::wire::kNoDeadlineNs);
+  }
+
+  TEST_CASE("多个 flow 各自成块, 不混进同一个 FEC 块") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig sc = adaptive_cfg();
+    BlockConfig rx_cfg = sc;
+    rx_cfg.cls = ga::fec::kClassStream;
+    auto snd = std::make_unique<LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    const std::int64_t t0 = 4'000'000'000;
+    setup_adaptive_loss(*snd, 0.02, t0);
+    const std::uint64_t base_blocks = snd->critical().stats().crit_blocks;
+    const std::vector<std::uint8_t> a(120, 0xaa);
+    const std::vector<std::uint8_t> b(120, 0xbb);
+    std::vector<std::vector<std::uint8_t>> all;
+    std::vector<std::vector<std::uint8_t>> out;
+    for (int i = 0; i < 5; ++i) {
+      const std::int64_t now = t0 + static_cast<std::int64_t>(i) * 1'000'000;
+      snd->add(ga::fec::kAdaptiveMode, a, now, 11);
+      snd->add(ga::fec::kAdaptiveMode, b, now, 22);
+      out.clear();
+      snd->poll(now, &out);
+      for (auto& dg : out) {
+        all.push_back(std::move(dg));
+      }
+    }
+    out.clear();
+    snd->poll(t0 + 5'000'000, &out);
+    for (auto& dg : out) {
+      all.push_back(std::move(dg));
+    }
+    CHECK(snd->stream().stats().blocks == 2);
+    CHECK(snd->critical().stats().crit_blocks == base_blocks + 2);
+    CHECK(snd->idle());
+
+    ga::wire::BlockReceiver rx(f.rx.get(), rx_cfg);
+    int stream_payloads = 0;
+    int crit_payloads = 0;
+    bool saw_a = false;
+    bool saw_b = false;
+    for (const auto& dg : all) {
+      std::vector<std::uint8_t> plain;
+      std::uint32_t bid = 0;
+      if (!rx.feed(dg, t0 + 5'000'000, &plain, &bid)) {
+        continue;
+      }
+      bool all_a = !plain.empty();
+      bool all_b = !plain.empty();
+      for (std::uint8_t v : plain) {
+        all_a = all_a && v == 0xaa;
+        all_b = all_b && v == 0xbb;
+      }
+      if (plain.size() == 480) {
+        ++stream_payloads;
+        CHECK((all_a || all_b));
+        saw_a = saw_a || all_a;
+        saw_b = saw_b || all_b;
+      } else if (plain.size() == 120) {
+        ++crit_payloads;
+        CHECK((all_a || all_b));
+      } else {
+        CHECK_MESSAGE(false, "unexpected decoded size " << plain.size());
+      }
+    }
+    CHECK(stream_payloads == 2);
+    CHECK(crit_payloads == 2);
+    CHECK(saw_a);
+    CHECK(saw_b);
+  }
+
+  TEST_CASE("stream 实测残损超目标时退回 k=1 副本") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig sc = adaptive_cfg();
+    auto snd = std::make_unique<LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    const std::int64_t t0 = 5'000'000'000;
+    setup_adaptive_loss(*snd, 0.02, t0);
+    const std::uint64_t base_blocks = snd->critical().stats().crit_blocks;
+    const std::uint64_t base_shards = snd->critical().stats().crit_shards;
+    Feedback fail;
+    fail.blocks = 300;
+    fail.blocks_lost = 5;
+    snd->on_feedback(fail, t0);
+    const std::vector<std::uint8_t> pkt(120, 0x42);
+    std::vector<std::vector<std::uint8_t>> out;
+    for (int i = 0; i < 5; ++i) {
+      const std::int64_t now = t0 + static_cast<std::int64_t>(i) * 1'000'000;
+      snd->add(ga::fec::kAdaptiveMode, pkt, now, 9);
+      snd->poll(now, &out);
+    }
+    out.clear();
+    snd->poll(t0 + 5'000'000, &out);
+    snd->poll(t0 + 6'000'000, &out);
+    CHECK(snd->stream().stats().blocks == 0);
+    CHECK(snd->critical().stats().crit_blocks == base_blocks + 5);
+    CHECK(snd->critical().stats().crit_shards == base_shards + 10);
+    CHECK(snd->idle());
+  }
+
+  TEST_CASE("高丢包密集池直接选 k=1 副本而非块编码") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig sc = adaptive_cfg();
+    auto snd = std::make_unique<LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    const std::int64_t t0 = 5'500'000'000;
+    setup_adaptive_loss(*snd, 0.15, t0);
+    const std::uint64_t base_blocks = snd->critical().stats().crit_blocks;
+    const std::uint64_t base_shards = snd->critical().stats().crit_shards;
+    const std::vector<std::uint8_t> pkt(120, 0x42);
+    std::vector<std::vector<std::uint8_t>> out;
+    for (int i = 0; i < 5; ++i) {
+      const std::int64_t now = t0 + static_cast<std::int64_t>(i) * 1'000'000;
+      snd->add(ga::fec::kAdaptiveMode, pkt, now, 12);
+      snd->poll(now, &out);
+    }
+    out.clear();
+    snd->poll(t0 + 5'000'000, &out);
+    snd->poll(t0 + 6'000'000, &out);
+    snd->poll(t0 + 7'000'000, &out);
+    CHECK(snd->stream().stats().blocks == 0);
+    CHECK(snd->critical().stats().crit_blocks == base_blocks + 5);
+    CHECK(snd->critical().stats().crit_shards == base_shards + 15);
+    CHECK(snd->idle());
+  }
+
+  TEST_CASE("低丢包直发路径的超大帧降级并计数") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig sc = adaptive_cfg();
+    auto snd = std::make_unique<LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    const std::int64_t t0 = 6'000'000'000;
+    setup_adaptive_loss(*snd, 0.0, t0);
+    const std::uint64_t base_blocks = snd->critical().stats().crit_blocks;
+    const std::vector<std::uint8_t> big(1300, 0x55);
+    std::vector<std::vector<std::uint8_t>> out;
+    snd->add(ga::fec::kAdaptiveMode, big, t0, 1);
+    CHECK(snd->demoted() == 1);
+    CHECK_FALSE(snd->idle());
+    CHECK(snd->critical().stats().crit_blocks == base_blocks);
+    snd->poll(t0 + 4'000'000, &out);
+    CHECK(snd->stream().stats().blocks == 1);
+  }
+
+  TEST_CASE("稀疏丢包路径的超大帧同样降级") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig sc = adaptive_cfg();
+    auto snd = std::make_unique<LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    const std::int64_t t0 = 7'000'000'000;
+    setup_adaptive_loss(*snd, 0.02, t0);
+    const std::uint64_t base_blocks = snd->critical().stats().crit_blocks;
+    const std::vector<std::uint8_t> big(1300, 0x66);
+    std::vector<std::vector<std::uint8_t>> out;
+    snd->add(ga::fec::kAdaptiveMode, big, t0, 2);
+    CHECK(snd->demoted() == 1);
+    CHECK(snd->critical().stats().crit_blocks == base_blocks);
+    snd->poll(t0 + 4'000'000, &out);
+    CHECK(snd->stream().stats().blocks == 1);
+  }
+
+  TEST_CASE("池内超大帧无法副本编码时改走块编码") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig sc = adaptive_cfg();
+    auto snd = std::make_unique<LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    const std::int64_t t0 = 8'000'000'000;
+    setup_adaptive_loss(*snd, 0.02, t0);
+    const std::uint64_t base_blocks = snd->critical().stats().crit_blocks;
+    const std::vector<std::uint8_t> small(80, 0x11);
+    const std::vector<std::uint8_t> big(1300, 0x22);
+    std::vector<std::vector<std::uint8_t>> out;
+    snd->add(ga::fec::kAdaptiveMode, small, t0, 4);
+    snd->poll(t0, &out);
+    snd->add(ga::fec::kAdaptiveMode, big, t0 + 1'000'000, 4);
+    CHECK(snd->stream().stats().blocks == 0);
+    out.clear();
+    snd->poll(t0 + 5'000'000, &out);
+    CHECK(snd->stream().stats().blocks == 1);
+    CHECK(snd->critical().stats().crit_blocks == base_blocks + 1);
+    CHECK(snd->idle());
+  }
+
+  TEST_CASE("add_deferred 单帧超过块容量时计入 dropped_oversize") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig sc = adaptive_cfg(8000, 128);
+    sc.k = 2;  // 块容量 2*128-16 = 240 字节
+    auto snd = std::make_unique<LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    const std::vector<std::uint8_t> big(300, 0x77);
+    snd->stream().add_deferred(big, 0);
+    CHECK(snd->stream().stats().dropped_oversize == 1);
+    CHECK(snd->stream().stats().blocks == 0);
   }
 }

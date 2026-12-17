@@ -52,9 +52,10 @@ struct TunnelArgs {
   int fec_m = 3;
   int shard_max = 1200;
   int interleave = 1;
-  // 目标残损失效率, 百分比 (0.1 = 0.1%). 它决定控制环的阈值表, 而不是
-  // "现在发几份": 发几份由实测丢包决定.
-  double fec_target_pct = 0.1;
+  // 目标残损失效率, 百分比 (0.8 = 0.8%). 它决定控制环的阈值表, 而不是
+  // "现在发几份": 发几份由实测丢包决定. 0.8% 约等于 120/128 tick 下每秒最多
+  // 丢一帧; 两端各自按这个目标控制本方向残损.
+  double fec_target_pct = 0.8;
   // 关键类相邻校验片的发送间隔 (毫秒). 0 = 一起发; 1 = m=3 时 3 份校验片
   // 依次晚 1/2/3ms 上线, 用少量恢复延迟换突发丢包下更高的交付率.
   int crit_gap_ms = 1;
@@ -103,10 +104,9 @@ struct TunnelArgs {
   // 服务完一个客户端后回去继续等 SYN, 不是一次性线程.
   int workers = 8;
 
-  // 中继流量的块类别. 关键类 = k=1 + 3 副本: 零额外延迟, 4 倍带宽; 连续流 =
-  // 攒块编码, 约 1.5 倍带宽但多付一个 block_delay. 游戏包小, 要的是延迟,
-  // 所以默认关键类 — 加速器最不能干的事就是"为了省带宽给玩家加 12ms".
-  std::string relay_class = "critical";
+  // 中继流量的块策略. critical = k=1 + 副本, stream = 攒块编码; adaptive 按
+  // 实测包间隔/丢包率自动选 (默认). 后两者只在对照/回滚时显式指定.
+  std::string relay_class = "adaptive";
 
   // 客户端: 本地 SOCKS5 控制监听, 只接 UDP ASSOCIATE.
   //

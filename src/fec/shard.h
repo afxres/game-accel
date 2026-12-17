@@ -28,6 +28,9 @@ enum TrafficClass : std::uint8_t {
   kClassStream = 0,    // 连续流: 块编码, 倍率由控制环给
   kClassCritical = 1,  // 关键小包: k=1 + 校验片, 等价 4 副本
 };
+// 会话级模式, 不上线到片头: 片头仍然只允许 kClassStream / kClassCritical,
+// 接收侧按每块的 cls 解码; 发送侧在 adaptive 模式下按实测为每块选编码.
+inline constexpr std::uint8_t kAdaptiveMode = 2;
 inline constexpr std::uint8_t kTrafficClassMax = 1;
 
 // 片头 11 字节:

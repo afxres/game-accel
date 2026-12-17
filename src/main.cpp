@@ -215,6 +215,8 @@ ga::wire::BlockConfig make_tunnel_block_config(const ga::wire::FecParams& p) {
   // 实测丢包逐级加上去, 上限是协商的 max_m.
   cfg.m = 0;
   cfg.max_m = p.max_m;
+  cfg.target_ppm = p.target_ppm;
+  cfg.cls = p.cls;
   cfg.shard_max = p.shard_max;
   cfg.interleave = p.interleave;
   return cfg;
@@ -224,8 +226,13 @@ ga::wire::BlockConfig make_tunnel_block_config(const ga::wire::FecParams& p) {
 ga::wire::FecParams fec_params_from_args(const TunnelArgs& args) {
   ga::wire::FecParams p;
   p.enabled = args.fec;
-  p.cls = args.relay_class == "stream" ? ga::fec::kClassStream
-                                       : ga::fec::kClassCritical;
+  if (args.relay_class == "stream") {
+    p.cls = static_cast<std::uint8_t>(ga::fec::kClassStream);
+  } else if (args.relay_class == "adaptive") {
+    p.cls = ga::fec::kAdaptiveMode;
+  } else {
+    p.cls = static_cast<std::uint8_t>(ga::fec::kClassCritical);
+  }
   p.k = static_cast<std::uint8_t>(args.fec_k);
   p.max_m = static_cast<std::uint8_t>(args.fec_m);
   p.shard_max = static_cast<std::size_t>(args.shard_max);
@@ -417,7 +424,7 @@ void send_shards(ga::net::Cable& cable, const sockaddr_storage& to,
   }
 }
 
-// 反馈走记录层而不是块层: 它的价值全在"及时", 让它先攒 12ms 的块等于把
+// 反馈走记录层而不是块层: 它的价值全在"及时", 让它先攒一个块的死线等于把
 // 控制环的采样周期和块延迟绑在一起, 而这两者本该无关. 这是 FEEDBACK 第一次
 // 真的上线缆 — 仿真台里它是内存里直接递过去的一个结构体.
 void send_feedback(ga::net::Cable& cable, const sockaddr_storage& to,
@@ -528,6 +535,9 @@ void print_block_panel(const char* who, double elapsed_s,
   if (st.blocks > 0) {
     std::snprintf(loss_str, sizeof(loss_str), "%5.2f%%",
                   snap.pre_fec_loss_slow * 100.0);
+  } else if (tx->adaptive() && ctl.have_sample()) {
+    std::snprintf(loss_str, sizeof(loss_str), "%5.2f%%",
+                  ctl.loss_estimate() * 100.0);
   } else {
     std::snprintf(loss_str, sizeof(loss_str), "  n/a ");
   }
@@ -567,7 +577,7 @@ void print_block_panel(const char* who, double elapsed_s,
       static_cast<unsigned long long>(st.shards + cr.shards),
       static_cast<unsigned long long>(st.fb_received),
       static_cast<unsigned long long>(st.parity_changes),
-      static_cast<unsigned long long>(ctl.changes()),
+      static_cast<unsigned long long>(cr.parity_changes + ctl.changes()),
       static_cast<unsigned>(rs.peer_m_stream),
       static_cast<unsigned>(rs.peer_m_crit),
       static_cast<unsigned long long>(rs.rx_blocks_ok),
@@ -803,12 +813,28 @@ void update_link_metrics(ga::wire::LayeredSender* tx, LinkWindow* win,
   if (tx != nullptr) {
     const auto& cr = tx->critical().stats();
     const auto& obs = tx->observed();
-    sealed = cr.blocks;
-    delivered = obs.crit_delivered;
-    crit_exp = obs.crit_expected;
-    crit_era = obs.crit_erased;
-    const auto& ccfg = tx->critical().config();
-    n = static_cast<std::uint64_t>(ccfg.k) + static_cast<std::uint64_t>(ccfg.m);
+    if (tx->adaptive()) {
+      const auto& st = tx->stream().stats();
+      sealed = cr.blocks + st.blocks;
+      delivered = obs.crit_delivered + delivered_of(st.blocks, obs.stream_loss);
+      crit_exp = static_cast<std::uint64_t>(obs.crit_expected) +
+                 static_cast<std::uint64_t>(obs.stream_expected);
+      crit_era = static_cast<std::uint64_t>(obs.crit_erased) +
+                 static_cast<std::uint64_t>(obs.stream_erased);
+      // adaptive 的块 n 随批次变化; 用平均片数近似"整块全丢"补回口径.
+      const std::uint64_t shards = cr.crit_shards + st.shards;
+      n = sealed > 0
+              ? std::max<std::uint64_t>((shards + sealed / 2) / sealed, 1)
+              : 1;
+    } else {
+      sealed = cr.blocks;
+      delivered = obs.crit_delivered;
+      crit_exp = obs.crit_expected;
+      crit_era = obs.crit_erased;
+      const auto& ccfg = tx->critical().config();
+      n = static_cast<std::uint64_t>(ccfg.k) +
+          static_cast<std::uint64_t>(ccfg.m);
+    }
   }
   win->sample(sealed, delivered, crit_exp, crit_era, pings_sent, pongs_seen,
               rtt_ms, tx_ip_bytes, rx_ip_bytes, now_ns);
@@ -1631,7 +1657,7 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
           if (tx != nullptr) {
             framed.clear();
             append_frame(&framed, env);
-            tx->add(relay_cls, framed, tns);
+            tx->add(relay_cls, framed, tns, fid);
             ++relay->down;
             ++fp->down;
           } else if (have_from && session != nullptr) {
@@ -1863,8 +1889,11 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
         if (fec_known && fec_session.enabled) {
           std::printf(
               "  fec: class=%s k=%u max_m=%u shard_max=%zu interleave=%u "
-              "fb=%ums target=%.4f%% crit_gap=%ums\n",
-              fec_session.cls == ga::fec::kClassStream ? "stream" : "critical",
+              "fb=%ums target=%.4g%% crit_gap=%ums\n",
+              fec_session.cls == ga::fec::kClassStream
+                  ? "stream"
+                  : (fec_session.cls == ga::fec::kAdaptiveMode ? "adaptive"
+                                                               : "critical"),
               static_cast<unsigned>(fec_session.k),
               static_cast<unsigned>(fec_session.max_m), fec_session.shard_max,
               static_cast<unsigned>(fec_session.interleave),
@@ -2348,9 +2377,12 @@ int cmd_tunnel_client(int argc, char** argv) {
   // TCP, 从不进隧道.
   std::unique_ptr<ga::proxy::Socks5Server> socks5;
   ga::net::UdpSocket relay_sock;
-  const std::uint8_t relay_cls = args.relay_class == "stream"
-                                     ? ga::fec::kClassStream
-                                     : ga::fec::kClassCritical;
+  std::uint8_t relay_cls = ga::fec::kClassCritical;
+  if (args.relay_class == "stream") {
+    relay_cls = ga::fec::kClassStream;
+  } else if (args.relay_class == "adaptive") {
+    relay_cls = ga::fec::kAdaptiveMode;
+  }
 
   // ── 本地静态端口映射 ──────────────────────────────────────────────────────
   //
@@ -2766,11 +2798,12 @@ int cmd_tunnel_client(int argc, char** argv) {
     // kNotReady 包含"还没握手"和"被 --sim-loss 丢掉", 两者都不该计入 up.
     enum class UpStatus { kNotReady, kSent, kTooBig };
     const auto forward_up = [&](std::span<const uint8_t> payload,
-                                std::int64_t tns_now) -> UpStatus {
+                                std::int64_t tns_now,
+                                std::uint32_t flow_hint = 0) -> UpStatus {
       if (tx != nullptr) {
         framed.clear();
         append_frame(&framed, payload);
-        tx->add(relay_cls, framed, tns_now);
+        tx->add(relay_cls, framed, tns_now, flow_hint);
         return UpStatus::kSent;
       }
       if (session == nullptr) {
@@ -2842,7 +2875,7 @@ int cmd_tunnel_client(int argc, char** argv) {
     if (args.fec) {
       std::printf(
           "  fec request: k=%d max_m=%d shard_max=%d interleave=%d class=%s "
-          "target=%.4f%% crit_gap=%dms\n",
+          "target=%.4g%% crit_gap=%dms\n",
           args.fec_k, args.fec_m, args.shard_max, args.interleave,
           args.relay_class.c_str(), args.fec_target_pct, args.crit_gap_ms);
       std::printf("  feedback %dms  panel %dms  sim-loss %.1f%%\n", args.fb_ms,
@@ -3104,7 +3137,7 @@ int cmd_tunnel_client(int argc, char** argv) {
             ga::proxy::write_flow_prefix(fid, env_view, &flow_env);
             // 计数放在真正交给线缆之后: 握手还没完成时收下的包是被丢掉的,
             // 把它算进"上行"会让"上 20 / 下 0"这种形态失去诊断价值.
-            const UpStatus st = forward_up(flow_env, tns);
+            const UpStatus st = forward_up(flow_env, tns, fid);
             if (st == UpStatus::kSent) {
               ++relay_up;
               last_business_ns = tns;
@@ -3150,7 +3183,8 @@ int cmd_tunnel_client(int argc, char** argv) {
               ++relay_bad;
               continue;
             }
-            const UpStatus st = forward_up(flow_env, tns);
+            const UpStatus st =
+                forward_up(flow_env, tns, fid | ga::proxy::kFlowIdPinned);
             if (st == UpStatus::kSent) {
               ++fwd_up;
               last_business_ns = tns;

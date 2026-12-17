@@ -47,7 +47,7 @@ bool decode_fec_params(std::span<const std::uint8_t> in, FecParams* out) {
   if ((in[0] & ~0x01u) != 0) {
     return false;
   }
-  if (in[1] > fec::kTrafficClassMax) {
+  if (in[1] > fec::kTrafficClassMax && in[1] != fec::kAdaptiveMode) {
     return false;
   }
   out->enabled = (in[0] & 0x01u) != 0;
@@ -72,6 +72,10 @@ FecDecision decide_fec_params(const FecParams& req) {
     return d;
   }
 
+  if (req.cls > fec::kTrafficClassMax && req.cls != fec::kAdaptiveMode) {
+    d.error = "fec: unknown traffic class";
+    return d;
+  }
   if (req.k < 1 || req.k > fec::kMaxDataShards) {
     d.error = "fec: k must be 1..16";
     return d;

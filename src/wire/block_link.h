@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <unordered_map>
 #include <vector>
 
 #include "crypto/session.h"
@@ -63,9 +64,9 @@ struct BlockConfig {
   // 上限由"目标残损率"反解出来, 是策略; 当前 m 是实测结果, 是状态.
   // 两者混成一个数, 就没有"低丢包时把 m 降到 0"这条路了.
   std::uint8_t max_m = 3;
-  // 目标残损失效率 (ppm). 关键类的副本数按它反解; 连续流的控制环仍用自己的
-  // 目标块失效率 — 两者口径不同, 不能互相顶替 (见 CriticalParityController).
-  std::uint16_t target_ppm = 1000;
+  // 目标残损失效率 (ppm). 关键类按 p^(m+1) 反解副本数, 连续流按它折算块失败
+  // 目标; 0.8% 约等于 120/128 tick 下每秒最多丢一帧.
+  std::uint16_t target_ppm = 8000;
   // 单片上限, 受路径 MTU 约束. 片头另算. 超过 kMaxShardBody 会被构造时夹住.
   std::size_t shard_max = 1200;
   // 单片下限. 它挡的是"12 字节载荷也切成 6 片, 每片 5 字节, 片头 10 字节"
@@ -78,13 +79,13 @@ struct BlockConfig {
   //
   // 但它只在"死线之前真能等来第 2 个包"时才是代价, 否则是纯税. 所以它是一个
   // 上限, 不是定值: 运行期用实测的入包间隔 (BlockStats::gap_ns) 复核, 间隔一旦
-  // 不小于它就自动退化成 0 (见 BlockSender::hold_ns). 60/64 tick 的游戏每个
-  // 16ms 才出一个包, 12ms 的死线永远落在第 2 个包之前 — 那样每块只有 1 个包,
-  // k 被迫塌到 1, 而 12ms 的等待一秒也没少付.
+  // 不小于它就自动退化成 0 (见 BlockSender::hold_ns). 默认 4ms, 双方向最多
+  // 8ms, 也就是 120 tick 模式下的一帧; 120/128 tick 的包间隔已不小于 4ms,
+  // 不会进池等待.
   //
   // 判据是闭式的: 可用的 k ≤ 延迟预算 / 包间隔. 想让 k 变大, 只能加预算,
   // 不能靠调这个数 — 它只能在"等了也没用"时把税退回来.
-  std::int64_t block_delay_ns = 12'000'000;
+  std::int64_t block_delay_ns = 4'000'000;
   // 重组死线: 过了这条线还没凑够片, 就认定这块丢了.
   std::int64_t reassembly_ns = 60'000'000;
 
@@ -94,7 +95,7 @@ struct BlockConfig {
   // 一有数据就封块, 不等 poll 死线.
   //
   // 只给关键流用. 攒批的收益是分摊片头, 而关键包的片头本来就只有十来字节;
-  // 拿一次 12ms 的等待去换那几字节, 是这笔交易里最亏的一种.
+  // 拿一次 block_delay 的等待去换那几字节, 是这笔交易里最亏的一种.
   bool eager = false;
 
   // 交织深度: 相邻 d 块的片交替发到线上. 1 = 关闭 (默认).
@@ -215,6 +216,9 @@ class BlockSender {
 
   // 追加一段明文. 攒满一小块就连带发出; 没攒满就等 poll 的死线.
   void add(std::span<const std::uint8_t> plain, std::int64_t now_ns);
+  // 追加但不触发间隔/自动封块: adaptive 池在 flush 时把一批帧合进同一块.
+  // 调用方必须随后 flush/poll, 并且自行保证不超过块容量.
+  void add_deferred(std::span<const std::uint8_t> plain, std::int64_t now_ns);
 
   // 到了死线就出块. 必须每个事件循环都调, 哪怕没有新数据 — 不调就等于把
   // 最后那几个包永久扣在自己这儿.
@@ -236,6 +240,13 @@ class BlockSender {
   // 写死的字节, 不是密钥引用.
   void set_session(crypto::Session* s) { session_ = s; }
   void set_parity(std::uint8_t m) { cfg_.m = m; }
+  // 自适应策略改档用: 与 on_feedback 改档一样计入 parity_changes, 面板可见.
+  void apply_parity(std::uint8_t m) {
+    if (m != cfg_.m) {
+      cfg_.m = m;
+      stats_.parity_changes += 1;
+    }
+  }
   std::uint8_t parity() const { return cfg_.m; }
   std::uint8_t target_k() const { return cfg_.k; }
   std::uint8_t interleave() const { return cfg_.interleave; }
@@ -363,6 +374,9 @@ struct LayeredObservation {
   // 关键流的累计交付块数. 单调递增; 窗口丢包用它的差分算,
   // 不能用 sealed-lost (delivered 追上来时 lost 会变小, 差分下溢).
   std::uint32_t crit_delivered = 0;
+  // 连续流片级对账, adaptive 模式下面板/策略共用.
+  std::uint32_t stream_expected = 0;
+  std::uint32_t stream_erased = 0;
 };
 
 // 关键类的自适应副本数: k=1, m 在 0..max_m 之间.
@@ -400,6 +414,8 @@ class CriticalParityController {
   bool have_sample() const { return have_sample_; }
   double shard_loss() const { return sample_shard_; }
   double block_loss() const { return sample_block_; }
+  // 供 adaptive 策略使用的 p 估计 (含整块全丢反解后的 max 口径).
+  double loss_estimate() const { return sample_p_; }
   bool bursty() const { return sample_burst_; }
   const char* reason() const { return reason_; }
 
@@ -426,6 +442,7 @@ class CriticalParityController {
   bool have_sample_ = false;
   double sample_shard_ = 0.0;
   double sample_block_ = 0.0;
+  double sample_p_ = 0.0;
   bool sample_burst_ = false;
   const char* reason_ = "idle";
 };
@@ -443,7 +460,7 @@ class LayeredSender {
                 const BlockConfig& critical_cfg);
 
   void add(std::uint8_t cls, std::span<const std::uint8_t> plain,
-           std::int64_t now_ns);
+           std::int64_t now_ns, std::uint32_t flow_hint = 0);
   int poll(std::int64_t now_ns, std::vector<std::vector<std::uint8_t>>* out);
   int flush(std::int64_t now_ns, std::vector<std::vector<std::uint8_t>>* out);
 
@@ -473,17 +490,48 @@ class LayeredSender {
   const LayeredObservation& observed() const { return obs_; }
   // 已被对端前沿覆盖的关键块数 (交付 + 整块全丢). 面板/调试用.
   std::uint64_t critical_settled() const { return crit_settled_; }
-  bool idle() const { return stream_.idle() && critical_.idle(); }
+  bool idle() const;
+  bool adaptive() const { return adaptive_; }
 
  private:
   // 每次封块后把关键类新出现的块号记下来. 顺序很重要: 必须在 add/poll/flush
   // 之后立刻做, 否则块号记录会落后于实际封块, 前沿推进就会漏块.
   void sync_critical_ids();
 
+  struct AdaptiveFlow {
+    bool have_last = false;
+    std::int64_t last_ns = 0;
+    std::int64_t open_ns = 0;
+    std::size_t pending_bytes = 0;
+    std::vector<std::vector<std::uint8_t>> pending;
+  };
+  void adaptive_add(std::uint32_t flow, std::span<const std::uint8_t> plain,
+                    std::int64_t now_ns);
+  void adaptive_flush_flow(AdaptiveFlow& f, std::int64_t now_ns);
+  void adaptive_flush_due(std::int64_t now_ns);
+  void adaptive_flush_all(std::int64_t now_ns);
+  double adaptive_loss_est(std::int64_t now_ns);
+  std::uint8_t adaptive_copies_for(double p) const;
+  void adaptive_flush_encoding(std::vector<std::vector<std::uint8_t>>& frames,
+                               double p, std::int64_t now_ns);
+  std::int64_t adaptive_next_deadline() const;
+
   BlockIdSpace ids_;  // 必须声明在两条流之前: 它们持有它的指针
   BlockSender stream_;
   BlockSender critical_;
   CriticalParityController ctl_;
+  bool adaptive_ = false;
+  std::unordered_map<std::uint32_t, AdaptiveFlow> aflows_;
+  // 反馈样本更新时间, 供 adaptive 在两个控制口径之间选较新的一个.
+  std::uint32_t prev_stream_exp_ = 0;
+  std::uint32_t prev_crit_exp_ = 0;
+  std::uint32_t prev_crit_delivered_ = 0;
+  std::uint32_t prev_fb_blocks_ = 0;
+  std::uint32_t prev_fb_blocks_lost_ = 0;
+  double stream_obs_fail_ = 0.0;
+  bool stream_obs_have_ = false;
+  std::int64_t last_stream_sample_ns_ = -1;
+  std::int64_t last_crit_sample_ns_ = -1;
   // 已封但还没被对端前沿覆盖的关键块号 (递增), 以及已被覆盖的累计数.
   std::deque<std::uint32_t> crit_ids_;
   std::uint64_t crit_seen_ = 0;

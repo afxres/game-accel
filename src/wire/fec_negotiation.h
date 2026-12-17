@@ -44,7 +44,7 @@ struct FecParams {
   std::uint8_t interleave = 1;
   std::uint16_t fb_ms = 200;
   // 目标残损失效率, 单位百万分之一. 1000 = 0.1%.
-  std::uint16_t target_ppm = 1000;
+  std::uint16_t target_ppm = 8000;
   // 关键类相邻校验片的发送间隔 (毫秒). 0 = 一起发; 1 = 每份副本晚 1ms.
   std::uint8_t crit_gap_ms = 1;
 };

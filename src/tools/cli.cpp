@@ -371,7 +371,7 @@ const OptDef kOptions[] = {
     {"--relay-bind", "<ipv4>", "出口 socket 的绑定地址",
      [](const TunnelArgs& a) { return a.relay_bind; }, apply_relay_bind,
      OptScope::kServer},
-    {"--relay-class", "<kind>", "中继流量块类别: critical | stream",
+    {"--relay-class", "<kind>", "中继流量策略: adaptive | critical | stream",
      [](const TunnelArgs& a) { return a.relay_class; }, apply_relay_class,
      OptScope::kClient},
     {"--socks5", "<[host:]port>", "客户端本地 SOCKS5 监听; UDP relay 绑同端口",
@@ -514,8 +514,9 @@ bool validate_tunnel_args(const TunnelArgs& args, std::string* err) {
     *err = "--count must be in 1..4096";
     return false;
   }
-  if (args.relay_class != "critical" && args.relay_class != "stream") {
-    *err = "--relay-class must be critical or stream";
+  if (args.relay_class != "critical" && args.relay_class != "stream" &&
+      args.relay_class != "adaptive") {
+    *err = "--relay-class must be critical, stream or adaptive";
     return false;
   }
   if (args.workers < 1 || args.workers > 64) {
