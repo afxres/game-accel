@@ -1,6 +1,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 #include "crypto/session.h"
@@ -330,6 +331,35 @@ TEST_SUITE("block_link") {
     CHECK(rx.stats().rx_timeouts == 1);
     // 结算之后还有一段宽限期 (尾片可能还在路上), 所以死线顺延, 不是清空.
     CHECK(rx.next_deadline_ns(due) == due + cfg.reassembly_ns);
+  }
+
+  TEST_CASE("重组死线从最近一片到达起算, 整形拉开的片不会把块判死") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig cfg = base_cfg();
+    cfg.shard_max = 1200;
+    cfg.reassembly_ns = 60'000'000;
+    BlockSender snd(f.tx.get(), cfg);
+    ga::wire::BlockReceiver rx(f.rx.get(), cfg);
+    const std::int64_t t0 = 2'000'000'000;
+    const std::vector<std::uint8_t> payload(600, 0x42);
+    snd.add(payload, t0);
+    std::vector<std::vector<std::uint8_t>> dgs;
+    REQUIRE(snd.flush(t0, &dgs) > 0);
+    REQUIRE(dgs.size() > 1);
+    std::vector<std::uint8_t> out;
+    std::uint32_t bid = 0;
+    REQUIRE_FALSE(rx.feed(dgs[0], t0, &out, &bid));
+    // 第二片 40ms 后到 (整形把同块各片按速率摊开): 块还在推进, 死线必须
+    // 从这一片重新起算, 不能停在首片 t0 + 60ms 把它判丢.
+    const std::int64_t t1 = t0 + 40'000'000;
+    REQUIRE_FALSE(rx.feed(dgs[1], t1, &out, &bid));
+    const std::int64_t due = rx.next_deadline_ns(t1);
+    CHECK(due == t1 + cfg.reassembly_ns);
+    rx.poll(due - 1);
+    CHECK(rx.stats().rx_timeouts == 0);
+    rx.poll(due);
+    CHECK(rx.stats().rx_timeouts == 1);
   }
 }
 
@@ -1056,5 +1086,210 @@ TEST_SUITE("adaptive relay sender") {
     snd->stream().add_deferred(big, 0);
     CHECK(snd->stream().stats().dropped_oversize == 1);
     CHECK(snd->stream().stats().blocks == 0);
+  }
+
+  TEST_CASE("同一轮 poll 里 critical 片排在 stream 片之前") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig sc = adaptive_cfg();
+    auto snd = std::make_unique<LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    const std::int64_t t0 = 9'000'000'000;
+    setup_adaptive_loss(*snd, 0.02, t0);
+    const std::vector<std::uint8_t> dense(120, 0x42);
+    std::vector<std::vector<std::uint8_t>> out;
+    // flow 1: 1ms 间隔的密集流, 进池等 block_delay 后编码成 stream 块.
+    for (int i = 0; i < 5; ++i) {
+      const std::int64_t now = t0 + static_cast<std::int64_t>(i) * 1'000'000;
+      snd->add(ga::fec::kAdaptiveMode, dense, now, 1);
+      snd->poll(now, &out);
+    }
+    CHECK(snd->stream().stats().blocks == 0);
+    CHECK_FALSE(snd->idle());
+    const std::int64_t deadline = t0 + 1'000'000 + sc.block_delay_ns;
+    // flow 2: 新 flow 首包在大 flow 块到期的同一时刻到达, 走 critical 路径.
+    const std::vector<std::uint8_t> sparse(80, 0x7a);
+    snd->add(ga::fec::kAdaptiveMode, sparse, deadline, 2);
+    out.clear();
+    REQUIRE(snd->poll(deadline, &out) > 0);
+    CHECK(snd->stream().stats().blocks == 1);
+    CHECK(snd->critical().stats().crit_blocks >= 1);
+
+    int critical_shards = 0;
+    int stream_shards = 0;
+    bool stream_then_critical = false;
+    for (const auto& dg : out) {
+      ga::crypto::OuterHeader oh;
+      std::span<const std::uint8_t> body;
+      REQUIRE(f.rx->unwrap(dg, &oh, &body));
+      REQUIRE(oh.kind == ga::crypto::kOuterKindShard);
+      ga::fec::ShardHeader h;
+      REQUIRE(ga::fec::parse_shard_header(oh.shard, &h));
+      if (h.cls == ga::fec::kClassCritical) {
+        if (stream_shards > 0) {
+          stream_then_critical = true;
+        }
+        ++critical_shards;
+      } else if (h.cls == ga::fec::kClassStream) {
+        ++stream_shards;
+      }
+    }
+    CHECK(critical_shards > 0);
+    CHECK(stream_shards > 0);
+    CHECK_FALSE(stream_then_critical);
+  }
+
+  TEST_CASE("低丢包密集流按 stream 优先级排队, 关键包先出") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig sc = adaptive_cfg();
+    auto snd = std::make_unique<LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    const std::int64_t t0 = 10'000'000'000;
+    snd->enable_pacing(ga::wire::PaceConfig{}, t0);
+    const std::vector<std::uint8_t> first(8, 0x11);
+    const std::vector<std::uint8_t> dense(8, 0x22);
+    const std::vector<std::uint8_t> sparse(8, 0x33);
+    // 连续 6 个快包把这条流确认为密集流; 之后它按 stream 排队.
+    snd->add(ga::fec::kAdaptiveMode, first, t0, 1);
+    for (int i = 0; i < 7; ++i) {
+      snd->add(ga::fec::kAdaptiveMode, dense,
+               t0 + static_cast<std::int64_t>(i + 1) * 100'000, 1);
+    }
+    snd->add(ga::fec::kAdaptiveMode, sparse, t0 + 800'000, 2);
+    std::vector<std::vector<std::uint8_t>> out;
+    snd->poll(t0 + 800'000, &out);
+    CHECK(out.empty());  // 令牌为 0, 九帧都还在整形队列里
+    snd->poll(t0 + 20'000'000, &out);
+    REQUIRE(out.size() == 9);
+
+    ga::wire::BlockReceiver rcv(f.rx.get(), sc);
+    std::vector<std::uint8_t> got;
+    for (const auto& dg : out) {
+      std::vector<std::uint8_t> payload;
+      std::uint32_t bid = 0;
+      REQUIRE(rcv.feed(dg, t0 + 20'000'000, &payload, &bid));
+      REQUIRE(payload.size() >= 1);
+      got.push_back(payload[0]);
+    }
+    REQUIRE(got.size() == 9);
+    // 密集流 (0x22) 虽然更早入队, 但必须让新到的稀疏关键包 (0x33) 先走.
+    CHECK(got[0] == 0x11);
+    CHECK(got[1] == 0x33);
+    for (std::size_t i = 2; i < got.size(); ++i) {
+      CHECK(got[i] == 0x22);
+    }
+  }
+
+  TEST_CASE("稀疏流单次短间隔不被降级成 stream") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig sc = adaptive_cfg();
+    auto snd = std::make_unique<LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    const std::int64_t t0 = 10'500'000'000;
+    snd->enable_pacing(ga::wire::PaceConfig{}, t0);
+    const std::vector<std::uint8_t> sparse(8, 0x42);
+    // 60Hz 稀疏流: 先有一个 16ms 长间隔确立稀疏节奏, 再来一个 1ms 的短间隔
+    // (网络排队把两个包挤到一起). 这一包不能被当成密集流.
+    snd->add(ga::fec::kAdaptiveMode, sparse, t0, 1);
+    snd->add(ga::fec::kAdaptiveMode, sparse, t0 + 16'000'000, 1);
+    snd->add(ga::fec::kAdaptiveMode, sparse, t0 + 17'000'000, 1);
+    // 另一条新流从出现起就是快包: 首包关键, 后续按密集 stream 排队.
+    const std::vector<std::uint8_t> dense(8, 0x22);
+    snd->add(ga::fec::kAdaptiveMode, dense, t0 + 1'000'000, 2);
+    for (int i = 0; i < 8; ++i) {
+      snd->add(ga::fec::kAdaptiveMode, dense,
+               t0 + 1'100'000 + static_cast<std::int64_t>(i) * 100'000, 2);
+    }
+    std::vector<std::vector<std::uint8_t>> out;
+    snd->poll(t0 + 20'000'000, &out);
+    REQUIRE(out.size() >= 4);
+    ga::wire::BlockReceiver rcv(f.rx.get(), sc);
+    std::vector<std::uint8_t> got;
+    for (const auto& dg : out) {
+      std::vector<std::uint8_t> payload;
+      std::uint32_t bid = 0;
+      if (rcv.feed(dg, t0 + 20'000'000, &payload, &bid) &&
+          payload.size() == sparse.size()) {
+        got.push_back(payload[0]);
+      }
+    }
+    REQUIRE(got.size() >= 4);
+    // 稀疏流三个包 (含那个 1ms 短间隔包) 都排在密集流首包/stream 帧之前.
+    CHECK(got[0] == 0x42);
+    CHECK(got[1] == 0x42);
+    CHECK(got[2] == 0x42);
+  }
+
+  TEST_CASE("拥塞期密集流强制块编码且不加副本") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig sc = adaptive_cfg();
+    auto snd = std::make_unique<LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    const std::int64_t t0 = 11'000'000'000;
+    snd->enable_pacing(ga::wire::PaceConfig{}, t0);
+    setup_adaptive_loss(*snd, 0.02, t0);
+    const std::uint64_t base_crit = snd->critical().stats().crit_blocks;
+    const std::uint64_t base_shards = snd->critical().stats().crit_shards;
+    snd->on_rtt_sample(100'000'000, t0);
+    snd->on_rtt_sample(400'000'000, t0 + 1'000'000);
+    REQUIRE(snd->pace_stats().backed_off == 1);
+
+    const std::vector<std::uint8_t> dense(120, 0x42);
+    std::vector<std::vector<std::uint8_t>> out;
+    for (int i = 0; i < 5; ++i) {
+      const std::int64_t now = t0 + static_cast<std::int64_t>(i) * 1'000'000;
+      snd->add(ga::fec::kAdaptiveMode, dense, now, 1);
+      snd->poll(now, &out);
+    }
+    snd->poll(t0 + 5'000'000, &out);
+    CHECK(snd->stream().stats().blocks == 1);
+    CHECK(snd->stream().parity() == 0);
+    // 首包走 sparse 分支: 拥塞下副本数为 0, 关键块只增加 1 块 1 片.
+    CHECK(snd->critical().stats().crit_blocks == base_crit + 1);
+    CHECK(snd->critical().stats().crit_shards == base_shards + 1);
+  }
+
+  TEST_CASE("密集流偶发长间隔不抢关键流优先级") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig sc = adaptive_cfg();
+    auto snd = std::make_unique<LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    const std::int64_t t0 = 12'000'000'000;
+    snd->enable_pacing(ga::wire::PaceConfig{}, t0);
+    const std::vector<std::uint8_t> first(8, 0x11);
+    const std::vector<std::uint8_t> dense(8, 0x22);
+    const std::vector<std::uint8_t> sparse(8, 0x33);
+    // 首包按稀疏关键发, 随后连续 7 个快包让密集流进入已确认状态.
+    snd->add(ga::fec::kAdaptiveMode, first, t0, 1);
+    for (int i = 0; i < 7; ++i) {
+      snd->add(ga::fec::kAdaptiveMode, dense,
+               t0 + static_cast<std::int64_t>(i + 1) * 100'000, 1);
+    }
+    // 抖动超过 block_delay (4ms) 但在保持窗内: 仍必须按 stream 排队.
+    const std::int64_t late = t0 + 20'000'000;
+    snd->add(ga::fec::kAdaptiveMode, dense, late, 1);
+    // 同一时刻新来的稀疏流首包是真正的 critical.
+    snd->add(ga::fec::kAdaptiveMode, sparse, late, 2);
+
+    std::vector<std::vector<std::uint8_t>> out;
+    snd->poll(late, &out);
+    REQUIRE(!out.empty());
+    ga::wire::BlockReceiver rcv(f.rx.get(), sc);
+    std::vector<std::uint8_t> got;
+    for (const auto& dg : out) {
+      std::vector<std::uint8_t> payload;
+      std::uint32_t bid = 0;
+      if (rcv.feed(dg, late, &payload, &bid) && !payload.empty()) {
+        got.push_back(payload[0]);
+      }
+    }
+    REQUIRE(got.size() >= 2);
+    // 首包与同一时刻新来的稀疏关键包先走; 抖动后的密集帧仍在后面.
+    CHECK(got[0] == 0x11);
+    CHECK(got[1] == 0x33);
   }
 }

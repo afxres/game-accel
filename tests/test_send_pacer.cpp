@@ -1,0 +1,215 @@
+#include <cstdint>
+#include <utility>
+#include <vector>
+
+#include "doctest.h"
+#include "wire/send_pacer.h"
+
+using ga::wire::OutFrame;
+using ga::wire::PaceConfig;
+using ga::wire::SendClass;
+using ga::wire::SendPacer;
+
+namespace {
+
+OutFrame frame(std::size_t size, std::uint8_t tag, SendClass cls) {
+  OutFrame f;
+  f.cls = cls;
+  f.bytes.assign(size, tag);
+  return f;
+}
+
+PaceConfig cfg_for(double bps) {
+  PaceConfig c;
+  c.initial_bps = bps;
+  c.min_bps = 1'000'000.0;
+  c.max_bps = 200'000'000.0;
+  c.min_burst_bytes = 4096;
+  c.min_queue_bytes = 64 * 1024;
+  c.max_queue_bytes = 1024 * 1024;
+  return c;
+}
+
+}  // namespace
+
+TEST_CASE("SendPacer 严格优先级且按令牌桶限速") {
+  SendPacer p;
+  p.configure(cfg_for(8'000'000.0), 0);
+  std::vector<std::vector<std::uint8_t>> out;
+  p.enqueue(frame(1000, 0xAA, SendClass::kStream), 0);
+  p.enqueue(frame(1000, 0xBB, SendClass::kCritical), 0);
+  CHECK(p.queue_bytes() == 2000);
+
+  p.poll(0, &out);
+  CHECK(out.empty());
+  CHECK(p.next_deadline_ns(0) > 0);
+
+  // 8 Mbps = 1,000,000 B/s, 2ms 够两个桶各发一帧: 先出 critical, 再出 stream.
+  p.poll(2'000'000, &out);
+  REQUIRE(out.size() == 2);
+  CHECK(out[0][0] == 0xBB);
+  CHECK(out[1][0] == 0xAA);
+  CHECK(p.idle());
+}
+
+TEST_CASE("SendPacer 队列溢出丢新到的 stream 且整批原子") {
+  SendPacer p;
+  PaceConfig c = cfg_for(8'000'000.0);
+  c.max_queue_ns = 1'000'000;  // 1ms 速率容量, 由 min_queue_bytes 托底
+  c.min_queue_bytes = 2048;
+  c.max_crit_queue_bytes = 2048;
+  p.configure(c, 0);
+  p.enqueue(frame(600, 0x01, SendClass::kCritical), 0);
+  p.enqueue(frame(600, 0x02, SendClass::kStream), 0);
+  p.enqueue(frame(600, 0x03, SendClass::kStream), 0);
+  CHECK(p.queue_bytes() == 1800);
+  CHECK(p.stats().dropped_stream == 0);
+
+  // 放不下就丢这一帧, 不挤掉已经入队的 02/03.
+  p.enqueue(frame(600, 0x04, SendClass::kStream), 0);
+  CHECK(p.queue_bytes() == 1800);
+  CHECK(p.stats().dropped_stream == 1);
+  CHECK(p.stats().dropped_critical == 0);
+
+  std::vector<std::vector<std::uint8_t>> out;
+  p.flush(&out);
+  REQUIRE(out.size() == 3);
+  CHECK(out[0][0] == 0x01);
+  CHECK(out[1][0] == 0x02);
+  CHECK(out[2][0] == 0x03);
+
+  // 整批: 装得下全收, 装不下全丢.
+  std::vector<OutFrame> batch;
+  batch.push_back(frame(600, 0x05, SendClass::kStream));
+  batch.push_back(frame(600, 0x06, SendClass::kStream));
+  batch.push_back(frame(600, 0x07, SendClass::kStream));
+  p.enqueue_stream_batch(std::move(batch), 0);
+  CHECK(p.queue_bytes() == 1800);
+  CHECK(p.stats().dropped_stream == 1);
+  std::vector<OutFrame> batch2;
+  batch2.push_back(frame(300, 0x08, SendClass::kStream));
+  batch2.push_back(frame(300, 0x09, SendClass::kStream));
+  p.enqueue_stream_batch(std::move(batch2), 0);
+  CHECK(p.queue_bytes() == 1800);
+  CHECK(p.stats().dropped_stream == 3);
+  out.clear();
+  p.flush(&out);
+  REQUIRE(out.size() == 3);
+  CHECK(out[0][0] == 0x05);
+  CHECK(out[1][0] == 0x06);
+  CHECK(out[2][0] == 0x07);
+
+  // 连 critical 自己也超预算时才丢最旧的 critical.
+  p.enqueue(frame(1000, 0x10, SendClass::kCritical), 0);
+  p.enqueue(frame(1000, 0x11, SendClass::kCritical), 0);
+  CHECK(p.stats().dropped_critical == 0);
+  p.enqueue(frame(1000, 0x12, SendClass::kCritical), 0);
+  CHECK(p.queue_bytes() == 2000);
+  CHECK(p.stats().dropped_critical == 1);
+  out.clear();
+  p.flush(&out);
+  REQUIRE(out.size() == 2);
+  CHECK(out[0][0] == 0x11);
+  CHECK(out[1][0] == 0x12);
+}
+
+TEST_CASE("SendPacer RTT 抬升退让且有积压才抬速") {
+  SendPacer p;
+  PaceConfig c = cfg_for(4'000'000.0);
+  c.growth = 1.1;
+  c.backoff = 0.5;
+  p.configure(c, 0);
+  p.on_rtt_sample(100'000'000, 0);
+  CHECK(p.stats().have_rtt);
+
+  for (int i = 0; i < 10; ++i) {
+    p.enqueue(frame(1000, 0x20, SendClass::kStream), 0);
+  }
+  std::vector<std::vector<std::uint8_t>> out;
+  p.poll(0, &out);  // 令牌为 0, 队列保持积压
+  REQUIRE(p.queue_bytes() == 10'000);
+
+  p.on_feedback(false, 0.0, 200'000'000);
+  const double grown = p.stats().rate_bps;
+  CHECK(grown > 4'000'000.0);
+  CHECK(grown < 5'000'000.0);
+
+  p.on_rtt_sample(300'000'000, 300'000'000);
+  CHECK(p.congested(300'000'000));
+  CHECK(p.stats().rate_bps < grown);
+  CHECK(p.stats().backed_off == 1);
+
+  // 保持期过后解除, 但不能在保持期内再次乘性退让.
+  p.on_rtt_sample(300'000'000, 350'000'000);
+  CHECK(p.stats().backed_off == 1);
+  CHECK_FALSE(p.congested(1'900'000'000));
+}
+
+TEST_CASE("SendPacer 本地丢帧窗口不按交付比退让") {
+  SendPacer p;
+  PaceConfig c = cfg_for(1'000'000.0);
+  c.min_bps = 100'000.0;
+  c.growth = 1.1;
+  c.backoff = 0.5;
+  c.min_probe_bps = 10'000.0;
+  c.max_queue_ns = 1'000'000;
+  c.min_queue_bytes = 4096;
+  c.min_burst_bytes = 4096;
+  p.configure(c, 0);
+  p.on_rtt_sample(100'000'000, 0);
+
+  // 灌满队列并触发本地丢弃; 这一窗口里丢帧根本没上线, 不能当链路拥塞.
+  for (int i = 0; i < 12; ++i) {
+    p.enqueue(frame(1000, 0x30, SendClass::kStream), 0);
+  }
+  REQUIRE(p.stats().dropped_stream > 0);
+  std::vector<std::vector<std::uint8_t>> out;
+  p.poll(200'000'000, &out);
+  REQUIRE(!out.empty());
+  p.enqueue(frame(1000, 0x31, SendClass::kStream), 200'000'000);
+  const double before = p.stats().rate_bps;
+  p.on_feedback(true, 0.0, 200'000'000);
+  CHECK(p.stats().backed_off == 0);
+  CHECK(p.stats().rate_bps > before);
+}
+
+TEST_CASE("SendPacer 连续低交付且无本地丢帧时退让") {
+  SendPacer p;
+  PaceConfig c = cfg_for(1'000'000.0);
+  c.min_bps = 100'000.0;
+  c.growth = 1.1;
+  c.backoff = 0.5;
+  c.min_probe_bps = 10'000.0;
+  c.min_queue_bytes = 64 * 1024;
+  c.min_burst_bytes = 4096;
+  p.configure(c, 0);
+  p.on_rtt_sample(100'000'000, 0);
+
+  for (int i = 0; i < 10; ++i) {
+    p.enqueue(frame(1000, 0x40, SendClass::kStream), 0);
+  }
+  std::vector<std::vector<std::uint8_t>> out;
+  p.poll(200'000'000, &out);
+  REQUIRE(!out.empty());
+  CHECK(p.stats().dropped_stream == 0);
+  p.on_feedback(true, 0.0, 200'000'000);
+  CHECK(p.stats().backed_off == 0);
+
+  p.poll(400'000'000, &out);
+  REQUIRE(!out.empty());
+  p.on_feedback(true, 0.0, 400'000'000);
+  CHECK(p.stats().backed_off == 1);
+  CHECK(p.congested(400'000'000));
+}
+
+TEST_CASE("SendPacer 空闲时不抬速") {
+  SendPacer p;
+  PaceConfig c = cfg_for(4'000'000.0);
+  c.growth = 1.1;
+  p.configure(c, 0);
+  p.on_rtt_sample(100'000'000, 0);
+  p.on_feedback(false, 0.0, 200'000'000);
+  CHECK(p.stats().rate_bps == doctest::Approx(4'000'000.0));
+  p.on_feedback(false, 0.0, 400'000'000);
+  CHECK(p.stats().rate_bps == doctest::Approx(4'000'000.0));
+}

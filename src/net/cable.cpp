@@ -407,7 +407,13 @@ class FakeTcpCable final : public Cable {
       // 认领后 BPF 已经把匹配集合钉死在本会话的四元组上, 这里再比一次是
       // 兜住收窄之前就已经入队的包 (握手窗口), 以及"同 IP 不同源端口"这种
       // 只按 IP 分不开的情况 — 只看 IP 会把对端客户端的包喂进本会话.
-      if (seg.ep.src_addr != peer_addr_ || seg.ep.src_port != peer_port_) {
+      //
+      // 目的地址/端口也必须比: 多客户端同 IP 时 BPF 在 socket 建成后才挂上,
+      // 从 socket() 到 setsockopt(SO_ATTACH_FILTER) 之间到达的包会绕过过滤
+      // 直接入队 (覆盖率构建把这段窗口放大后实测抓到一个客户端读了另一个
+      // 客户端端口的 SYN|ACK, 拿别人的 seq 回 ACK, 自己握手 5s 超时).
+      if (seg.ep.src_addr != peer_addr_ || seg.ep.src_port != peer_port_ ||
+          seg.ep.dst_addr != local_addr_ || seg.ep.dst_port != ep.src_port) {
         continue;
       }
       if (cfg.should_abort != nullptr && cfg.should_abort()) {
@@ -531,7 +537,11 @@ class FakeTcpCable final : public Cable {
       // 认领后 BPF 已经把匹配集合钉死在本会话的四元组上, 这里再比一次是
       // 兜住收窄之前就已经入队的包 (握手窗口), 以及"同 IP 不同源端口"这种
       // 只按 IP 分不开的情况 — 只看 IP 会把对端客户端的包喂进本会话.
-      if (seg.ep.src_addr != peer_addr_ || seg.ep.src_port != peer_port_) {
+      // 目的地址/端口也要比: socket() 到挂 BPF 之间入队的包不经过滤,
+      // 同 IP 多客户端的 SYN|ACK 可能在那个窗口进错进程; 这里丢掉比回 ACK 好.
+      if (seg.ep.src_addr != peer_addr_ || seg.ep.src_port != peer_port_ ||
+          seg.ep.dst_addr != local_addr_ ||
+          seg.ep.dst_port != sm_->ep().src_port) {
         continue;
       }
       // 已建立连接上的入向 RST 不可信: 它在记录层 AEAD 之外, 没有认证,

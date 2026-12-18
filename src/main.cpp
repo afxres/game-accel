@@ -570,9 +570,11 @@ void print_block_panel(const char* who, double elapsed_s,
       static_cast<double>(st.gap_ns) / 1e6);
   // 第二行的 mchg 是"流/关键"两个控制环各自改了几次; rxm 是**对端**在本方向
   // 实际发的校验片数 (从片头读), 也就是面板上的下行 m.
+  const auto& ps = tx->pace_stats();
   std::printf(
       "%s blk %llu / %llu shard  fb %llu (mchg %llu+%llu)  rxm %u/%u  "
-      "rxblk %llu (lost %llu)  auth %llu  simdrop %llu/%llu (%.1f%%)\n",
+      "rxblk %llu (lost %llu)  auth %llu  simdrop %llu/%llu (%.1f%%)  "
+      "pace %.1fMbps q %llu drop %llu/%llu bko %llu\n",
       head2, static_cast<unsigned long long>(st.blocks + cr.blocks),
       static_cast<unsigned long long>(st.shards + cr.shards),
       static_cast<unsigned long long>(st.fb_received),
@@ -587,7 +589,11 @@ void print_block_panel(const char* who, double elapsed_s,
       static_cast<unsigned long long>(sim.offered),
       sim.offered > 0 ? 100.0 * static_cast<double>(sim.dropped) /
                             static_cast<double>(sim.offered)
-                      : 0.0);
+                      : 0.0,
+      ps.rate_bps / 1e6, static_cast<unsigned long long>(ps.queued_bytes),
+      static_cast<unsigned long long>(ps.dropped_stream),
+      static_cast<unsigned long long>(ps.dropped_critical),
+      static_cast<unsigned long long>(ps.backed_off));
   std::fflush(stdout);
 }
 
@@ -711,15 +717,16 @@ LossRatio strict_packet_loss(std::uint64_t sealed, std::uint64_t delivered,
 // 方向性底层数据帧丢包. 对端在 PING/PONG 里带回它累计收到的数据帧数,
 // 本端拿自己的 tx_frames 对账: p = 1 - Δpeer_rx / Δown_tx.
 // PING/PONG 本来就不走 FEC 块层, 所以这条口径与 FEC 开关, 有无载荷都无关;
-// 1Hz 心跳在 10 秒窗口里足够得到可用的比例. 只用最近 10 个回报, 窗口随
-// 实际回报跨度滑动; 对端乱序回带 (peer_rx 不增) 或样本太少时判为未知.
+// 整形器把心跳提到 10Hz 后, 固定按"最近 10 个回报"取窗只剩 1 秒, 连
+// 2 秒的跨度下限都够不到; 所以环容量按 10Hz 算成 128 个 (约 12.8 秒),
+// 窗口随实际回报跨度滑动; 对端乱序回带 (peer_rx 不增) 或样本太少时判为未知.
 struct PeerFrameLoss {
   struct Report {
     std::int64_t ns = 0;
     std::uint64_t peer_rx = 0;
     std::uint64_t own_tx = 0;
   };
-  static constexpr int kMax = 10;
+  static constexpr int kMax = 128;
   Report ring_[kMax]{};
   int head_ = 0;
   int count_ = 0;
@@ -1425,7 +1432,9 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
   // 探活. PING 周期固定 1s: 比反馈慢一个数量级, 避免把控制环的观测当成
   // 链路探测; 又足够快, 让断线在几秒内可见. last_rx 记的是"最近一次任何
   // 认证过的帧"— 数据, 反馈, PONG 都算, 只有它才算对端真的活着.
-  const std::int64_t ping_period_ns = 1'000'000'000;
+  // 整形器打开后 PING 提到 10Hz: RTT 样本是排队拥塞的唯一快速证据, 1s 一次
+  // 会让瓶颈队列先攒满再退让, critical 只能跟着一起排队或被 tail drop.
+  std::int64_t ping_period_ns = 1'000'000'000;
   std::int64_t next_ping_ns = t0_ns + ping_period_ns;
   std::int64_t last_rx_ns = t0_ns;
   // 最近一帧业务帧 (数据/分片). PING/PONG/反馈/rekey 不刷新它 — 那正是它
@@ -1875,6 +1884,9 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
                   stream_cfg,
                   static_cast<std::int64_t>(fec_session.crit_gap_ms) *
                       1'000'000));
+          tx->enable_pacing(ga::wire::PaceConfig{}, tns);
+          ping_period_ns = 100'000'000;
+          next_ping_ns = tns;
           rx = std::make_unique<ga::wire::BlockReceiver>(session, stream_cfg);
           relay_cls = fec_session.cls;
         }
@@ -2050,6 +2062,9 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
       if (probe.tns > 0 && probe.tns <= tns) {
         ping_rtt_ns = tns - probe.tns;
         last_pong_ns = tns;
+        if (tx != nullptr) {
+          tx->on_rtt_sample(ping_rtt_ns, tns);
+        }
       }
       // 只有周期探测 (seq != 0) 才进丢包对账; rekey 确认 PING 的 PONG
       // 不代表一次采样, 计进去会把分母和分子同时撑大.
@@ -2756,7 +2771,8 @@ int cmd_tunnel_client(int argc, char** argv) {
     // 线缆的收包节奏绑住: 块模式下 recv 每 3ms 一次, PING 混在里面发,
     // 一旦线缆层在忙乱序段, PING 就永远发不出去 — 而它本该是独立于
     // 流量的定时控制帧.
-    const std::int64_t ping_period_ns = 1'000'000'000;
+    // 整形器打开后改成 10Hz (见 serve_one_client 的同一处注释).
+    std::int64_t ping_period_ns = 1'000'000'000;
     std::int64_t next_ping_ns = t0_ns + ping_period_ns;
     // 最近一帧认证帧与业务帧的时刻. 前者是"对端还活着吗" (PING 每秒刷新它),
     // 后者是"这条隧道还有用吗" (PING/PONG/反馈/rekey 都不算). 两个窗口分开,
@@ -3480,6 +3496,8 @@ int cmd_tunnel_client(int argc, char** argv) {
                 make_adaptive_critical_config(
                     stream_cfg, static_cast<std::int64_t>(fec_eff.crit_gap_ms) *
                                     1'000'000));
+            tx->enable_pacing(ga::wire::PaceConfig{}, tns);
+            ping_period_ns = 100'000'000;
             rx = std::make_unique<ga::wire::BlockReceiver>(session, stream_cfg);
           }
           next_send = now_ms();
@@ -3602,6 +3620,9 @@ int cmd_tunnel_client(int argc, char** argv) {
         if (probe.tns > 0 && probe.tns <= tns) {
           cable_rtt_ms = static_cast<double>(tns - probe.tns) / 1e6;
           last_pong_ns = tns;
+          if (tx != nullptr) {
+            tx->on_rtt_sample(tns - probe.tns, tns);
+          }
         }
         // seq = 0 是 rekey 确认 PING 的回音, 不算一次周期采样.
         if (probe.seq != 0) {
@@ -5714,6 +5735,16 @@ int cmd_selftest() {
   fl_reorder.report(0, 200, 200);
   fl_reorder.report(2'000'000'000, 190, 300);
   check("frame loss reorder unknown", !fl_reorder.loss(&fl_p));
+  // 10Hz 心跳: 30 个 100ms 间隔的回报横跨 3 秒, 必须能算出比例; 旧版
+  // 只留 10 个回报会把窗口压成 1 秒, 永远判未知.
+  PeerFrameLoss fl_10hz;
+  for (int i = 0; i <= 30; ++i) {
+    const std::uint64_t idx = static_cast<std::uint64_t>(i);
+    fl_10hz.report(static_cast<std::int64_t>(i) * 100'000'000, 100 + idx * 9,
+                   100 + idx * 10);
+  }
+  check("frame loss at 10Hz heartbeat",
+        fl_10hz.loss(&fl_p) && fl_p > 0.099 && fl_p < 0.101);
   check("scale clamped at 14", scaled_window(1, 20) == (1u << 14));
 
   // ISN: stable within a time bucket, different across tuples and secrets.

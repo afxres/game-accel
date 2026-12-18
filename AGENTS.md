@@ -42,6 +42,7 @@
 | 业务闲时断连, 客户端按需重连 (`--business-idle-ms`) | `sudo scripts/regress-reconnect.sh build/ga` | 两端空载到点各自结束会话; 客户端进程不退出, 本地映射端口不动, 空载期间不主动重连; 第一个本地包触发新会话并原样走完来回, 且首包 ≤150ms, 握手 <80ms (防首个 SYN 被被动端读走, 延迟 ACK 拖后 PING) | 是 |
 | 业务闲时重连 soak | `sudo scripts/soak-reconnect.sh build/ga` | 30 轮闲时↔建链后 fd/RSS 不增长; 等待状态空载 10s 的 CPU 增量为 0 jiffies; 空闲后 50 发 burst 全回 | 是 |
 | 业务闲时重连并发压测 | `sudo scripts/stress-reconnect.sh build/ga` | 6 客户端各 10 轮"活动几发 → 静默 → 按需重连"风暴: 180/180 发都有回包; 服务端不退出, 无致命/环境错误, 无跨客户端 slot 抢占; fd 不增长 | 是 |
+| 发送侧整形, critical 优先级, 拥塞退让 (`wire/send_pacer`, `wire/block_link`) | `sudo scripts/regress-pacing.sh build/ga` | 1 Mbit/s 瓶颈下 bulk 持续灌流: game (60Hz) 回程 ≥95%, p95 ≤100ms; 面板出现 `bko` 退让计数, 进程存活 | 是 |
 
 rtt 只卡上限不够: 用错时间戳也可能报出**低于物理可能**的往返, 所以上下界都要卡.
 socks-udp 同时比对面板与 netem 设定, 两边都在骗人的时候才会同时偏.
@@ -60,8 +61,8 @@ socks-udp 同时比对面板与 netem 设定, 两边都在骗人的时候才会�
 把 `regress-hbloss.sh`, `regress-rtt.sh`, `regress-retx.sh`, `regress-rekey.sh`,
 `regress-rekey-loss.sh`, `regress-fec-loss.sh`, `regress-socks-udp.sh`,
 `regress-open-fatal.sh`, `regress-raw-tcp.sh`, `regress-raw-probe.sh`,
-`regress-socks-probe.sh`, `regress-reconnect.sh`, `soak-reconnect.sh` 也按
-"按改动面追加的回归"那一节的方式跑一遍 (都要 root).
+`regress-socks-probe.sh`, `regress-reconnect.sh`, `soak-reconnect.sh`,
+`regress-pacing.sh` 也按 "按改动面追加的回归" 那一节的方式跑一遍 (都要 root).
 用普通构建量出来的数字会把服务端整条路径报成 0; `-DGA_COVERAGE=ON` 的产物
 也**不是**发布包 (`-O0` + 信号钩子).
 

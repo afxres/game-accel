@@ -11,6 +11,7 @@
 #include "fec/shard.h"
 #include "metrics/loss_monitor.h"
 #include "wire/feedback.h"
+#include "wire/send_pacer.h"
 
 // 块链路: 明文流 → 块 → 加密 → 切片 → 校验片 → 线缆, 反方向再来一遍.
 //
@@ -215,14 +216,20 @@ class BlockSender {
               BlockIdSpace* shared = nullptr);
 
   // 追加一段明文. 攒满一小块就连带发出; 没攒满就等 poll 的死线.
-  void add(std::span<const std::uint8_t> plain, std::int64_t now_ns);
+  // prio 是排队优先级: 它与块的实际编码类别 (cls) 无关, 只由流的需求决定.
+  void add(std::span<const std::uint8_t> plain, std::int64_t now_ns,
+           SendClass prio = SendClass::kCritical);
   // 追加但不触发间隔/自动封块: adaptive 池在 flush 时把一批帧合进同一块.
   // 调用方必须随后 flush/poll, 并且自行保证不超过块容量.
-  void add_deferred(std::span<const std::uint8_t> plain, std::int64_t now_ns);
+  void add_deferred(std::span<const std::uint8_t> plain, std::int64_t now_ns,
+                    SendClass prio = SendClass::kCritical);
 
   // 到了死线就出块. 必须每个事件循环都调, 哪怕没有新数据 — 不调就等于把
   // 最后那几个包永久扣在自己这儿.
   int poll(std::int64_t now_ns, std::vector<std::vector<std::uint8_t>>* out);
+  // 带优先级标签的出块/排空, 供 LayeredSender 的发送整形器使用.
+  int poll_tagged(std::int64_t now_ns, std::vector<OutFrame>* out);
+  int flush_tagged(std::int64_t now_ns, std::vector<OutFrame>* out);
 
   // 下一个必须再调 poll() 的时刻 (绝对纳秒); 没有待办返回 kNoDeadlineNs.
   //
@@ -285,6 +292,12 @@ class BlockSender {
 
  private:
   void flush_internal(std::int64_t now_ns);
+  int poll_impl(std::int64_t now_ns,
+                std::vector<std::vector<std::uint8_t>>* out,
+                std::vector<OutFrame>* tagged);
+  int flush_impl(std::int64_t now_ns,
+                 std::vector<std::vector<std::uint8_t>>* out,
+                 std::vector<OutFrame>* tagged);
 
   // 配置值经实测包间隔复核之后的有效上限. 理由见 hold_limit_ns.
   std::int64_t effective_hold_ns() const;
@@ -306,8 +319,10 @@ class BlockSender {
     std::vector<std::int64_t> due_ns;
     std::size_t next = 0;
     std::int64_t sealed_ns = 0;
+    SendClass prio = SendClass::kCritical;
   };
   std::deque<Staged> stage_;
+  SendClass pending_prio_ = SendClass::kCritical;
   // flush() 期间强制放行: 收尾时不能因为"凑不齐交织组"把尾巴留在手里.
   bool force_release_ = false;
 
@@ -493,6 +508,16 @@ class LayeredSender {
   bool idle() const;
   bool adaptive() const { return adaptive_; }
 
+  // 打开发送侧整形. 未调用时行为与旧版完全一致 (单测/仿真不受影响).
+  void enable_pacing(const PaceConfig& cfg, std::int64_t now_ns) {
+    pacer_.configure(cfg, now_ns);
+  }
+  void on_rtt_sample(std::int64_t rtt_ns, std::int64_t now_ns) {
+    pacer_.on_rtt_sample(rtt_ns, now_ns);
+  }
+  bool pacing_enabled() const { return pacer_.enabled(); }
+  const PaceStats& pace_stats() const { return pacer_.stats(); }
+
  private:
   // 每次封块后把关键类新出现的块号记下来. 顺序很重要: 必须在 add/poll/flush
   // 之后立刻做, 否则块号记录会落后于实际封块, 前沿推进就会漏块.
@@ -503,6 +528,13 @@ class LayeredSender {
     std::int64_t last_ns = 0;
     std::int64_t open_ns = 0;
     std::size_t pending_bytes = 0;
+    // 两个方向都要防误判: 稀疏节奏的流 (sparse_seen) 单次快包不算密集,
+    // 要连续 kDenseConfirm 个短间隔才确认; 密集流确认后, 偶尔抖一下超过
+    // block_delay 在 dense_until_ns 的保持窗内仍按密集走.
+    int dense_run = 0;
+    bool dense_confirmed = false;
+    bool sparse_seen = false;
+    std::int64_t dense_until_ns = 0;
     std::vector<std::vector<std::uint8_t>> pending;
   };
   void adaptive_add(std::uint32_t flow, std::span<const std::uint8_t> plain,
@@ -511,7 +543,15 @@ class LayeredSender {
   void adaptive_flush_due(std::int64_t now_ns);
   void adaptive_flush_all(std::int64_t now_ns);
   double adaptive_loss_est(std::int64_t now_ns);
-  std::uint8_t adaptive_copies_for(double p) const;
+  bool congested(std::int64_t now_ns) const {
+    if (!pacer_.enabled()) {
+      return false;
+    }
+    // 整形队列里还有积压也按拥塞处理: 此时多副本只会排在同一条已限速的
+    // 队列里, 把稀疏关键包一起拖住甚至挤掉; 关键流宁可用 k=1 m=0 先上线.
+    return pacer_.congested(now_ns) || pacer_.queue_bytes() > 0;
+  }
+  std::uint8_t adaptive_copies_for(double p, std::int64_t now_ns) const;
   void adaptive_flush_encoding(std::vector<std::vector<std::uint8_t>>& frames,
                                double p, std::int64_t now_ns);
   std::int64_t adaptive_next_deadline() const;
@@ -538,6 +578,10 @@ class LayeredSender {
   std::uint64_t crit_settled_ = 0;
   std::uint64_t demoted_ = 0;
   LayeredObservation obs_{};
+  SendPacer pacer_;
+  std::uint32_t rate_prev_delivered_ = 0;
+  std::uint32_t rate_prev_crit_delivered_ = 0;
+  std::int64_t rate_prev_fb_ns_ = -1;
 };
 
 // 接收侧. 乱序, 重复, 缺片, 伪造, 都当成正常输入处理 — 这条链路上它们
@@ -603,6 +647,11 @@ class BlockReceiver {
     std::uint64_t seen = 0;
     std::uint8_t arrived = 0;
     std::int64_t open_ns = 0;
+    // 最近一片到达的时刻. 重组超时按"多久没再收到这个块的片"算, 不是从
+    // 首片起算: 发送侧整形后一个块的多片按令牌速率隔开上线, 6 片在低速率下
+    // 能摊过 60ms; 按首片计时会把还在正常到达的块判死. 真丢片时不再有片
+    // 到达, 仍在一个超时周期后判丢, 反馈延迟不被拖长.
+    std::int64_t last_ns = 0;
     std::int64_t settled_ns = 0;
     std::uint64_t wire = 0;
     // 解这一块用的那一代会话 (首片到达时记下). rekey 后旧代的尾片仍然按旧代

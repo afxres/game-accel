@@ -121,7 +121,9 @@ IP 包字节 (重启清零).
 | `rxm` | 对端在本方向实际发的校验片数 (下行 m) | `rxblk` | 回向收到块 |
 | `lost` | 丢块 | `auth` | 认证失败 |
 | `simdrop` | 模拟丢片 | `hold` | 流攒批 (生效上限) |
-| `gap` | 流间隔 | | |
+| `gap` | 流间隔 | `pace` | 发送整形当前速率估算 (Mbps, stream 实际只用其 70%) |
+| `q` | 整形队列积压字节 | `drop` | 整形队列丢弃 (stream/critical) |
+| `bko` | 因 RTT 抬升触发的乘性退让次数 | | |
 
 `crit m=0/3` 是正常状态: 0 是当前副本数, 3 是会话协商的上限; 干净链路上就该是 0
 (与直通同形), 丢包升上来才逐级加, 是否动过看 `mchg`. `rxm` 是**对端**在本方向实际发的
@@ -323,6 +325,7 @@ src/fec/shard.h              片头 11 字节 (内层校验, 线上被外层掩�
 src/wire/block_link.*        攒块 → 加密 → 切片 → 校验 → 交织 → 发; 收侧槽位, 交付, 观测结算;
                              分层 (`LayeredSender`: 关键流副本 / 连续流块编码, 共用一条块号序列)
 src/wire/feedback.*          接收侧观测回传 (44 字节累计计数器, 含分类交付数), 发送侧据差值定倍率
+src/wire/send_pacer.*        发送侧整形: 有界优先级队列 + critical/stream 两本令牌桶 + RTT 退让
 src/wire/fec_negotiation.*   会话选项: 客户端的 FEC 请求 / 服务端的校验与夹住 / 定长编解码
 src/tools/fec_tools.*        FEC 自检 + `ga fec-sim` 离线验证台
 src/tools/cli.*              隧道两端的参数表: 解析、角色过滤 (client/server) 与 `--help` 同源
@@ -342,6 +345,7 @@ scripts/regress-rtt.sh       探活 RTT 回归: netns + netem 加 140ms 往返, 
 scripts/regress-hbloss.sh    心跳丢包回归: 直通模式下面板必须报 hbloss, 20% 双向丢包后落在真实区间 (需要 root)
 scripts/regress-socks-udp.sh 业务 RTT 回归: 真实 SOCKS5 UDP → relay → 目标 echo, 断言丢包/往返/与面板一致 (需要 root)
 scripts/regress-retx.sh      模拟重传回归: netem 10% 丢包下两端都出现 retx/dup, 比例约为丢包率的一半 (需要 root)
+scripts/regress-pacing.sh    发送整形回归: 1 Mbit/s 瓶颈下 bulk 灌流, critical game 回程 >=95% 且 p95 <=100ms (需要 root)
 deploy/install.sh            自包含安装: 二进制/配置/PSK/服务单元 (不覆盖已有配置与密钥; --profile 装多实例之一)
 deploy/run.sh                读 ga.conf → 装 nft → exec bin/ga; GA_DRY_RUN=1 只打印命令行; 带 profile 时锚到 profiles/<name>/
 deploy/nftables.conf         nft 后端的 RST 抑制模板 (__TABLE__ / __PORT__ 由 run.sh 注入)

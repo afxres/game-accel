@@ -41,6 +41,7 @@ add_library(ga_core STATIC
   src/wire/block_link.cpp
   src/wire/fec_negotiation.cpp
   src/wire/feedback.cpp
+  src/wire/send_pacer.cpp
 )
 
 target_include_directories(ga_core PUBLIC src)
@@ -99,6 +100,7 @@ if(GA_BUILD_TESTS)
     tests/main.cpp
     tests/test_loss_monitor.cpp
     tests/test_block_link.cpp
+    tests/test_send_pacer.cpp
     tests/test_session_record.cpp
     tests/test_session_set.cpp
     tests/test_metrics_helpers.cpp

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <utility>
 
 #include "fec/block_codec.h"
 
@@ -144,8 +145,8 @@ void BlockSender::on_feedback(const Feedback& fb, std::int64_t now_ns) {
   }
 }
 
-void BlockSender::add(std::span<const std::uint8_t> plain,
-                      std::int64_t now_ns) {
+void BlockSender::add(std::span<const std::uint8_t> plain, std::int64_t now_ns,
+                      SendClass prio) {
   if (stalled_ || plain.empty()) {
     return;
   }
@@ -168,6 +169,7 @@ void BlockSender::add(std::span<const std::uint8_t> plain,
   if (!open_) {
     open_ = true;
     open_ns_ = now_ns;
+    pending_prio_ = prio;
   }
   // 装不下就先出块, 绝不把一个 datagram 劈成两半: 劈开就意味着"一个包丢了
   // 影响两块", 而块之间本应相互独立.
@@ -181,6 +183,7 @@ void BlockSender::add(std::span<const std::uint8_t> plain,
     if (!open_) {
       open_ = true;
       open_ns_ = now_ns;
+      pending_prio_ = prio;
     }
   }
   buf_.insert(buf_.end(), plain.begin(), plain.end());
@@ -204,13 +207,14 @@ void BlockSender::add(std::span<const std::uint8_t> plain,
 }
 
 void BlockSender::add_deferred(std::span<const std::uint8_t> plain,
-                               std::int64_t now_ns) {
+                               std::int64_t now_ns, SendClass prio) {
   if (stalled_ || plain.empty()) {
     return;
   }
   if (!open_) {
     open_ = true;
     open_ns_ = now_ns;
+    pending_prio_ = prio;
   }
   const std::size_t cap =
       static_cast<std::size_t>(cfg_.k) * cfg_.shard_max - crypto::kTagLen;
@@ -222,6 +226,7 @@ void BlockSender::add_deferred(std::span<const std::uint8_t> plain,
     if (!open_) {
       open_ = true;
       open_ns_ = now_ns;
+      pending_prio_ = prio;
     }
   }
   if (pending_ + plain.size() > cap) {
@@ -256,6 +261,8 @@ void BlockSender::flush_internal(std::int64_t now_ns) {
   if (pending_ == 0 || stalled_) {
     return;
   }
+  const SendClass prio = pending_prio_;
+  pending_prio_ = SendClass::kCritical;
   // 这块从开块到封块实际等了多久 — 它就是 FEC 加在这个包上的延迟税.
   // 和 block_delay_ns 的差, 正是自适应退回去的那一份.
   stats_.hold_ns = (open_ && now_ns > open_ns_)
@@ -326,6 +333,7 @@ void BlockSender::flush_internal(std::int64_t now_ns) {
   stage_.emplace_back();
   Staged& st = stage_.back();
   st.sealed_ns = now_ns;
+  st.prio = prio;
   st.shards.resize(total);
   st.due_ns.resize(total);
   const std::int64_t gap = cfg_.parity_gap_ns > 0 ? cfg_.parity_gap_ns : 0;
@@ -412,7 +420,17 @@ bool BlockSender::sealed_id(std::uint64_t n, std::uint32_t* out) const {
 
 int BlockSender::poll(std::int64_t now_ns,
                       std::vector<std::vector<std::uint8_t>>* out) {
-  if (out == nullptr) {
+  return poll_impl(now_ns, out, nullptr);
+}
+
+int BlockSender::poll_tagged(std::int64_t now_ns, std::vector<OutFrame>* out) {
+  return poll_impl(now_ns, nullptr, out);
+}
+
+int BlockSender::poll_impl(std::int64_t now_ns,
+                           std::vector<std::vector<std::uint8_t>>* out,
+                           std::vector<OutFrame>* tagged) {
+  if (out == nullptr && tagged == nullptr) {
     return 0;
   }
   const std::int64_t hold = effective_hold_ns();
@@ -438,6 +456,19 @@ int BlockSender::poll(std::int64_t now_ns,
   }
 
   bool any = false;
+  auto emit = [&](Staged& s) {
+    std::vector<std::uint8_t> bytes = std::move(s.shards[s.next]);
+    s.next += 1;
+    if (tagged != nullptr) {
+      OutFrame f;
+      f.bytes = std::move(bytes);
+      f.cls = s.prio;
+      tagged->push_back(std::move(f));
+    } else {
+      out->push_back(std::move(bytes));
+    }
+    any = true;
+  };
   auto pop_done_front = [&]() {
     while (!stage_.empty() &&
            stage_.front().next >= stage_.front().shards.size()) {
@@ -459,9 +490,7 @@ int BlockSender::poll(std::int64_t now_ns,
         if (!force_release_ && s.due_ns[s.next] > now_ns) {
           break;
         }
-        out->push_back(std::move(s.shards[s.next]));
-        s.next += 1;
-        any = true;
+        emit(s);
       }
     }
     pop_done_front();
@@ -480,10 +509,8 @@ int BlockSender::poll(std::int64_t now_ns,
         if (s.next >= s.shards.size()) {
           continue;
         }
-        out->push_back(std::move(s.shards[s.next]));
-        s.next += 1;
+        emit(s);
         round_any = true;
-        any = true;
       }
       if (!round_any) {
         break;
@@ -496,13 +523,26 @@ int BlockSender::poll(std::int64_t now_ns,
 
 int BlockSender::flush(std::int64_t now_ns,
                        std::vector<std::vector<std::uint8_t>>* out) {
+  return flush_impl(now_ns, out, nullptr);
+}
+
+int BlockSender::flush_tagged(std::int64_t now_ns, std::vector<OutFrame>* out) {
+  return flush_impl(now_ns, nullptr, out);
+}
+
+int BlockSender::flush_impl(std::int64_t now_ns,
+                            std::vector<std::vector<std::uint8_t>>* out,
+                            std::vector<OutFrame>* tagged) {
   if (open_ && !stalled_) {
     flush_internal(now_ns);
+  }
+  if (out == nullptr && tagged == nullptr) {
+    return 0;
   }
   // 收尾必须绕过交织的等待: 只剩一块时它可能永远凑不齐交织组,
   // 而"流结束了"正是最不能扣包的场合.
   force_release_ = true;
-  const int r = poll(now_ns, out);
+  const int r = poll_impl(now_ns, out, tagged);
   force_release_ = false;
   return r;
 }
@@ -622,6 +662,7 @@ BlockReceiver::Slot* BlockReceiver::slot_for(std::uint32_t id,
   t->seen = 0;
   t->arrived = 0;
   t->open_ns = now_ns;
+  t->last_ns = now_ns;
   t->settled_ns = 0;
   t->wire = 0;
   t->sess = nullptr;
@@ -785,6 +826,7 @@ bool BlockReceiver::feed(const fec::ShardHeader& h,
   }
   slot->seen |= bit;
   slot->arrived = static_cast<std::uint8_t>(slot->arrived + 1);
+  slot->last_ns = now_ns;
   if (!after_delivery) {
     slot->shards[h.index].assign(body.begin(), body.end());
   }
@@ -890,7 +932,7 @@ void BlockReceiver::poll(std::int64_t now_ns) {
       continue;
     }
     if (!s.done) {
-      if (now_ns - s.open_ns >= cfg_.reassembly_ns) {
+      if (now_ns - s.last_ns >= cfg_.reassembly_ns) {
         stats_.rx_timeouts += 1;
         settle(&s, false, now_ns);
       }
@@ -911,9 +953,10 @@ std::int64_t BlockReceiver::next_deadline_ns(std::int64_t now_ns) const {
     if (!s.used) {
       continue;
     }
-    // 半块等重组死线, 已结算的等宽限期结束 — 与 poll() 的两个分支一一对应.
+    // 半块等重组死线 (从最近一片到达起算), 已结算的等宽限期结束 — 与
+    // poll() 的两个分支一一对应.
     const std::int64_t t =
-        (s.done ? s.settled_ns : s.open_ns) + cfg_.reassembly_ns;
+        (s.done ? s.settled_ns : s.last_ns) + cfg_.reassembly_ns;
     if (t < at) {
       at = t;
     }
@@ -1227,7 +1270,7 @@ void LayeredSender::add(std::uint8_t cls, std::span<const std::uint8_t> plain,
     return;
   }
   if (cls != fec::kClassCritical) {
-    stream_.add(plain, now_ns);
+    stream_.add(plain, now_ns, SendClass::kStream);
     return;
   }
   // 关键包装不进一个片时不能丢, 也不能硬塞进 k=1 — 那会让 BlockSender 走到
@@ -1235,10 +1278,10 @@ void LayeredSender::add(std::uint8_t cls, std::span<const std::uint8_t> plain,
   // 动作, 同时把次数记下来: 降级本身说明调用方把大类流量误标成了关键.
   if (plain.size() + crypto::kTagLen > critical_.config().shard_max) {
     demoted_ += 1;
-    stream_.add(plain, now_ns);
+    stream_.add(plain, now_ns, SendClass::kStream);
     return;
   }
-  critical_.add(plain, now_ns);
+  critical_.add(plain, now_ns, SendClass::kCritical);
   sync_critical_ids();
 }
 
@@ -1299,7 +1342,13 @@ double LayeredSender::adaptive_loss_est(std::int64_t now_ns) {
   return std::clamp(stream_.stats().blocks > 0 ? ps : pc, 0.0, 1.0);
 }
 
-std::uint8_t LayeredSender::adaptive_copies_for(double p) const {
+std::uint8_t LayeredSender::adaptive_copies_for(double p,
+                                                std::int64_t now_ns) const {
+  // 排队拥塞时不再加副本: 这一刻的丢包是排队溢出, 加副本只会把同一条
+  // 已经满的路径压得更满, 把"丢一点"变成"全部排队十几秒".
+  if (congested(now_ns)) {
+    return 0;
+  }
   const double q = static_cast<double>(ctl_.target_ppm()) / 1e6;
   const std::uint8_t max_m =
       std::min<std::uint8_t>(critical_.config().max_m, kCriticalMaxParity);
@@ -1333,7 +1382,7 @@ void LayeredSender::adaptive_flush_encoding(
       copies_ok = false;
     }
   }
-  const std::uint8_t mc = adaptive_copies_for(p);
+  const std::uint8_t mc = adaptive_copies_for(p, now_ns);
   const double fail_c =
       copies_ok ? std::pow(p, static_cast<double>(mc) + 1.0) : 2.0;
   std::uint64_t cost_c = 0;
@@ -1415,10 +1464,16 @@ void LayeredSender::adaptive_flush_encoding(
     }
   }
 
+  const bool cong = congested(now_ns);
+  if (cong && stream_ok) {
+    // 拥塞期强制走块编码且不追加校验: 块编码本身不妨碍让路,
+    // 多副本放大才是正反馈的来源.
+    use_stream = true;
+  }
   if (use_stream) {
-    stream_.apply_parity(ms);
+    stream_.apply_parity(cong ? 0 : ms);
     for (const auto& fr : frames) {
-      stream_.add_deferred(fr, now_ns);
+      stream_.add_deferred(fr, now_ns, SendClass::kStream);
     }
     stream_.flush(now_ns, nullptr);
     return;
@@ -1426,7 +1481,9 @@ void LayeredSender::adaptive_flush_encoding(
   if (copies_ok) {
     critical_.apply_parity(mc);
     for (const auto& fr : frames) {
-      critical_.add(fr, now_ns);
+      // 来自自适应池的一定是密集流, 即使退化成关键编码也不该排在
+      // 稀疏关键包前面 — 优先级跟流的需求走, 不跟线上 cls 走.
+      critical_.add(fr, now_ns, SendClass::kStream);
     }
     sync_critical_ids();
     return;
@@ -1434,7 +1491,7 @@ void LayeredSender::adaptive_flush_encoding(
   // 两侧都装不下(极端参数): 走 stream 自己的降级路径, 至少不静默丢.
   for (const auto& fr : frames) {
     demoted_ += 1;
-    stream_.add(fr, now_ns);
+    stream_.add(fr, now_ns, SendClass::kStream);
   }
 }
 
@@ -1467,6 +1524,38 @@ void LayeredSender::adaptive_add(std::uint32_t flow,
   const double p = adaptive_loss_est(now_ns);
   const std::int64_t delay = stream_.config().block_delay_ns;
   const std::size_t tag = crypto::kTagLen;
+
+  // 密集确认需要连续 kDenseConfirm 个短间隔包. 两种流区别对待:
+  //  · 从出现起一直发快包的流 (大块流量): 保持原行为, 首个短间隔即按密集走;
+  //  · 已经表现出稀疏节奏的流 (游戏 60Hz): 单次短间隔很常见 (网络排队把两个
+  //    包挤到一起, 或调度补发), 必须先连续 6 个短间隔才确认成密集流. 未确认
+  //    的单次快包仍按关键包直发, 否则会被丢进 stream 队列排在大块流量后面,
+  //    延迟从几毫秒变成几百毫秒.
+  // 确认后在 kDenseHoldNs 的抖动窗内即使偶发一次超过 block_delay 的间隔,
+  // 也仍按密集流走 stream 队列.
+  constexpr int kDenseConfirm = 6;
+  constexpr std::int64_t kDenseHoldNs = 100'000'000;
+  bool dense_flow = false;
+  if (had_last && delay > 0) {
+    if (gap < delay) {
+      if (!f.dense_confirmed) {
+        if (++f.dense_run >= kDenseConfirm) {
+          f.dense_confirmed = true;
+          f.dense_until_ns = now_ns + kDenseHoldNs;
+        }
+      } else if (now_ns + kDenseHoldNs > f.dense_until_ns) {
+        f.dense_until_ns = now_ns + kDenseHoldNs;
+      }
+      dense_flow = f.dense_confirmed || !f.sparse_seen;
+    } else if (f.dense_confirmed && now_ns <= f.dense_until_ns) {
+      // 抖动窗内: 保持密集身份, 但不刷新截止时间.
+      dense_flow = true;
+    } else {
+      f.dense_confirmed = false;
+      f.dense_run = 0;
+      f.sparse_seen = true;
+    }
+  }
   const auto flush_pending = [&]() {
     if (!f.pending.empty()) {
       adaptive_flush_flow(f, now_ns);
@@ -1479,25 +1568,26 @@ void LayeredSender::adaptive_add(std::uint32_t flow,
     flush_pending();
     if (plain.size() + tag <= critical_.config().shard_max) {
       critical_.apply_parity(0);
-      critical_.add(plain, now_ns);
+      critical_.add(plain, now_ns,
+                    dense_flow ? SendClass::kStream : SendClass::kCritical);
       sync_critical_ids();
     } else {
       demoted_ += 1;
-      stream_.add(plain, now_ns);
+      stream_.add(plain, now_ns, SendClass::kStream);
     }
     return;
   }
 
   // 间隔 >= Y: 稀疏/冷却后的首包直接按 k=1 副本发出, 不进池.
-  if (!had_last || delay <= 0 || gap >= delay) {
+  if (!had_last || delay <= 0 || !dense_flow) {
     flush_pending();
     if (plain.size() + tag <= critical_.config().shard_max) {
-      critical_.apply_parity(adaptive_copies_for(p));
-      critical_.add(plain, now_ns);
+      critical_.apply_parity(adaptive_copies_for(p, now_ns));
+      critical_.add(plain, now_ns, SendClass::kCritical);
       sync_critical_ids();
     } else {
       demoted_ += 1;
-      stream_.add(plain, now_ns);
+      stream_.add(plain, now_ns, SendClass::kStream);
     }
     return;
   }
@@ -1555,7 +1645,7 @@ std::int64_t LayeredSender::adaptive_next_deadline() const {
 }
 
 bool LayeredSender::idle() const {
-  if (!stream_.idle() || !critical_.idle()) {
+  if (!stream_.idle() || !critical_.idle() || !pacer_.idle()) {
     return false;
   }
   for (const auto& kv : aflows_) {
@@ -1590,12 +1680,26 @@ int LayeredSender::poll(std::int64_t now_ns,
   if (adaptive_) {
     adaptive_flush_due(now_ns);
   }
-  // 关键流先出. 同一个事件循环里两批都有东西时, 把低延迟的那批排在前面 —
-  // 排在后面不会改变它自己的延迟, 但会在一瞬间把 socket 缓冲让给大块流量.
-  const int c = critical_.poll(now_ns, out);
-  const int s = stream_.poll(now_ns, out);
+  if (!pacer_.enabled()) {
+    // 关键流先出. 同一个事件循环里两批都有东西时, 把低延迟的那批排在前面 —
+    // 排在后面不会改变它自己的延迟, 但会在一瞬间把 socket 缓冲让给大块流量.
+    const int c = critical_.poll(now_ns, out);
+    const int s = stream_.poll(now_ns, out);
+    sync_critical_ids();
+    return c + s;
+  }
+  std::vector<OutFrame> crit;
+  std::vector<OutFrame> strm;
+  critical_.poll_tagged(now_ns, &crit);
+  stream_.poll_tagged(now_ns, &strm);
   sync_critical_ids();
-  return c + s;
+  for (OutFrame& f : crit) {
+    pacer_.enqueue(std::move(f), now_ns);
+  }
+  pacer_.enqueue_stream_batch(std::move(strm), now_ns);
+  const std::size_t before = out->size();
+  pacer_.poll(now_ns, out);
+  return static_cast<int>(out->size() - before);
 }
 
 int LayeredSender::flush(std::int64_t now_ns,
@@ -1606,10 +1710,24 @@ int LayeredSender::flush(std::int64_t now_ns,
   if (adaptive_) {
     adaptive_flush_all(now_ns);
   }
-  const int c = critical_.flush(now_ns, out);
-  const int s = stream_.flush(now_ns, out);
+  if (!pacer_.enabled()) {
+    const int c = critical_.flush(now_ns, out);
+    const int s = stream_.flush(now_ns, out);
+    sync_critical_ids();
+    return c + s;
+  }
+  std::vector<OutFrame> crit;
+  std::vector<OutFrame> strm;
+  critical_.flush_tagged(now_ns, &crit);
+  stream_.flush_tagged(now_ns, &strm);
   sync_critical_ids();
-  return c + s;
+  for (OutFrame& f : crit) {
+    pacer_.enqueue(std::move(f), now_ns);
+  }
+  pacer_.enqueue_stream_batch(std::move(strm), now_ns);
+  const std::size_t before = out->size();
+  pacer_.flush(out);
+  return static_cast<int>(out->size() - before);
 }
 
 std::int64_t LayeredSender::next_deadline_ns(std::int64_t now_ns) const {
@@ -1622,10 +1740,52 @@ std::int64_t LayeredSender::next_deadline_ns(std::int64_t now_ns) const {
       at = c;
     }
   }
+  if (pacer_.enabled()) {
+    const std::int64_t d = pacer_.next_deadline_ns(now_ns);
+    if (d < at) {
+      at = d;
+    }
+  }
   return at;
 }
 
 void LayeredSender::on_feedback(const Feedback& fb, std::int64_t now_ns) {
+  // 发送整形器的交付速率样本: 两条流各自用累计平均块长换算成字节/秒.
+  // 只作面板与温和的拥塞参考, 真正的退让判据是 RTT 相对基线的抬升.
+  if (pacer_.enabled()) {
+    bool have_sample = false;
+    double sample_bps = 0.0;
+    if (rate_prev_fb_ns_ >= 0 && now_ns > rate_prev_fb_ns_) {
+      const std::uint32_t d_stream = fb.delivered >= rate_prev_delivered_
+                                         ? fb.delivered - rate_prev_delivered_
+                                         : 0;
+      const std::uint32_t d_crit =
+          fb.crit_delivered >= rate_prev_crit_delivered_
+              ? fb.crit_delivered - rate_prev_crit_delivered_
+              : 0;
+      const auto& sst = stream_.stats();
+      const auto& cst = critical_.stats();
+      const double avg_stream =
+          sst.blocks > 0
+              ? static_cast<double>(sst.wire) / static_cast<double>(sst.blocks)
+              : 0.0;
+      const double avg_crit =
+          cst.blocks > 0
+              ? static_cast<double>(cst.wire) / static_cast<double>(cst.blocks)
+              : 0.0;
+      const double bytes = static_cast<double>(d_stream) * avg_stream +
+                           static_cast<double>(d_crit) * avg_crit;
+      const double dt = static_cast<double>(now_ns - rate_prev_fb_ns_) / 1e9;
+      if (dt > 0.01) {
+        have_sample = true;
+        sample_bps = bytes * 8.0 / dt;
+      }
+    }
+    pacer_.on_feedback(have_sample, sample_bps, now_ns);
+    rate_prev_fb_ns_ = now_ns;
+    rate_prev_delivered_ = fb.delivered;
+    rate_prev_crit_delivered_ = fb.crit_delivered;
+  }
   if (fb.shards_expected != prev_stream_exp_) {
     prev_stream_exp_ = fb.shards_expected;
     last_stream_sample_ns_ = now_ns;
