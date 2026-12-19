@@ -1,14 +1,13 @@
 # Game Accel
 
 Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-Poly1305), 两条线缆 (UDP / fakeTCP), 单端口, 仅承载 UDP 游戏流量.
-**为什么这样设计**见 `docs/DESIGN.md`; 每一层当时怎么做的, 验出什么见 `docs/STAGES.md`;
+**为什么这样设计, 实测数据是什么**见 `docs/DESIGN.md`;
 出问题怎么查见 `docs/PITFALLS.md`; 还没做什么见 `docs/ISSUES.md`.
 
 | 文档 | 读它的时候 |
 |---|---|
 | 本文 | 想构建, 跑命令, 看面板, 部署 — 只有基础说明 |
-| [`docs/DESIGN.md`](docs/DESIGN.md) | 想改架构之前: 硬约束, 分层边界, 每个取舍的代价与被否决的方案 |
-| [`docs/STAGES.md`](docs/STAGES.md) | 想知道每一层当时怎么做的, 验出什么数字, 踩了什么坑 (过程记录) |
+| [`docs/DESIGN.md`](docs/DESIGN.md) | 想改架构之前: 硬约束, 分层边界, 每个取舍的代价, 实测数字与被否决的方案 |
 | [`docs/OPERATIONS.md`](docs/OPERATIONS.md) | 跨机构建, netns 台, 上真机的纪律, 升级回滚, 多实例 |
 | [`docs/PITFALLS.md`](docs/PITFALLS.md) | 遇到"不通 / 没日志 / 结论反常", 按症状索引 |
 | [`docs/ISSUES.md`](docs/ISSUES.md) | 想知道下一步该改什么 |
@@ -123,7 +122,7 @@ IP 包字节 (重启清零).
 | `simdrop` | 模拟丢片 | `hold` | 流攒批 (生效上限) |
 | `gap` | 流间隔 | `pace` | 发送整形当前速率估算 (Mbps, stream 实际只用其 70%) |
 | `q` | 整形队列积压字节 | `drop` | 整形队列丢弃 (stream/critical) |
-| `bko` | 因 RTT 抬升触发的乘性退让次数 | | |
+| `bko` | 乘性退让次数 (RTT 越线, 反馈交付不足或 RTT 样本过期) | | |
 
 `crit m=0/3` 是正常状态: 0 是当前副本数, 3 是会话协商的上限; 干净链路上就该是 0
 (与直通同形), 丢包升上来才逐级加, 是否动过看 `mchg`. `rxm` 是**对端**在本方向实际发的
@@ -333,20 +332,9 @@ src/proxy/socks5.*           SOCKS5 UDP ASSOCIATE 控制状态机 + 隧道载荷
 src/carrier/tcp_header.*     fakeTCP 的 IPv4+TCP 头构造/解析, seq 回绕算术, ISN, 窗口缩放, SYN 选项
 src/carrier/tcp_state.*      最小 TCP 状态机 (三次握手 + seq/ack 推进; 无重传, 无流控)
 src/carrier/raw_tcp_socket.* raw socket + BPF 过滤 + GRO 拆包
-scripts/netns-lab.sh         双 namespace 测试台
-scripts/check-format.sh      C++ 格式体检: src 是否符合 .clang-format (默认只检查, --fix 才写回)
-scripts/check-docs.sh        文档体检: 死链 + 易漂移数字 (改完文档跑一次)
-scripts/check-text.sh        混排体检: 全角标点 + 中英接缝缺空格 + 列表空行/marker + 帮助输出 (代码块与行内代码豁免)
-scripts/check-secrets.sh     脱敏体检: 真实 IP / 主机名 / 邮箱 / 家目录 / 私钥
-scripts/regress-relay.sh     无 root 的端到端回归 (SOCKS5 → 隧道 → 出口 → 目标)
-scripts/regress-rst.sh       需要 root 的 netns 回归: 伪造 RST 打不掉已建立连接, 握手期 RST 仍致命, 外加两客户端各落一个 worker
-scripts/regress-multi.sh     多实例回归: profile 路径锚点/防火墙名互不覆盖/FEC 关掉时链路仍通 (不需要 root)
-scripts/regress-rtt.sh       探活 RTT 回归: netns + netem 加 140ms 往返, 断言面板 rtt 落在真实区间 (需要 root)
-scripts/regress-hbloss.sh    心跳丢包回归: 直通模式下面板必须报 hbloss, 20% 双向丢包后落在真实区间 (需要 root)
-scripts/regress-socks-udp.sh 业务 RTT 回归: 真实 SOCKS5 UDP → relay → 目标 echo, 断言丢包/往返/与面板一致 (需要 root)
-scripts/regress-retx.sh      模拟重传回归: netem 10% 丢包下两端都出现 retx/dup, 比例约为丢包率的一半 (需要 root)
-scripts/regress-pacing.sh    发送整形回归: 1 Mbit/s 瓶颈下 bulk 灌流, critical game 回程 >=95% 且 p95 <=100ms (需要 root)
-scripts/regress-lowflow-latency.sh 低流量延迟回归: 空载 8s 后 60Hz game 在干净/5% 丢包/轻 stream 下的 p95 不劣化, 整形器不误退让 (需要 root)
+scripts/netns-lab.sh         双 namespace 测试台 (用法见上文)
+scripts/                     其余为开发脚本: 提交前体检 (check-*.sh)、回归 (regress-*.sh) 与老发行版构建 (build-trixie.sh)
+                             体检与回归的选跑/断言/root 要求见 AGENTS.md §1 与各脚本头部; 构建用法见 docs/OPERATIONS.md
 deploy/install.sh            自包含安装: 二进制/配置/PSK/服务单元 (不覆盖已有配置与密钥; --profile 装多实例之一)
 deploy/run.sh                读 ga.conf → 装 nft → exec bin/ga; GA_DRY_RUN=1 只打印命令行; 带 profile 时锚到 profiles/<name>/
 deploy/nftables.conf         nft 后端的 RST 抑制模板 (__TABLE__ / __PORT__ 由 run.sh 注入)

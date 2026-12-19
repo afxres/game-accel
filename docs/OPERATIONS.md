@@ -82,6 +82,8 @@ sha256sum /opt/ga/bin/ga     # 两端必须一致
 /opt/ga/bin/ga version       # commit 行应是同一修订 (含未提交改动的 -dirty 后缀)
 ```
 
+`ga version` 会输出编译进二进制的 git 提交 hash: 提交之后线上二进制报的仍是旧提交 (工作区有改动时带 `-dirty` 后缀), 所以每次提交后要考虑重新构建并重新部署三端, 别让线上停在旧提交上.
+
 客户端有几个 profile 就重启几个 (`ga-client@<profile-a>`, `ga-client@<profile-b>`, ...); 二进制是共享的,
 所以升级必须让所有实例都重启, 否则一半新一半旧.
 

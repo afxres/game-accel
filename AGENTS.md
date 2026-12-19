@@ -36,6 +36,8 @@
 | PING/PONG 载荷或 `hbloss` | `sudo scripts/regress-hbloss.sh` | 直通模式 + 20% 双向丢包, 面板报出 hbloss 且落在真实区间 | 是 |
 | FEC 控制环, 丢包率与倍率的联动 (`metrics/loss_monitor`, `wire/block_link`, `wire/fec_negotiation`) | `sudo scripts/regress-fec-loss.sh build/ga` | 干净链路上 m 停在初值 0 且 mchg 为 0 (块层与直通同形); 双向 10% 丢包下 m>0 且面板 loss 命中; 撤掉丢包后 m 退回 0; 三段自动切换, 业务回程 ≥90% | 是 |
 | 握手版本/会话选项 (`crypto/handshake`, `crypto/session`, `wire/fec_negotiation`) | `ctest -R unit` + 手工 loopback (见下) | 两端都按 RESP 回显的生效值建块层; 服务端收 `--fec` 必须报错; 非法选项拒绝会话并指出是哪一项 | 否 |
+| 无缝 rekey (`--rekey-ms`, 双代会话) | `bash scripts/regress-rekey.sh` | clean 与片级 20% 丢包两轮: 每轮 ≥3 次 rekey 成功提升且 fallback=0; clean 回程全到, lossy ≥90%; 面板 bad/outer 为 0, 无认证失败, 两端存活 | 否 |
+| 高丢包下的无缝 rekey (握手帧与业务片一起丢) | `sudo scripts/regress-rekey-loss.sh build/ga` | netem 20% 双向丢包: 业务回程 ≥90%, ≥3 次 rekey 提升且 fallback=0, 无密钥确认/认证失败, 两端存活 | 是 |
 | 中继, SOCKS5 UDP 封装, 业务路径 | `sudo scripts/regress-socks-udp.sh` | 真实 SOCKS5 UDP → relay → 目标 echo; 零丢包, 往返与面板 rtt 相差 ≤40ms | 是 |
 | fakeTCP 手工诊断 (`raw-*`, `tcp-*`) | `sudo scripts/regress-raw-tcp.sh build/ga` + `sudo scripts/regress-raw-probe.sh build/ga` | 手搓的 IPv4+TCP 被真实内核接受 (RST); 坏校验和必须被静默丢掉; accept/connect 完成三次握手并原样回显 | 是 |
 | SOCKS5 UDP 探针, 静态映射, 流表回收 | `sudo scripts/regress-socks-probe.sh build/ga` | UDP ASSOCIATE 后 5 发全回; 空闲超过 TTL 后两端 expired 增长且新包仍通; 第 65 条流触发淘汰后两端的流表稳定在 64, pinned 流不被换掉 | 是 |
@@ -59,12 +61,8 @@ socks-udp 同时比对面板与 netem 设定, 两边都在骗人的时候才会�
 `SIGTERM → __gcov_dump()` 的钩子), 再把 `ctest` (unit / selftest / cli_smoke),
 `regress-relay.sh`, `regress-rst.sh` 全部跑一遍, 最后 `lcov --capture`.
 主循环和 raw 真收发的大头在 netns 回归里, 只跑前两条不会覆盖它们: 要量这部分,
-把 `regress-hbloss.sh`, `regress-rtt.sh`, `regress-retx.sh`, `regress-rekey.sh`,
-`regress-rekey-loss.sh`, `regress-fec-loss.sh`, `regress-socks-udp.sh`,
-`regress-open-fatal.sh`, `regress-raw-tcp.sh`, `regress-raw-probe.sh`,
-`regress-socks-probe.sh`, `regress-reconnect.sh`, `soak-reconnect.sh`,
-`regress-pacing.sh`, `regress-lowflow-latency.sh` 也按 "按改动面追加的回归"
-那一节的方式跑一遍 (都要 root).
+把 §1 回归表里标 `是` 的其余脚本, 加上无 root 的 `regress-rekey.sh`, 也按那一节
+的方式跑一遍.
 用普通构建量出来的数字会把服务端整条路径报成 0; `-DGA_COVERAGE=ON` 的产物
 也**不是**发布包 (`-O0` + 信号钩子).
 
@@ -92,8 +90,8 @@ socks-udp 同时比对面板与 netem 设定, 两边都在骗人的时候才会�
 
 - **部署不写流水账.** `OPERATIONS.md` 只回答"怎么升, 怎么退, 哪里会踩坑": 版本, 端口,
   路径以现场配置为准, 不留两端现状快照. 换了哪个 sha, 备份叫什么, 面板打了什么数字,
-  都不单独记. 部署时量的延迟, 丢包, 容量属于证据, 记进 `STAGES.md`, 写成"条件 + 数字 +
-  结论", 不写操作旁白.
+  都不单独记. 部署时量的延迟, 丢包, 容量属于证据, 记进 `DESIGN.md` 的对应小节, 写成
+  "条件 + 数字 + 结论", 不写操作旁白.
 - **不写会漂的数字**: 项数, 代码行数, 提交数, `文件:行号`, 两端当前部署的版本与 sha. 行数要现算, 引用代码用符号名
   (`ExitRelay`, `fp->sock.recv`). 这些一写下来, 下一个提交就让它变成谎话.
 - **改代码顺手改注释**. 注释里"见 README 某节""见 ISSUES 的 Pn"这类指向, 迁移一次就会失效;
