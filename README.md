@@ -325,7 +325,7 @@ src/fec/shard.h              片头 11 字节 (内层校验, 线上被外层掩�
 src/wire/block_link.*        攒块 → 加密 → 切片 → 校验 → 交织 → 发; 收侧槽位, 交付, 观测结算;
                              分层 (`LayeredSender`: 关键流副本 / 连续流块编码, 共用一条块号序列)
 src/wire/feedback.*          接收侧观测回传 (44 字节累计计数器, 含分类交付数), 发送侧据差值定倍率
-src/wire/send_pacer.*        发送侧整形: 有界优先级队列 + critical/stream 两本令牌桶 + RTT 退让
+src/wire/send_pacer.*        发送侧整形: 有界优先级队列 + stream 令牌桶 (critical 直发) + RTT 退让
 src/wire/fec_negotiation.*   会话选项: 客户端的 FEC 请求 / 服务端的校验与夹住 / 定长编解码
 src/tools/fec_tools.*        FEC 自检 + `ga fec-sim` 离线验证台
 src/tools/cli.*              隧道两端的参数表: 解析、角色过滤 (client/server) 与 `--help` 同源
@@ -346,6 +346,7 @@ scripts/regress-hbloss.sh    心跳丢包回归: 直通模式下面板必须报 
 scripts/regress-socks-udp.sh 业务 RTT 回归: 真实 SOCKS5 UDP → relay → 目标 echo, 断言丢包/往返/与面板一致 (需要 root)
 scripts/regress-retx.sh      模拟重传回归: netem 10% 丢包下两端都出现 retx/dup, 比例约为丢包率的一半 (需要 root)
 scripts/regress-pacing.sh    发送整形回归: 1 Mbit/s 瓶颈下 bulk 灌流, critical game 回程 >=95% 且 p95 <=100ms (需要 root)
+scripts/regress-lowflow-latency.sh 低流量延迟回归: 空载 8s 后 60Hz game 在干净/5% 丢包/轻 stream 下的 p95 不劣化, 整形器不误退让 (需要 root)
 deploy/install.sh            自包含安装: 二进制/配置/PSK/服务单元 (不覆盖已有配置与密钥; --profile 装多实例之一)
 deploy/run.sh                读 ga.conf → 装 nft → exec bin/ga; GA_DRY_RUN=1 只打印命令行; 带 profile 时锚到 profiles/<name>/
 deploy/nftables.conf         nft 后端的 RST 抑制模板 (__TABLE__ / __PORT__ 由 run.sh 注入)

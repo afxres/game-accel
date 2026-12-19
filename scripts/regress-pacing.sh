@@ -2,13 +2,13 @@
 # 回归: 瓶颈链路下发送整形与 critical 优先 (需要 root + netns + tc).
 #
 # 形状: netns 双向 5ms 延迟, 客户端出口限速 1 Mbit/s; 一条 bulk 流持续灌满,
-# 同时一条 60Hz 的 game 流往返. 整形器会退让到下限并靠令牌桶限速, bulk 排
-# stream, game 排 critical.
+# 同时一条 60Hz 的 game 流往返. 整形器把 bulk 限在 stream 令牌桶里并整批丢弃
+# 放不下的块, game 走 critical 直发.
 #
 # 断言:
 #   · bulk 灌流期间 game 回程 >= 95%
 #   · game RTT p95 <= 100ms (瓶颈处只允许 critical 串行化 + 很小排队, 不是秒级积压)
-#   · 客户端面板出现 bko >= 1 (RTT 抬升确实触发过退让)
+#   · stream 确实触发过整形侧丢弃 (准入/限速在起作用), 且估算速率没有失控
 #   · 两端进程存活, 无认证失败
 #
 # 用法: sudo scripts/regress-pacing.sh [build/ga]
@@ -269,11 +269,19 @@ awk -v v="$LOAD_P95" 'BEGIN{exit !(v <= 100.0)}' || {
   echo "FAIL: bulk 灌流期间 game p95 过高 (${LOAD_P95}ms)" >&2
   FAIL=1
 }
-BKO=$(awk '/bko /{for (i = 1; i <= NF; i++) if ($i == "bko") v = $(i + 1)} END{print v + 0}' "$RUNDIR/client.log")
-if [ "$BKO" -lt 1 ]; then
-  echo "FAIL: 客户端面板没有出现退让 (bko=${BKO})" >&2
+LAST_PACE=$(grep -oE 'pace [0-9.]+Mbps q [0-9]+ drop [0-9]+/[0-9]+ bko [0-9]+' "$RUNDIR/client.log" | tail -n 1)
+DROP_STREAM=$(awk '{for (i = 1; i <= NF; i++) if ($i == "drop") {split($(i + 1), a, "/"); print a[1] + 0}}' <<<"$LAST_PACE")
+PACE_MBPS=$(awk '{print $2 + 0}' <<<"$LAST_PACE")
+if [ "${DROP_STREAM:-0}" -lt 1 ]; then
+  echo "FAIL: 客户端整形器没有丢弃过 stream 批次 (${LAST_PACE:-no pace line})" >&2
   FAIL=1
 fi
+# stream_share=0.7, 1Mbit 瓶颈下估算速率应稳定在个位数 Mbps 以内;
+# 放手不管会按 feedback 一路抬到几十 Mbps.
+awk -v v="${PACE_MBPS:-0}" 'BEGIN{exit !(v > 0.2 && v <= 3.0)}' || {
+  echo "FAIL: 客户端估算速率异常 (${LAST_PACE:-no pace line})" >&2
+  FAIL=1
+}
 if grep -q "auth_fail [1-9]" "$RUNDIR/client.log" "$RUNDIR/server.log"; then
   echo "FAIL: 出现认证失败" >&2
   FAIL=1
@@ -288,4 +296,4 @@ if [ "$FAIL" -ne 0 ]; then
   grep -E '\[client FEC|\[socks5\]' "$RUNDIR/client.log" | tail -n 8 >&2
   exit 1
 fi
-echo "PASS: 瓶颈链路下 critical game 仍可用, 整形退让生效 (bko=${BKO})"
+echo "PASS: 瓶颈链路下 critical game 仍可用, stream 限速与丢弃生效 (drop=${DROP_STREAM}, rate=${PACE_MBPS}Mbps)"

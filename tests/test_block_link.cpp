@@ -1159,7 +1159,8 @@ TEST_SUITE("adaptive relay sender") {
     snd->add(ga::fec::kAdaptiveMode, sparse, t0 + 800'000, 2);
     std::vector<std::vector<std::uint8_t>> out;
     snd->poll(t0 + 800'000, &out);
-    CHECK(out.empty());  // 令牌为 0, 九帧都还在整形队列里
+    // critical 不等令牌: 稀疏包立即出队; stream 令牌为 0 仍留在队列里.
+    REQUIRE(out.size() == 2);
     snd->poll(t0 + 20'000'000, &out);
     REQUIRE(out.size() == 9);
 

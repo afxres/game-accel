@@ -7,7 +7,7 @@
 #include <limits>
 #include <vector>
 
-// 发送侧整形器: 有界优先级队列 + critical / stream 两本独立令牌桶.
+// 发送侧整形器: 有界优先级队列 + stream 令牌桶 (critical 不排队, 立即发).
 //
 // 为什么放在这里而不是 carrier/: carrier 是冻结层, 只管报文的收发. 拥塞控制,
 // 优先级与丢弃策略属于载荷层策略; 而且 fakeTCP 本身不重传也不减速, 不在上层
@@ -59,7 +59,7 @@ struct PaceConfig {
   std::int64_t congestion_hold_ns = 1'000'000'000;
   std::int64_t backoff_min_gap_ns = 100'000'000;
   // RTT 一旦高过阈值 (哪怕只是单个样本, 还没到退让程度) 就暂停 stream 这么久:
-  // 关键包用自己的令牌桶继续走, 让瓶颈队列先排空, 用一点 stream 吞吐换 critical
+  // 关键包不受限继续走, 让瓶颈队列先排空, 用一点 stream 吞吐换 critical
   // 不被排在前面的 stream 字节堵住.
   std::int64_t stream_pause_ns = 120'000'000;
   // 任意一次 RTT 越线之后, 至少这么久 (且无新的越线样本) 才允许再抬速:
@@ -117,7 +117,8 @@ class SendPacer {
   void enqueue_stream_batch(std::vector<OutFrame>&& frames,
                             std::int64_t now_ns);
 
-  // 按令牌桶与严格优先级出队; 发不出去的留在队列里等 next_deadline_ns.
+  // 按优先级出队: critical 立即发 (不受估算速率限制, 避免空载退让后反而把
+  // 关键包压住); stream 按令牌桶限速, 发不出去的留在队列里等 next_deadline_ns.
   void poll(std::int64_t now_ns, std::vector<std::vector<std::uint8_t>>* out);
 
   // 收尾时无视令牌桶把队列排空.
@@ -157,7 +158,6 @@ class SendPacer {
   std::size_t queued_bytes_ = 0;
   std::size_t crit_bytes_ = 0;
   std::size_t stream_frame_bytes_ = 0;
-  double crit_tokens_ = 0.0;
   double stream_tokens_ = 0.0;
   std::int64_t last_refill_ns_ = 0;
   bool have_refill_ = false;
@@ -184,6 +184,9 @@ class SendPacer {
   std::int64_t stream_paused_until_ns_ =
       std::numeric_limits<std::int64_t>::min();
   std::int64_t last_high_rtt_ns_ = std::numeric_limits<std::int64_t>::min();
+  // 最近一次真的发出了 stream 帧的时刻. RTT 抖动只有在 stream 确实在跑时才算
+  // 本整形器造成的排队证据, 否则空载/纯关键流的路径抖动不该压低速率.
+  std::int64_t last_stream_send_ns_ = std::numeric_limits<std::int64_t>::min();
   PaceStats stats_{};
 };
 

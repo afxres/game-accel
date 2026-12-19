@@ -32,7 +32,7 @@ PaceConfig cfg_for(double bps) {
 
 }  // namespace
 
-TEST_CASE("SendPacer 严格优先级且按令牌桶限速") {
+TEST_CASE("SendPacer critical 立即发 stream 按令牌桶限速") {
   SendPacer p;
   p.configure(cfg_for(8'000'000.0), 0);
   std::vector<std::vector<std::uint8_t>> out;
@@ -40,15 +40,18 @@ TEST_CASE("SendPacer 严格优先级且按令牌桶限速") {
   p.enqueue(frame(1000, 0xBB, SendClass::kCritical), 0);
   CHECK(p.queue_bytes() == 2000);
 
+  // critical 不排令牌桶: 同一轮立即出, stream 等令牌.
   p.poll(0, &out);
-  CHECK(out.empty());
+  REQUIRE(out.size() == 1);
+  CHECK(out[0][0] == 0xBB);
+  CHECK(p.queue_bytes() == 1000);
   CHECK(p.next_deadline_ns(0) > 0);
 
-  // 8 Mbps = 1,000,000 B/s, 2ms 够两个桶各发一帧: 先出 critical, 再出 stream.
+  // 8 Mbps = 1,000,000 B/s, 2ms 后 stream 令牌够了.
+  out.clear();
   p.poll(2'000'000, &out);
-  REQUIRE(out.size() == 2);
-  CHECK(out[0][0] == 0xBB);
-  CHECK(out[1][0] == 0xAA);
+  REQUIRE(out.size() == 1);
+  CHECK(out[0][0] == 0xAA);
   CHECK(p.idle());
 }
 
@@ -212,4 +215,52 @@ TEST_CASE("SendPacer 空闲时不抬速") {
   CHECK(p.stats().rate_bps == doctest::Approx(4'000'000.0));
   p.on_feedback(false, 0.0, 400'000'000);
   CHECK(p.stats().rate_bps == doctest::Approx(4'000'000.0));
+}
+
+TEST_CASE("SendPacer 空载 RTT 抖动不压低速率也不压住 critical") {
+  SendPacer p;
+  PaceConfig c = cfg_for(4'000'000.0);
+  c.growth = 1.1;
+  c.backoff = 0.5;
+  p.configure(c, 0);
+
+  // 先给几发关键包: 关键流不进令牌桶, 每发都必须立即出队.
+  std::vector<std::vector<std::uint8_t>> out;
+  p.on_rtt_sample(100'000'000, 0);
+  p.enqueue(frame(100, 0xC1, SendClass::kCritical), 1'000'000);
+  p.poll(1'000'000, &out);
+  REQUIRE(out.size() == 1);
+  CHECK(out[0][0] == 0xC1);
+  p.enqueue(frame(100, 0xC2, SendClass::kCritical), 2'000'000);
+  p.poll(2'000'000, &out);
+  REQUIRE(out.size() == 2);
+  CHECK(out[1][0] == 0xC2);
+
+  // 空载没有任何 stream, 但 RTT 连续因路径抖动越过阈值: 不 trim/退让/停 stream,
+  // 也不能把 congested 置起来 (否则自适应会停加 FEC 副本).
+  for (int i = 0; i < 6; ++i) {
+    p.on_rtt_sample((120 + i * 5) * 1'000'000LL, (100 + i * 100) * 1'000'000LL);
+  }
+  CHECK(p.stats().rate_bps == doctest::Approx(4'000'000.0));
+  CHECK(p.stats().backed_off == 0);
+  CHECK_FALSE(p.congested(200'000'000));
+}
+
+TEST_CASE("SendPacer 有 stream 在跑时 RTT 越线仍会退让") {
+  SendPacer p;
+  PaceConfig c = cfg_for(4'000'000.0);
+  c.growth = 1.1;
+  c.backoff = 0.5;
+  p.configure(c, 0);
+  p.on_rtt_sample(100'000'000, 0);
+  for (int i = 0; i < 20; ++i) {
+    p.enqueue(frame(1000, 0xD0, SendClass::kStream), 0);
+  }
+  std::vector<std::vector<std::uint8_t>> out;
+  p.poll(5'000'000, &out);
+  REQUIRE(!out.empty());
+  CHECK(!p.idle());
+  p.on_rtt_sample(300'000'000, 300'000'000);
+  CHECK(p.congested(300'000'000));
+  CHECK(p.stats().rate_bps < 4'000'000.0);
 }

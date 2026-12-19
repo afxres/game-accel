@@ -15,7 +15,6 @@ void SendPacer::configure(const PaceConfig& cfg, std::int64_t now_ns) {
   enabled_ = true;
   stream_frame_bytes_ = 0;
   rate_bps_ = std::clamp(cfg_.initial_bps, cfg_.min_bps, cfg_.max_bps);
-  crit_tokens_ = 0.0;
   stream_tokens_ = 0.0;
   last_refill_ns_ = now_ns;
   have_refill_ = true;
@@ -36,6 +35,7 @@ void SendPacer::configure(const PaceConfig& cfg, std::int64_t now_ns) {
   last_backoff_ns_ = std::numeric_limits<std::int64_t>::min();
   stream_paused_until_ns_ = std::numeric_limits<std::int64_t>::min();
   last_high_rtt_ns_ = std::numeric_limits<std::int64_t>::min();
+  last_stream_send_ns_ = std::numeric_limits<std::int64_t>::min();
   stats_ = PaceStats{};
   sync_stats(now_ns);
 }
@@ -66,7 +66,6 @@ void SendPacer::refill(std::int64_t now_ns) {
   }
   const double dt = static_cast<double>(now_ns - last_refill_ns_) / 1e9;
   const double cap = burst_bytes();
-  crit_tokens_ = std::min(cap, crit_tokens_ + dt * rate_bps_ / 8.0);
   const double stream_rate = rate_bps_ * cfg_.stream_share;
   stream_tokens_ = std::min(cap, stream_tokens_ + dt * stream_rate / 8.0);
   last_refill_ns_ = now_ns;
@@ -157,13 +156,8 @@ void SendPacer::poll(std::int64_t now_ns,
   refill(now_ns);
   for (;;) {
     if (!crit_.empty()) {
+      // critical 不排令牌桶: 估算速率是为 stream 设的, 不能让关键包等它.
       const std::size_t need = crit_.front().bytes.size();
-      if (crit_tokens_ + kTokenEps < static_cast<double>(need)) {
-        // critical 在等令牌时不发 stream: 严格优先级是按时隙说的, 不只是
-        // 在同一轮里排个先后.
-        break;
-      }
-      crit_tokens_ = std::max(0.0, crit_tokens_ - static_cast<double>(need));
       queued_bytes_ -= need;
       crit_bytes_ -= need;
       out->push_back(std::move(crit_.front().bytes));
@@ -182,6 +176,7 @@ void SendPacer::poll(std::int64_t now_ns,
       queued_bytes_ -= need;
       out->push_back(std::move(stream_.front().bytes));
       stream_.pop_front();
+      last_stream_send_ns_ = now_ns;
       stats_.sent_bytes += need;
       stats_.sent_frames += 1;
       continue;
@@ -208,7 +203,6 @@ void SendPacer::flush(std::vector<std::vector<std::uint8_t>>* out) {
   stream_.clear();
   queued_bytes_ = 0;
   crit_bytes_ = 0;
-  crit_tokens_ = 0.0;
   stream_tokens_ = 0.0;
   stats_.queued_bytes = 0;
 }
@@ -223,21 +217,7 @@ std::int64_t SendPacer::next_deadline_ns(std::int64_t now_ns) const {
   }
   const double cap = burst_bytes();
   if (!crit_.empty()) {
-    const double avail = std::min(cap, crit_tokens_ + dt_s * rate_bps_ / 8.0);
-    const double need = static_cast<double>(crit_.front().bytes.size());
-    if (avail + kTokenEps >= need) {
-      return now_ns;
-    }
-    const double deficit = need - avail + 1.0;
-    double dt_ns = deficit * 8.0 / rate_bps_ * 1e9;
-    if (dt_ns < 1.0) {
-      dt_ns = 1.0;
-    }
-    const double wake = static_cast<double>(now_ns) + std::ceil(dt_ns);
-    if (wake >= static_cast<double>(std::numeric_limits<std::int64_t>::max())) {
-      return std::numeric_limits<std::int64_t>::max();
-    }
-    return static_cast<std::int64_t>(wake);
+    return now_ns;
   }
   // critical 队列为空, stream 才有资格排.
   if (!stream_.empty() && now_ns < stream_paused_until_ns_) {
@@ -320,7 +300,7 @@ void SendPacer::on_feedback(bool have_delivered, double delivered_bps,
   last_fb_dropped_ = stats_.dropped_stream + stats_.dropped_critical;
 
   if (have_rtt_ && last_rtt_sample_ns_ >= 0 &&
-      now_ns - last_rtt_sample_ns_ > cfg_.rtt_stale_ns && queued_bytes_ > 0) {
+      now_ns - last_rtt_sample_ns_ > cfg_.rtt_stale_ns && !stream_.empty()) {
     backoff(now_ns);
     // 同一段无样本期只退让一次: 否则在 PONG 恢复前每个 feedback 都乘性退让,
     // 一次偶发心跳丢失就会把速率打到下限.
@@ -342,7 +322,7 @@ void SendPacer::on_feedback(bool have_delivered, double delivered_bps,
       last_high_rtt_ns_ == std::numeric_limits<std::int64_t>::min() ||
       now_ns - last_high_rtt_ns_ >= cfg_.grow_cooldown_ns;
   if (rtt_fresh && rtt_clean && cooled && !congested(now_ns) &&
-      queued_bytes_ > 0 && now_ns >= stream_paused_until_ns_) {
+      !stream_.empty() && now_ns >= stream_paused_until_ns_) {
     rate_bps_ =
         std::min(cfg_.max_bps, rate_bps_ * cfg_.growth + cfg_.growth_add_bps);
   }
@@ -383,6 +363,22 @@ void SendPacer::on_rtt_sample(std::int64_t rtt_ns, std::int64_t now_ns) {
     // 只要样本越线就先停 stream 让瓶颈队列排空; critical 不受影响.
     if (now_ns + cfg_.stream_pause_ns > stream_paused_until_ns_) {
       stream_paused_until_ns_ = now_ns + cfg_.stream_pause_ns;
+    }
+    // 整形器当前根本没在发 stream (空载, 或只有稀疏 critical 帧): 这时 RTT
+    // 抬升是路径自身的抖动/基线漂移, 不是本整形器排出来的队列. 不能让它
+    // trim/退让/锁死速率, 否则下一次关键流(含 FEC 副本)或 stream 启动时会
+    // 被低速令牌桶压住, 表现为空载后首包延迟升高与丢包.
+    const bool stream_active =
+        !stream_.empty() ||
+        (last_stream_send_ns_ != std::numeric_limits<std::int64_t>::min() &&
+         now_ns - last_stream_send_ns_ <= cfg_.rtt_stale_ns);
+    if (!stream_active) {
+      high_streak_ = 0;
+      if (have_rtt_) {
+        rtt_base_ns_ = base;
+      }
+      sync_stats(now_ns);
+      return;
     }
     const std::int64_t severe = base + slack * 3;
     // 连续两个样本都高 (200ms 的重叠排队) 或单个样本远超阈值才重退让:
