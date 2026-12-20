@@ -50,7 +50,7 @@ ssh node-b 'sudo install -m755 /tmp/ga /opt/ga/bin/ga'
 
 ## 3. 在共享 IP 的 VPS 上的纪律
 
-这套东西的两个组成部分 — raw socket 和 iptables — 本身就"看起来像攻击". 在共享 IP 的 VPS 上,
+这套东西的两个组成部分 — raw socket 和防火墙规则 — 本身就"看起来像攻击". 在共享 IP 的 VPS 上,
 一次配错可能直接换来滥用工单; 而没有物理接触, 出事只能走服务商控制台救援.
 
 1. **不扫端口.** fakeTCP 只发往配置里写死的端口. 让 raw socket 向未知端口发 SYN, 在 IDS 看来就是端口扫描.
@@ -62,11 +62,12 @@ ssh node-b 'sudo install -m755 /tmp/ga /opt/ga/bin/ga'
 5. **不用 `--raw-mode icmp`.** ICMP 伪装最容易触发滥用检测, 收益也最低.
 6. **不对第三方目标做任何测试.** 只连自己那两台机器.
 
-开发机里没有 `iptables`, 只有 `nft`; 真机上两者的路径都在 `/usr/sbin`, 普通用户 PATH 不含
-(这个假阴性见 `PITFALLS.md` 2). 上真机后同一条规则**两端都要配**, 缺一边就会被自己的内核删掉
-半连接; 两种后端的写法见 `README.md` 的"防火墙"一节.
+`iptables` / `nft` 通常在 `/usr/sbin`, 而普通用户的 PATH 不含 (这个假阴性见 `PITFALLS.md` 2).
+上真机后同一条规则**两端都要配**, 缺一边就会被自己的内核删掉半连接; 两种后端的写法见
+`README.md` 的"防火墙"一节.
 
-真机上还应加 `-s <对端地址>` 限定: 无差别丢 RST 会影响宿主其它 TCP 流.
+真机上还应收窄源地址: nft 模板里加 `ip saddr <对端地址>`, iptables 规则里加 `-s <对端地址>`;
+无差别丢 RST 会影响宿主其它 TCP 流.
 
 ## 4. 升级与回滚
 
@@ -145,10 +146,11 @@ datagram 被丢弃 (不是链路坏了, 是有人发了不该发的尺寸).
 ```
 
 ```bash
-sudo deploy/install.sh --profile lab      # 建目录, 拷模板, 注册 ga-client@.service
+sudo deploy/install.sh --profile lab /opt/ga client   # 建目录, 拷模板; 没有 psk 会 exit 1 (预期)
 sudo $EDITOR /opt/ga/profiles/lab/ga.conf
-sudo scp <server>:/opt/ga/psk /opt/ga/profiles/lab/psk   # 权限 0600
-sudo deploy/install.sh --profile lab      # 有 psk 后再跑一次, 这次才 enable
+scp <server>:/opt/ga/psk /tmp/ga-psk
+sudo install -m600 /tmp/ga-psk /opt/ga/profiles/lab/psk && rm -f /tmp/ga-psk
+sudo deploy/install.sh --profile lab /opt/ga client   # 有 psk 后再跑一次, 注册 ga-client@.service
 sudo systemctl enable --now ga-client@lab
 journalctl -u ga-client@lab -f
 ```

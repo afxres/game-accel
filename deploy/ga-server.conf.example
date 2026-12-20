@@ -43,5 +43,6 @@ FW_ENABLE=1
 # auto = 有 nft 就用 nft, 否则用 iptables; 想钉死后端就写 nft 或 iptables.
 FW_BACKEND=auto
 
-# nft 的表名 / iptables 的链名. 同机部署多个实例或客户端与服务端同机时要错开, 否则互相覆盖.
+# nft 的表名 / iptables 的链名. 省略时服务端用 ga, 客户端按 profile 生成 ga_<name>.
+# 同机部署多个实例或客户端与服务端同机时要错开, 否则互相覆盖.
 FW_NAME=ga

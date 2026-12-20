@@ -1,8 +1,9 @@
 #!/bin/bash
 # 把构建产物装成一个自包含目录.
 #
-# sudo deploy/install.sh                     # 服务端 → /opt/ga
-# sudo deploy/install.sh --profile lab       # 客户端 → /opt/ga/profiles/lab
+# sudo deploy/install.sh                             # 服务端 → /opt/ga
+# sudo deploy/install.sh --profile lab /opt/ga client # 客户端 → /opt/ga/profiles/lab
+# 客户端首次安装还没有 psk 时只建目录与模板并 exit 1, 拷入 psk 后再跑一次.
 #
 # 客户端**只有模板单元一种形态**: `ga-client@<profile>`. 单实例就是只装一个 profile,
 # 不再维护第二份 "单实例专用" 的单元文件 — 两份单元只差 ExecStart 带不带 %i, 却会让
@@ -123,6 +124,9 @@ if [[ "$NEED_PSK" == 0 ]]; then
   fi
   if id -u ga >/dev/null 2>&1; then
     chown ga:ga "$INST_CONF" "$PSK_PATH" 2>/dev/null || true
+    if [[ -n "$PROFILE" ]]; then
+      chown ga:ga "$P_DIR" 2>/dev/null || true
+    fi
   fi
 
   # systemd 注册失败不是安装失败: 装到 ~/ga 用 setcap 跑是合法用法,

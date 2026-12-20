@@ -49,7 +49,7 @@ ctest --test-dir build --output-on-failure
 | `ga raw-probe --peer <ip:port> [--payload s] [--corrupt-checksum]` | ✅ | 发一个伪 TCP 段并打印回包 |
 | `ga tcp-accept --port <n> [--count n]` | ✅ | 被动方: 三次握手 + echo |
 | `ga tcp-connect --peer <ip:port> [--count n] [--payload s]` | ✅ | 主动方: 三次握手 + 发载荷等回显 |
-| `ga socks-probe probe --proxy <ip:port> --target <ip:port> [--count n] [--interval s] [--payload n]` | ✅ | 真走一遍 SOCKS5 UDP ASSOCIATE, 逐个校验回程地址与载荷, 末行 `RESULT OK\|FAIL` |
+| `ga socks-probe probe --proxy <ip:port> --target <ip:port> [--count n] [--interval s] [--payload n]` | | 真走一遍 SOCKS5 UDP ASSOCIATE, 逐个校验回程地址与载荷, 末行 `RESULT OK\|FAIL` |
 | `ga socks-probe echo --port <n> [--bind 127.0.0.1] [--seconds n]` | | 对端临时回显: `udp-echo` 空闲 5 秒就退, 当不了跨机验证的对端 |
 | `ga stats-sim --table [--rate-kbps n] [--loss p]` | | 算 k → 冗余 → 块延迟 → 失块率的表 |
 | `ga stats-sim --trace [--seconds n] [--loss p] [--burst n] [--k n]` | | 在合成丢包轨迹 (Gilbert-Elliott) 上跑倍率控制环 |
@@ -169,24 +169,26 @@ sudo scripts/netns-lab.sh down               # 删 ns, veth/路由/表随之消�
   ga.conf         KEY=VALUE, 值不含空格
   psk             32 字节, 0600 (组/其他人有权限时进程拒绝启动)
   nftables.conf   RST 抑制模板, 表名与端口由 run.sh 注入
-  run.sh          读 ga.conf → 装 nft → exec bin/ga
+  run.sh          读 ga.conf → 装 RST 抑制规则 (nft / iptables) → exec bin/ga
+  profiles/<name>/ga.conf, psk   客户端实例 (0700 目录, 0600 文件)
 ```
 
 安装 (`deploy/` 里的文件随仓库走, 重装覆盖的是二进制与脚本, 不是配置):
 
 ```
-sudo deploy/install.sh                 # 服务端 → /opt/ga
-sudo deploy/install.sh /opt/ga client  # 客户端
+sudo deploy/install.sh                                 # 服务端 → /opt/ga
+sudo deploy/install.sh --profile <name> /opt/ga client # 客户端 → /opt/ga/profiles/<name>
 ```
 
 **`psk` 只在服务端生成, 客户端一律从服务端拷.** PSK 是对称的, 两端必须逐字节相同;
 客户端如果在本地 `keygen`, 得到的是一把**不同的**钥匙 — 装完看起来一切正常 (配置, 二进制,
-防火墙都对), 连上去只会报 `client failed key confirmation`, 很像网络问题. 所以客户端角色下
-`install.sh` 在目录里没有 `psk` 时**只装其余文件并 exit 1**, 提示拷入, 不替用户造一把错的:
+防火墙都对), 连上去只会报 `client failed key confirmation`, 很像网络问题. 所以客户端 profile
+目录里没有 `psk` 时 `install.sh` **只装其余文件并 exit 1**, 提示拷入, 不替用户造一把错的:
 
 ```
-scp <server>:/opt/ga/psk /opt/ga/psk && chmod 600 /opt/ga/psk
-sudo deploy/install.sh /opt/ga client     # 再跑一次, 这次会保留拷进来的 psk
+scp <server>:/opt/ga/psk /tmp/ga-psk
+sudo install -m600 /tmp/ga-psk /opt/ga/profiles/<name>/psk && rm -f /tmp/ga-psk
+sudo deploy/install.sh --profile <name> /opt/ga client   # 再跑一次, 这次会保留拷进来的 psk
 ```
 
 三个刻意的设计:
@@ -239,8 +241,8 @@ table ip ga_syn_limit {
 装规则失败一律显式退出, 不是继续跑: 继续跑的表现是"两边都在发包, 都没有日志, 就是不通",
 比启动失败难查一个数量级.
 
-`FW_NAME` 在 nft 下是表名, 在 iptables 下是链名, 默认服务端 `ga`, 客户端 `ga_cli`,
-同机部署不会互相覆盖. 想收窄匹配范围可在模板里加 `ip saddr <对端>` — 无差别丢 RST 会
+`FW_NAME` 在 nft 下是表名, 在 iptables 下是链名, 默认服务端 `ga`, 客户端按 profile 生成
+`ga_<name>`, 同机部署不会互相覆盖. 想收窄匹配范围可在模板里加 `ip saddr <对端>` — 无差别丢 RST 会
 影响宿主其它 TCP 流的半连接清理 (细节见 `docs/OPERATIONS.md` 第 3 节).
 
 旧的 `NFT_ENABLE` / `NFT_TABLE` 仍被读取 (`FW_*` 未设置时回退), 所以上一版 conf 不用改
@@ -258,7 +260,7 @@ sudo iptables -C OUTPUT -j GA_RST && echo hooked
 sudo iptables -V                            # legacy 还是 nf_tables
 ```
 
-非 root 路径有两条: `NFT_ENABLE=0` + 预先用 firewall 模板装好规则; 或
+非 root 路径有两条: `FW_ENABLE=0` + 预先用 firewall 模板装好规则; 或
 `setcap cap_net_raw,cap_net_admin+ep /opt/ga/bin/ga`. systemd 单元用
 `AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN`, 不必以 root 跑守护进程.
 
@@ -349,7 +351,7 @@ scripts/netns-lab.sh         双 namespace 测试台 (用法见上文)
 scripts/                     其余为开发脚本: 提交前体检 (check-*.sh)、回归 (regress-*.sh) 与老发行版构建 (build-trixie.sh)
                              体检与回归的选跑/断言/root 要求见 AGENTS.md §1 与各脚本头部; 构建用法见 docs/OPERATIONS.md
 deploy/install.sh            自包含安装: 二进制/配置/PSK/服务单元 (不覆盖已有配置与密钥; --profile 装多实例之一)
-deploy/run.sh                读 ga.conf → 装 nft → exec bin/ga; GA_DRY_RUN=1 只打印命令行; 带 profile 时锚到 profiles/<name>/
+deploy/run.sh                读 ga.conf → 装 RST 抑制规则 (nft / iptables) → exec bin/ga; GA_DRY_RUN=1 只打印命令行; 带 profile 时锚到 profiles/<name>/
 deploy/nftables.conf         nft 后端的 RST 抑制模板 (__TABLE__ / __PORT__ 由 run.sh 注入)
 deploy/ga-server.service     systemd 单元 (ambient capabilities, 不以 root 跑)
 deploy/ga-client@.service    客户端单元模板 (systemd 实例名即 profile; 同样不以 root 跑, 关掉启动限流, 多一个低端口能力)
