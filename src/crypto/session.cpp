@@ -741,4 +741,8 @@ bool Session::open_block(std::uint32_t block_id,
   return true;
 }
 
+bool Session::allows_block(std::uint32_t block_id) const {
+  return block_window_.allows(block_id);
+}
+
 }  // namespace ga::crypto

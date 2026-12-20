@@ -599,6 +599,15 @@ BlockReceiver::BlockReceiver(crypto::Session* session, BlockConfig cfg)
   mon_ = metrics::LossMonitor(mc);
 }
 
+BlockReceiver::Slot* BlockReceiver::find_slot(std::uint32_t id) {
+  for (Slot& s : slots_) {
+    if (s.used && s.id == id) {
+      return &s;
+    }
+  }
+  return nullptr;
+}
+
 BlockReceiver::Slot* BlockReceiver::slot_for(std::uint32_t id,
                                              std::int64_t now_ns) {
   Slot* free_slot = nullptr;
@@ -764,7 +773,11 @@ bool BlockReceiver::feed(const fec::ShardHeader& h,
                          std::span<const std::uint8_t> body,
                          crypto::Session* sess, std::int64_t now_ns,
                          std::vector<std::uint8_t>* out,
-                         std::uint32_t* out_block_id) {
+                         std::uint32_t* out_block_id,
+                         crypto::Session** out_auth_sess) {
+  if (out_auth_sess != nullptr) {
+    *out_auth_sess = nullptr;
+  }
   if (out == nullptr) {
     stats_.rx_shards_malformed += 1;
     return false;
@@ -780,7 +793,18 @@ bool BlockReceiver::feed(const fec::ShardHeader& h,
     return false;
   }
 
-  Slot* slot = slot_for(h.block_id, now_ns);
+  Slot* slot = find_slot(h.block_id);
+  if (slot == nullptr) {
+    // 只有新建槽位前才查重放窗口: 宽限期内已结算的槽位仍要吸收迟到的尾片,
+    // 但已交付且离开宽限期 (或掉出窗口) 的历史 block_id 绝不能再建槽, 否则
+    // 重放单片会打满槽位驱逐活跃块, 并在认证前污染 LossMonitor 与 Feedback.
+    crypto::Session* check_sess = sess != nullptr ? sess : session_;
+    if (check_sess != nullptr && !check_sess->allows_block(h.block_id)) {
+      stats_.rx_shards_late += 1;
+      return false;
+    }
+    slot = slot_for(h.block_id, now_ns);
+  }
   if (slot == nullptr) {
     stats_.rx_shards_malformed += 1;
     return false;
@@ -803,13 +827,6 @@ bool BlockReceiver::feed(const fec::ShardHeader& h,
     slot->m = h.m;
     slot->plain_len = h.plain_len;
     slot->cls = h.cls;
-    // 对端在本方向实际发了几份校验片. 它只能从片头读 — 面板上"下行 m"就是
-    // 这个数, 而不是我们本地控制环的 m (那是上行).
-    if (h.cls == fec::kClassCritical) {
-      stats_.peer_m_crit = h.m;
-    } else {
-      stats_.peer_m_stream = h.m;
-    }
     // 首片定代. 后续片即使来自同一块, 也可能在 rekey 边界上换了一代 —
     // 但一块只能整体用一代密钥解, 所以以首片为准, 后到的片只认片数据.
     slot->sess = sess != nullptr ? sess : session_;
@@ -903,6 +920,15 @@ bool BlockReceiver::feed(const fec::ShardHeader& h,
               plain_.begin() + static_cast<std::ptrdiff_t>(real));
   if (out_block_id != nullptr) {
     *out_block_id = slot->id;
+  }
+  if (out_auth_sess != nullptr) {
+    *out_auth_sess = block_sess;
+  }
+  // 只有整块通过 AEAD 认证之后才信任片头里的 m, 避免未认证单片污染面板口径.
+  if (slot->cls == fec::kClassCritical) {
+    stats_.peer_m_crit = slot->m;
+  } else {
+    stats_.peer_m_stream = slot->m;
   }
   stats_.rx_blocks += 1;
   stats_.rx_blocks_ok += 1;

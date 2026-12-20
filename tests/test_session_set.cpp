@@ -63,11 +63,11 @@ TEST_SUITE("session_set") {
     Session* hit = nullptr;
     REQUIRE(set.unwrap(dg, &oh, &body, 0, &hit, true));
     CHECK(hit == set.current());
-    CHECK_FALSE(set.promoted());
+    CHECK_FALSE(set.promote_if_staged(hit, 0));
     CHECK(body.size() == std::string("hello").size() + ga::crypto::kTagLen);
   }
 
-  TEST_CASE("收到 staged 的第一帧才提升, 旧代继续可解") {
+  TEST_CASE("unwrap 命中 staged 不自动提升, 只有认证后显式提升才切代") {
     Gen g1 = make_gen();
     Gen g2 = make_gen();
     REQUIRE(g1.ready);
@@ -77,7 +77,8 @@ TEST_SUITE("session_set") {
 
     Session* old_cur = set.current();
     set.stage(std::move(g2.a));
-    REQUIRE(set.has_staged());
+    Session* staged = set.staged();
+    REQUIRE(staged != nullptr);
     CHECK(set.current() == old_cur);
 
     // 旧代在途帧仍然走当前代, 不该提前切换.
@@ -86,16 +87,35 @@ TEST_SUITE("session_set") {
     Session* hit = nullptr;
     REQUIRE(set.unwrap(seal_text(g1.b.get(), "old"), &oh, &body, 100, &hit));
     CHECK(hit == old_cur);
-    CHECK_FALSE(set.promoted());
+    CHECK_FALSE(set.promote_if_staged(hit, 100));
     CHECK(set.has_staged());
 
-    // 新代第一帧到达: 提升.
-    REQUIRE(set.unwrap(seal_text(g2.b.get(), "new"), &oh, &body, 200, &hit));
-    CHECK(set.promoted());
+    // 篡改密文/tag 的新代帧: unwrap 能拆外层头, 但绝不能提前提升.
+    auto bad_new = seal_text(g2.b.get(), "tampered");
+    bad_new.back() ^= 0x01;
+    REQUIRE(set.unwrap(bad_new, &oh, &body, 150, &hit));
+    CHECK(hit == staged);
+    CHECK(set.current() == old_cur);
+    CHECK(set.has_staged());
+    std::vector<std::uint8_t> plain;
+    std::uint8_t type = 0;
+    CHECK_FALSE(hit->open_record(oh, bad_new, body, &plain, &type));
+    CHECK(set.current() == old_cur);
+    CHECK(set.has_staged());
+
+    // 新代合法帧通过 AEAD 认证后才提升.
+    const auto good_new = seal_text(g2.b.get(), "new");
+    REQUIRE(set.unwrap(good_new, &oh, &body, 200, &hit));
+    CHECK(hit == staged);
+    CHECK(set.current() == old_cur);
+    CHECK(set.has_staged());
+    REQUIRE(hit->open_record(oh, good_new, body, &plain, &type));
+    CHECK(set.promote_if_staged(hit, 200));
     Session* new_cur = set.current();
     CHECK(new_cur != old_cur);
     CHECK(hit == new_cur);
     CHECK_FALSE(set.has_staged());
+    CHECK_FALSE(set.promote_if_staged(hit, 201));
 
     // 提升之后旧代只收不发: 新帧仍然要能解开 (对端切换前的尾巴).
     REQUIRE(set.unwrap(seal_text(g1.b.get(), "tail"), &oh, &body, 300, &hit));
@@ -105,6 +125,38 @@ TEST_SUITE("session_set") {
     REQUIRE(set.unwrap(seal_text(g2.b.get(), "next"), &oh, &body, 400, &hit));
     CHECK(hit == new_cur);
     CHECK(new_cur == set.current());
+  }
+
+  TEST_CASE("任意随机未认证包撞成 staged shard 外层头时不会提升") {
+    Gen g1 = make_gen();
+    Gen g2 = make_gen();
+    REQUIRE(g1.ready);
+    REQUIRE(g2.ready);
+    SessionSet set;
+    set.adopt(std::move(g1.a));
+    Session* old_cur = set.current();
+    set.stage(std::move(g2.a));
+    Session* staged = set.staged();
+
+    // 构造能撞上 staged 外层 shard 校验的随机 >20 字节包.
+    bool collided = false;
+    std::array<std::uint8_t, 32> junk{};
+    OuterHeader oh;
+    std::span<const std::uint8_t> body;
+    Session* hit = nullptr;
+    for (std::uint32_t i = 0; i < 4096; ++i) {
+      junk[0] = static_cast<std::uint8_t>(i & 0xffu);
+      junk[1] = static_cast<std::uint8_t>((i >> 8) & 0xffu);
+      junk[2] = 0x5au;
+      if (set.unwrap(junk, &oh, &body, 500, &hit) && hit == staged &&
+          oh.kind == ga::crypto::kOuterKindShard) {
+        collided = true;
+        break;
+      }
+    }
+    REQUIRE(collided);
+    CHECK(set.current() == old_cur);
+    CHECK(set.has_staged());
   }
 
   TEST_CASE("drop_staged 不动当前代") {
@@ -141,7 +193,9 @@ TEST_SUITE("session_set") {
     std::span<const std::uint8_t> body;
     Session* hit = nullptr;
     const std::int64_t t = 1'000'000'000;
-    REQUIRE(set.unwrap(seal_text(g2.b.get(), "new"), &oh, &body, t, &hit));
+    const auto new_dg = seal_text(g2.b.get(), "new");
+    REQUIRE(set.unwrap(new_dg, &oh, &body, t, &hit));
+    REQUIRE(set.promote_if_staged(hit, t));
 
     // 仍被块槽位引用: 过期也不释放.
     const auto busy = [old_cur](const Session* s) { return s == old_cur; };
@@ -220,7 +274,9 @@ TEST_SUITE("block_link") {
     // 按旧代解. 真实路径上抬头是用旧代拆的, 这里额外证明"参数不能覆盖槽位".
     REQUIRE(g1.b->unwrap(shards[1], &oh, &body));
     REQUIRE(ga::fec::parse_shard_header(oh.shard, &h));
-    REQUIRE(rx.feed(h, body, g2.b.get(), 2, &out, &bid));
+    ga::crypto::Session* auth_sess = nullptr;
+    REQUIRE(rx.feed(h, body, g2.b.get(), 2, &out, &bid, &auth_sess));
+    CHECK(auth_sess == g1.b.get());
     CHECK(out.size() == payload.size());
     CHECK(std::equal(out.begin(), out.end(), payload.begin()));
     // 交付之后槽位不再引用任何一代.

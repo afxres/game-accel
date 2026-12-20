@@ -594,11 +594,14 @@ class BlockReceiver {
   bool feed(std::span<const std::uint8_t> dg, std::int64_t now_ns,
             std::vector<std::uint8_t>* out, std::uint32_t* out_block_id);
   // 已拆过外层头的片. 主循环先 unwrap 再调用它, 避免同一包解两次掩码.
-  // sess 是**解出这个包的那一代**; 块的第一个片会把它记在槽位上, 之后整块
-  // 都用它解密 — rekey 期间新旧代的片可能交错到达, 每片各解各的.
+  // sess 是解出这个包的那一代; 块的第一个片会把它记在槽位上, 之后整块
+  // 都用它解密 (rekey 期间新旧代的片可能交错到达). out_auth_sess 若非空,
+  // 在整块通过 AEAD 认证交付时返回实际完成解密的那一代, 供 SessionSet 确认
+  // 提升.
   bool feed(const fec::ShardHeader& h, std::span<const std::uint8_t> body,
             crypto::Session* sess, std::int64_t now_ns,
-            std::vector<std::uint8_t>* out, std::uint32_t* out_block_id);
+            std::vector<std::uint8_t>* out, std::uint32_t* out_block_id,
+            crypto::Session** out_auth_sess = nullptr);
   bool feed(const fec::ShardHeader& h, std::span<const std::uint8_t> body,
             std::int64_t now_ns, std::vector<std::uint8_t>* out,
             std::uint32_t* out_block_id);
@@ -660,6 +663,7 @@ class BlockReceiver {
     std::vector<std::vector<std::uint8_t>> shards;
   };
 
+  Slot* find_slot(std::uint32_t id);
   Slot* slot_for(std::uint32_t id, std::int64_t now_ns);
   // 结算交付: 置 done 并清片缓冲. 观测不在这里结束 — 见 poll().
   void settle(Slot* s, bool delivered, std::int64_t now_ns);

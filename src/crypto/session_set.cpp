@@ -22,7 +22,6 @@ void SessionSet::adopt(std::unique_ptr<Session> s) {
   // 首次握手只发生一次. 真有人把它当 stage 用时, 丢掉旧代比保留"半个保护
   // 窗口"更安全: 旧代不会再被 unwrap 到, 留着只是一份没人释放的密钥.
   cur_ = std::move(s);
-  promoted_ = false;
 }
 
 void SessionSet::stage(std::unique_ptr<Session> s) { staged_ = std::move(s); }
@@ -32,10 +31,13 @@ void SessionSet::drop_staged() { staged_.reset(); }
 bool SessionSet::unwrap(std::span<const std::uint8_t> dg, OuterHeader* out,
                         std::span<const std::uint8_t>* body,
                         std::int64_t now_ns, Session** hit, bool count_miss) {
+  (void)now_ns;
   if (hit != nullptr) {
     *hit = nullptr;
   }
-  // 顺序不能换: 当前代最可能命中, 它也是唯一可以做密钥提升的入口.
+  // 顺序不能换: 当前代最可能命中. staged 命中时不在这里提升, 因为外层头
+  // 解掩码不做 AEAD 认证; 调用方必须先完成 open_record / open_block 再调
+  // promote_if_staged().
   if (cur_ != nullptr && cur_->unwrap_silent(dg, out, body)) {
     if (hit != nullptr) {
       *hit = cur_.get();
@@ -43,16 +45,8 @@ bool SessionSet::unwrap(std::span<const std::uint8_t> dg, OuterHeader* out,
     return true;
   }
   if (staged_ != nullptr && staged_->unwrap_silent(dg, out, body)) {
-    // 对端已经在用新代发东西了 — 这就是 FINISH 被收到 (或至少密钥确认过)
-    // 的证据. 现在才切.
-    Session* now_cur = staged_.get();
-    if (cur_ != nullptr) {
-      retire(std::move(cur_), now_ns);
-    }
-    cur_ = std::move(staged_);
-    promoted_ = true;
     if (hit != nullptr) {
-      *hit = now_cur;
+      *hit = staged_.get();
     }
     return true;
   }
@@ -74,6 +68,20 @@ void SessionSet::note_outer_bad() {
   if (cur_ != nullptr) {
     cur_->note_outer_bad();
   }
+}
+
+bool SessionSet::promote_if_staged(const Session* auth_sess,
+                                   std::int64_t now_ns) {
+  if (auth_sess == nullptr || staged_ == nullptr ||
+      staged_.get() != auth_sess) {
+    return false;
+  }
+  // 对端的新代帧已经通过 AEAD 认证, 现在才淘汰旧代并切换发送方向.
+  if (cur_ != nullptr) {
+    retire(std::move(cur_), now_ns);
+  }
+  cur_ = std::move(staged_);
+  return true;
 }
 
 void SessionSet::expire(std::int64_t now_ns,

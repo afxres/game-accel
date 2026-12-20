@@ -1503,10 +1503,10 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
       rekey_hs.reset();
       rekey_resp.clear();
       rekey_grace_until = now_tns + 3'000'000'000;
+      last_from = from;
+      have_from = true;
+      last_rx_ns = now_tns;
     }
-    last_from = from;
-    have_from = true;
-    last_rx_ns = now_tns;
     return true;
   };
 
@@ -1936,10 +1936,12 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
       }
       continue;
     }
-    // 提升发生在上面的 unwrap 里. 切换要成对做: 接收层按新代解, 发送层按
-    // 新代封; 只切一半的后果是"能收不能发", 而面板上看不出任何异常.
-    if (sessions.promoted()) {
-      sessions.clear_promoted();
+    // 仅在 AEAD 认证成功后提升 staged -> cur. 切换必须成对做: 接收层按新代
+    // 解, 发送层按新代封; 只切一半的后果是"能收不能发", 而面板上看不出异常.
+    const auto maybe_promote = [&](ga::crypto::Session* auth_sess) {
+      if (!sessions.promote_if_staged(auth_sess, tns)) {
+        return;
+      }
       session = sessions.current();
       if (tx != nullptr) {
         tx->set_session(session);
@@ -1951,7 +1953,7 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
       rekey_grace_until = tns + 3'000'000'000;
       std::printf("[%s] rekey promoted to the new generation\n", tag.c_str());
       std::fflush(stdout);
-    }
+    };
     session = sessions.current();
     if (oh.kind == ga::crypto::kOuterKindShard) {
       if (rx == nullptr) {
@@ -1959,11 +1961,6 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
         sessions.note_outer_bad();
         continue;
       }
-      // 会话绑密钥不绑地址: 换出口后只要密钥对得上就继续服务. 所以每个片都
-      // 刷新"回给谁", 而不是只在握手那一帧记一次 — 否则攒批封出的片会一直
-      // 发往一个已经不用的地址.
-      last_from = from;
-      have_from = true;
       ga::fec::ShardHeader h;
       if (!ga::fec::parse_shard_header(oh.shard, &h)) {
         // 可能是握手帧恰好解成了"像 shard"的外层头. 再按握手试一次, 否则
@@ -1976,7 +1973,13 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
       }
       std::vector<uint8_t> whole;
       std::uint32_t bid = 0;
-      if (rx->feed(h, body, hit, tns, &whole, &bid)) {
+      ga::crypto::Session* auth_sess = nullptr;
+      if (rx->feed(h, body, hit, tns, &whole, &bid, &auth_sess)) {
+        maybe_promote(auth_sess);
+        // 只有整块通过 AEAD 认证才刷新回包地址: UDP 模式下外层头未认证,
+        // 提前更新会让任意伪造 >20B 包以 1/256 概率劫持 last_from.
+        last_from = from;
+        have_from = true;
         last_rx_ns = tns;
         last_business_ns = tns;  // 块里装的就是业务帧
         if (tns - last_gate_touch_ns >= 500'000'000) {
@@ -2037,6 +2040,7 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
       feed_rekey(dg, from, tns, nullptr);
       continue;
     }
+    maybe_promote(hit);
     last_rx_ns = tns;  // 过了认证 = 对端此刻确实在这条线上
     if (tns - last_gate_touch_ns >= 500'000'000) {
       gate->mark_auth(wid, tns);
@@ -3536,10 +3540,12 @@ int cmd_tunnel_client(int argc, char** argv) {
         }
         continue;
       }
-      // 提升发生在上面的 unwrap 里 (收到新代的第一帧). 现在才切发送方向 —
+      // 仅在 AEAD 认证成功后提升 staged -> cur, 再切换发送方向.
       // 提前切会把所有在途帧封在新密钥下, 而对端可能还没准备好.
-      if (sessions.promoted()) {
-        sessions.clear_promoted();
+      const auto maybe_promote = [&](ga::crypto::Session* auth_sess) {
+        if (!sessions.promote_if_staged(auth_sess, tns)) {
+          return;
+        }
         session = sessions.current();
         if (tx != nullptr) {
           tx->set_session(session);
@@ -3554,7 +3560,7 @@ int cmd_tunnel_client(int argc, char** argv) {
         std::printf("[rekey] promoted to the new generation in %.1f ms\n",
                     now - rekey_started_ms);
         std::fflush(stdout);
-      }
+      };
       session = sessions.current();
       if (oh.kind == ga::crypto::kOuterKindShard) {
         if (rx == nullptr) {
@@ -3572,7 +3578,9 @@ int cmd_tunnel_client(int argc, char** argv) {
         }
         whole.clear();
         std::uint32_t bid = 0;
-        if (rx->feed(h, body, hit, tns, &whole, &bid)) {
+        ga::crypto::Session* auth_sess = nullptr;
+        if (rx->feed(h, body, hit, tns, &whole, &bid, &auth_sess)) {
+          maybe_promote(auth_sess);
           // 能解出一整块 = 对端此刻确实在这条线上. 块模式下这是最可靠的存活
           // 证据, 比 PONG 还密 (每块一次).
           last_rx_ns = tns;
@@ -3597,6 +3605,7 @@ int cmd_tunnel_client(int argc, char** argv) {
         feed_rekey(dg, tns, now, nullptr);
         continue;
       }
+      maybe_promote(hit);
       last_rx_ns = tns;  // 过了认证 = 对端此刻确实在这条线上
       if (!established) {
         // 第一帧认证过的对端帧: 这才证明服务端真的过了握手 (收到了 FINISH).

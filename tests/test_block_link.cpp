@@ -361,6 +361,131 @@ TEST_SUITE("block_link") {
     rx.poll(due);
     CHECK(rx.stats().rx_timeouts == 1);
   }
+
+  TEST_CASE("宽限期过期后的历史单片重放不建槽, 不驱逐活跃块, 不污染反馈") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig cfg = base_cfg();
+    cfg.k = 3;
+    cfg.m = 2;
+    cfg.shard_min = 64;
+    cfg.shard_max = 1200;
+    cfg.reassembly_ns = 60'000'000;
+    BlockSender snd(f.tx.get(), cfg);
+    ga::wire::BlockReceiver rx(f.rx.get(), cfg);
+
+    std::int64_t t = 1'000'000'000;
+    const std::vector<std::uint8_t> payload(300, 0x37);
+    std::vector<std::vector<std::uint8_t>> captured;
+    std::vector<std::uint8_t> out;
+    std::uint32_t bid = 0;
+
+    // 交付 260 个历史块 (大于 kSlots=256), 各录下一片用于后续重放.
+    for (int i = 0; i < 260; ++i) {
+      snd.add(payload, t);
+      std::vector<std::vector<std::uint8_t>> dgs;
+      REQUIRE(snd.flush(t, &dgs) > 0);
+      REQUIRE(dgs.size() >= 4);
+      captured.push_back(dgs[0]);
+      bool delivered = false;
+      for (std::size_t j = 0; j < 3; ++j) {
+        delivered = rx.feed(dgs[j], t, &out, &bid) || delivered;
+      }
+      REQUIRE(delivered);
+      t += 1'000'000;
+    }
+
+    // 推进过宽限期, 所有历史槽位都被 finalize 并释放.
+    t += cfg.reassembly_ns * 2;
+    rx.poll(t);
+    const auto fb_before = rx.feedback(t);
+    const auto timeouts_before = rx.stats().rx_timeouts;
+    const auto late_before = rx.stats().rx_shards_late;
+
+    // 先开一个活跃半块 (只送入第 0 片).
+    snd.add(payload, t);
+    std::vector<std::vector<std::uint8_t>> live;
+    REQUIRE(snd.flush(t, &live) > 0);
+    REQUIRE(live.size() >= 3);
+    CHECK_FALSE(rx.feed(live[0], t, &out, &bid));
+
+    // 重放全部 260 个历史单片: 全部必须被重放窗口拦住.
+    for (const auto& old_dg : captured) {
+      CHECK_FALSE(rx.feed(old_dg, t + 1'000'000, &out, &bid));
+    }
+    CHECK(rx.stats().rx_evicted == 0);
+    CHECK(rx.stats().rx_shards_late == late_before + captured.size());
+
+    // 活跃半块未被驱逐, 其余片到达后仍可正常交付.
+    CHECK_FALSE(rx.feed(live[1], t + 2'000'000, &out, &bid));
+    REQUIRE(rx.feed(live[2], t + 2'000'000, &out, &bid));
+    CHECK(out == payload);
+
+    // 推进超时: 不应产生任何由重放块引起的超时或假丢失.
+    t += cfg.reassembly_ns * 3;
+    rx.poll(t);
+    CHECK(rx.stats().rx_timeouts == timeouts_before);
+    const auto fb_after = rx.feedback(t);
+    CHECK(fb_after.blocks == fb_before.blocks + 1);
+    CHECK(fb_after.blocks_lost == fb_before.blocks_lost);
+  }
+
+  TEST_CASE("peer_m_stream 只在整块通过 AEAD 认证交付后才更新") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig cfg = base_cfg();
+    cfg.k = 2;
+    cfg.m = 2;
+    cfg.shard_min = 64;
+    cfg.shard_max = 1200;
+    BlockSender snd(f.tx.get(), cfg);
+    ga::wire::BlockReceiver rx(f.rx.get(), cfg);
+
+    const std::vector<std::uint8_t> payload(200, 0x55);
+    snd.add(payload, 0);
+    std::vector<std::vector<std::uint8_t>> dgs;
+    REQUIRE(snd.flush(0, &dgs) > 0);
+    REQUIRE(dgs.size() == 4);
+
+    std::vector<std::uint8_t> out;
+    std::uint32_t bid = 0;
+    CHECK_FALSE(rx.feed(dgs[0], 0, &out, &bid));
+    CHECK(rx.stats().peer_m_stream == 0);
+    REQUIRE(rx.feed(dgs[1], 1, &out, &bid));
+    CHECK(rx.stats().peer_m_stream == 2);
+  }
+
+  TEST_CASE("宽限期内的迟到尾片仍可落回已交付槽位") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig cfg = base_cfg();
+    cfg.k = 2;
+    cfg.m = 2;
+    cfg.shard_min = 64;
+    cfg.shard_max = 1200;
+    cfg.reassembly_ns = 60'000'000;
+    BlockSender snd(f.tx.get(), cfg);
+    ga::wire::BlockReceiver rx(f.rx.get(), cfg);
+
+    const std::vector<std::uint8_t> payload(200, 0x77);
+    snd.add(payload, 0);
+    std::vector<std::vector<std::uint8_t>> dgs;
+    REQUIRE(snd.flush(0, &dgs) > 0);
+    REQUIRE(dgs.size() == 4);
+
+    std::vector<std::uint8_t> out;
+    std::uint32_t bid = 0;
+    CHECK_FALSE(rx.feed(dgs[0], 0, &out, &bid));
+    REQUIRE(rx.feed(dgs[1], 1, &out, &bid));
+    // 交付后 block_window 已提交该 block_id, 但宽限期内的尾片仍须计入擦除分母.
+    CHECK_FALSE(rx.feed(dgs[2], 2, &out, &bid));
+    CHECK_FALSE(rx.feed(dgs[3], 3, &out, &bid));
+    rx.poll(cfg.reassembly_ns + 10);
+    const auto fb = rx.feedback(cfg.reassembly_ns + 10);
+    CHECK(fb.blocks == 1);
+    CHECK(fb.shards_expected == 4);
+    CHECK(fb.shards_erased == 0);
+  }
 }
 
 // ── 关键类的自适应副本数 ────────────────────────────────────────────────────

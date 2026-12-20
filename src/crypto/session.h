@@ -188,6 +188,9 @@ class Session {
                   std::uint8_t* dst);
   bool open_block(std::uint32_t block_id, std::span<const std::uint8_t> aad,
                   std::span<const std::uint8_t> sealed, std::uint8_t* dst);
+  // 只读查块重放窗口, 不推进窗口. BlockReceiver 在为新 block_id 建槽之前
+  // 先查它, 拦住宽限期过期后的历史单片重放 (k>1 的单片永远到不了 open_block).
+  bool allows_block(std::uint32_t block_id) const;
 
   Role role() const { return role_; }
   std::uint64_t tx_counter() const { return tx_counter_; }

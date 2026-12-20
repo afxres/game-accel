@@ -51,10 +51,11 @@ class SessionSet {
   Session* current() const { return cur_.get(); }
   Session* staged() const { return staged_.get(); }
 
-  // 按 cur → staged → retired 顺序试解外层头. 命中 staged 时立刻提升.
-  // hit 返回命中的那一代 (可能是即将被提升的 staged), 调用方必须用它做
-  // open_record / open_block — 提升前后的 current() 不一定是解出这个包的
-  // 那一代 (旧代在途帧仍然要按旧代解).
+  // 按 cur -> staged -> retired 顺序试解外层头.
+  // hit 返回命中的那一代, 调用方必须用它做 open_record / open_block.
+  // 这里刻意**不**在 unwrap 里提升 staged: 外层头只是流密码掩码, 没有 AEAD
+  // 认证 (任意 >20 字节垃圾包有 1/256 概率撞成合法 shard 外层头). 只有确认
+  // 认证通过之后, 调用方才能显式调用 promote_if_staged(hit, now_ns).
   // count_miss: 全部失败时是否记一次外层头错误. 主循环在"可能会交给握手"
   // 的路径上传 false, 由调用方在所有候选都排除了之后再记, 否则每帧 rekey
   // 握手都会被算成掩码损坏.
@@ -65,9 +66,10 @@ class SessionSet {
   // 把一次外层头失败记到当前代上.
   void note_outer_bad();
 
-  // 提升事件. 主循环看到它就把发送/接收层切到 current(), 然后 clear.
-  bool promoted() const { return promoted_; }
-  void clear_promoted() { promoted_ = false; }
+  // 仅当 auth_sess 正是 staged 那一代 (且调用方已通过它的 AEAD 认证) 时才
+  // 淘汰 cur 并提升 staged. 返回 true 表示本次确实发生了换代, 主循环应立即
+  // 成对切换发送/接收层到 current().
+  bool promote_if_staged(const Session* auth_sess, std::int64_t now_ns);
 
   // 回收过期旧代. busy 返回 true 的代仍被块层槽位引用, 顺延到下一轮.
   void expire(std::int64_t now_ns,
@@ -93,7 +95,6 @@ class SessionSet {
   std::unique_ptr<Session> cur_;
   std::unique_ptr<Session> staged_;
   std::vector<Retired> retired_;
-  bool promoted_ = false;
 };
 
 }  // namespace ga::crypto
