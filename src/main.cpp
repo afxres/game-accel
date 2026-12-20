@@ -316,16 +316,6 @@ bool load_psk(const TunnelArgs& args, ga::crypto::Psk* out) {
   return ok;
 }
 
-bool session_opts_all_zero(
-    const std::array<std::uint8_t, ga::crypto::kSessionOptLen>& opts) {
-  for (const std::uint8_t b : opts) {
-    if (b != 0) {
-      return false;
-    }
-  }
-  return true;
-}
-
 double now_ms() {
   return std::chrono::duration<double, std::milli>(
              Clock::now().time_since_epoch())
@@ -1542,17 +1532,7 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
       // rekey 不重新协商 FEC: 新代沿用当前会话的块层参数, 所以 INIT 选项
       // 必须全零. 不设 negotiator 会原样回显任意 12 字节, 等于留下一条
       // 没人解释的旁路.
-      rekey_hs->set_negotiator(
-          [](const std::array<std::uint8_t, ga::crypto::kSessionOptLen>& req) {
-            ga::crypto::OptsDecision out;
-            if (!session_opts_all_zero(req)) {
-              out.ok = false;
-              out.error = "rekey session options must be zero";
-              return out;
-            }
-            out.ok = true;
-            return out;
-          });
+      rekey_hs->set_negotiator(ga::wire::accept_zero_session_opts);
     }
     std::vector<std::uint8_t> rep;
     const std::uint64_t confirm_fails = rekey_hs->key_confirm_failures();
@@ -3064,7 +3044,8 @@ int cmd_tunnel_client(int argc, char** argv) {
         }
         return false;
       }
-      if (rekey_hs->done() && !session_opts_all_zero(rekey_hs->peer_opts())) {
+      if (rekey_hs->done() &&
+          !ga::wire::session_opts_all_zero(rekey_hs->peer_opts())) {
         // 对端回了非零选项: rekey 不允许改 FEC 配置, 这一代不能 stage, 也
         // 不必把 FINISH 发回去.
         std::fprintf(stderr,
@@ -5786,6 +5767,58 @@ int selftest_crypto() {
       dns_cache_store(&relay, "host" + std::to_string(i), addr, 1000);
     }
     check("dns cache stays bounded", relay.dns.size() == kMaxDnsCacheEntries);
+
+    // 满表时的清理顺序: 先清已过期的, 仍满再淘汰最早过期的; 更新已有域名不
+    // 挤掉别人. 只测"插 300 个等于 256"看不出淘汰的是不是该淘汰的那条.
+    ExitRelay expired;
+    for (std::size_t i = 0; i < kMaxDnsCacheEntries; ++i) {
+      dns_cache_store(&expired, "old" + std::to_string(i), addr, 0);
+    }
+    dns_cache_store(&expired, "fresh", addr, kDnsTtlNs + 1);
+    check("dns cache clears expired entries first",
+          expired.dns.size() == 1 && expired.dns.count("fresh") == 1);
+
+    ExitRelay full;
+    for (std::size_t i = 0; i < kMaxDnsCacheEntries; ++i) {
+      dns_cache_store(&full, "live" + std::to_string(i), addr,
+                      static_cast<std::int64_t>(i) * 1000);
+    }
+    const std::int64_t batch_now =
+        static_cast<std::int64_t>(kMaxDnsCacheEntries) * 1000;
+    dns_cache_store(&full, "newest", addr, batch_now);
+    check("dns cache evicts earliest expiry when full",
+          full.dns.size() == kMaxDnsCacheEntries &&
+              full.dns.count("live0") == 0 && full.dns.count("newest") == 1);
+    dns_cache_store(&full, "live1", addr, batch_now + 1000);
+    check(
+        "dns cache overwrite keeps size and neighbors",
+        full.dns.size() == kMaxDnsCacheEntries && full.dns.count("live1") == 1);
+    check("dns cache overwrite refreshes expiry",
+          full.dns["live1"].expires_ns == batch_now + 1000 + kDnsTtlNs);
+
+    // 未过期命中直接返回缓存地址并覆盖端口, 不进入解析路径.
+    sockaddr_storage cached{};
+    auto* cached_in = reinterpret_cast<sockaddr_in*>(&cached);
+    cached_in->sin_family = AF_INET;
+    cached_in->sin_addr.s_addr = htonl(0xCB007107);  // 203.0.113.7
+    ExitRelay hit;
+    ExitRelay::Dns hit_entry;
+    hit_entry.addr = cached;
+    hit_entry.expires_ns = 100;
+    hit.dns.emplace("game.test", hit_entry);
+    std::array<std::uint8_t, 10> dom{};
+    dom[0] = 9;
+    std::memcpy(dom.data() + 1, "game.test", 9);
+    ga::proxy::Envelope domain_env{};
+    domain_env.atyp = ga::proxy::kAtypDomain;
+    domain_env.addr = dom;
+    domain_env.port = 27015;
+    sockaddr_storage target{};
+    const bool hit_ok = relay_target(&hit, domain_env, 50, &target);
+    const auto* target_in = reinterpret_cast<const sockaddr_in*>(&target);
+    check("dns cached domain target resolves without lookup",
+          hit_ok && target_in->sin_addr.s_addr == htonl(0xCB007107) &&
+              target_in->sin_port == htons(27015));
   }
 
   return failures;

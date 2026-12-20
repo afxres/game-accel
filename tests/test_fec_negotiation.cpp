@@ -1,5 +1,7 @@
 #include <array>
 #include <cstdint>
+#include <string>
+#include <vector>
 
 #include "doctest.h"
 #include "wire/fec_negotiation.h"
@@ -169,4 +171,73 @@ TEST_CASE("fec opts: adaptive 模式往返与夹住") {
   p = base();
   p.cls = 0x7f;
   CHECK_FALSE(ga::wire::decide_fec_params(p).ok);
+}
+
+TEST_CASE("rekey opts: 只接受全零并拒绝非零回显") {
+  using ga::crypto::Handshake;
+  using ga::crypto::OptsDecision;
+  using ga::crypto::Psk;
+  using ga::crypto::Role;
+  using ga::crypto::Step;
+  using Opts = std::array<std::uint8_t, ga::crypto::kSessionOptLen>;
+
+  Opts zero{};
+  CHECK(ga::wire::session_opts_all_zero(zero));
+  const OptsDecision ok = ga::wire::accept_zero_session_opts(zero);
+  CHECK(ok.ok);
+  CHECK(ga::wire::session_opts_all_zero(ok.reply));
+  CHECK(ok.error.empty());
+
+  Opts non_zero{};
+  non_zero[5] = 1;
+  CHECK_FALSE(ga::wire::session_opts_all_zero(non_zero));
+  const OptsDecision bad = ga::wire::accept_zero_session_opts(non_zero);
+  CHECK_FALSE(bad.ok);
+  CHECK(bad.error == "rekey session options must be zero");
+
+  Psk psk{};
+  psk.fill(7);
+  // 非零 INIT 选项: 响应方按 rekey 规则直接 kFatal, 不进入会话.
+  Handshake bad_cli(Role::kInitiator, psk, 1, non_zero);
+  Handshake bad_srv(Role::kResponder, psk, 2);
+  bad_srv.set_negotiator(ga::wire::accept_zero_session_opts);
+  std::vector<std::uint8_t> init;
+  std::vector<std::uint8_t> resp;
+  REQUIRE(bad_cli.begin(&init));
+  CHECK(bad_srv.feed(init, &resp) == Step::kFatal);
+  CHECK(bad_srv.failed());
+  CHECK(std::string(bad_srv.error()) == "rekey session options must be zero");
+
+  // 全零请求完成握手, 发起方看到的回显也是全零.
+  Handshake cli(Role::kInitiator, psk, 3, zero);
+  Handshake srv(Role::kResponder, psk, 4);
+  srv.set_negotiator(ga::wire::accept_zero_session_opts);
+  std::vector<std::uint8_t> init2;
+  std::vector<std::uint8_t> resp2;
+  std::vector<std::uint8_t> fin2;
+  REQUIRE(cli.begin(&init2));
+  REQUIRE(srv.feed(init2, &resp2) == Step::kOk);
+  REQUIRE(cli.feed(resp2, &fin2) == Step::kOk);
+  CHECK(ga::wire::session_opts_all_zero(cli.peer_opts()));
+  REQUIRE(srv.feed(fin2, &resp) == Step::kOk);
+  CHECK(srv.done());
+
+  // 坏服务端回显非零: 握手帧本身合法, 但发起方的 rekey 规则必须能看出回显
+  // 非零 (主循环据此丢弃这一代并计入 fallback).
+  Handshake cli2(Role::kInitiator, psk, 5, zero);
+  Handshake srv2(Role::kResponder, psk, 6);
+  srv2.set_negotiator([](const Opts&) {
+    OptsDecision out;
+    out.ok = true;
+    out.reply[0] = 1;
+    return out;
+  });
+  std::vector<std::uint8_t> init3;
+  std::vector<std::uint8_t> resp3;
+  std::vector<std::uint8_t> fin3;
+  REQUIRE(cli2.begin(&init3));
+  REQUIRE(srv2.feed(init3, &resp3) == Step::kOk);
+  REQUIRE(cli2.feed(resp3, &fin3) == Step::kOk);
+  CHECK(cli2.done());
+  CHECK_FALSE(ga::wire::session_opts_all_zero(cli2.peer_opts()));
 }

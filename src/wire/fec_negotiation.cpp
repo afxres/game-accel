@@ -138,4 +138,26 @@ FecDecision decide_fec_params(const FecParams& req) {
   return d;
 }
 
+bool session_opts_all_zero(
+    const std::array<std::uint8_t, ga::crypto::kSessionOptLen>& opts) {
+  for (const std::uint8_t b : opts) {
+    if (b != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+ga::crypto::OptsDecision accept_zero_session_opts(
+    const std::array<std::uint8_t, ga::crypto::kSessionOptLen>& req) {
+  ga::crypto::OptsDecision out;
+  if (!session_opts_all_zero(req)) {
+    out.ok = false;
+    out.error = "rekey session options must be zero";
+    return out;
+  }
+  out.ok = true;
+  return out;
+}
+
 }  // namespace ga::wire
