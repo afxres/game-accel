@@ -20,36 +20,20 @@ find_package(OpenSSL 3.5 REQUIRED)
 # 实现编成静态库, `ga` 只是它的壳. 拆库的唯一理由是单测: `ga` 的绝大多数逻辑
 # 要走真实 socket 和事件循环, 而 tests/ 需要直接构造 Session, BlockSender,
 # LossMonitor 这些对象. 库和可执行文件编的是同一批源码, 不存在两套路径.
-add_library(ga_core STATIC
-  src/carrier/raw_tcp_socket.cpp
-  src/net/accept_gate.cpp
-  src/carrier/tcp_header.cpp
-  src/carrier/tcp_state.cpp
-  src/crypto/handshake.cpp
-  src/crypto/keys.cpp
-  src/crypto/record.cpp
-  src/crypto/session.cpp
-  src/crypto/session_set.cpp
-  src/fec/block_codec.cpp
-  src/fec/gf256.cpp
-  src/metrics/loss_monitor.cpp
-  src/net/cable.cpp
-  src/net/udp_socket.cpp
-  src/proxy/socks5.cpp
-  src/tools/cli.cpp
-  src/tools/fec_tools.cpp
-  src/wire/block_link.cpp
-  src/wire/fec_negotiation.cpp
-  src/wire/feedback.cpp
-  src/wire/send_pacer.cpp
-)
+# 源码清单用 glob 维护, CONFIGURE_DEPENDS 让增删文件时构建系统自动重新
+# configure, 不用每次手工改清单. 入口 main.cpp 只属于 ga 可执行文件, 这里排除.
+file(GLOB_RECURSE GA_CORE_SOURCES CONFIGURE_DEPENDS "src/*.cpp")
+list(REMOVE_ITEM GA_CORE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
+add_library(ga_core STATIC ${GA_CORE_SOURCES})
 
 target_include_directories(ga_core PUBLIC src)
 target_link_libraries(ga_core PUBLIC OpenSSL::Crypto)
 # 零警告是基线 (见 AGENTS.md §1). -Werror 把"下次再说"变成构建失败 — 这个仓库的
 # 失败大多不带症状, 警告是唯一提前出现的信号.
-target_compile_options(ga_core PRIVATE
-                       -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror)
+target_compile_options(
+  ga_core
+  PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror
+)
 
 add_executable(ga src/main.cpp)
 target_link_libraries(ga PRIVATE ga_core)
@@ -62,11 +46,11 @@ else()
   set(GA_GIT_REV "unknown")
   if(GIT_FOUND)
     execute_process(
-      COMMAND "${GIT_EXECUTABLE}" -C "${CMAKE_CURRENT_SOURCE_DIR}" describe
-              --always --dirty
-      OUTPUT_VARIABLE GA_GIT_REV
-      OUTPUT_STRIP_TRAILING_WHITESPACE
-      ERROR_QUIET)
+      COMMAND
+        "${GIT_EXECUTABLE}" -C "${CMAKE_CURRENT_SOURCE_DIR}" describe --always
+        --dirty
+      OUTPUT_VARIABLE GA_GIT_REV OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET
+    )
     if(NOT GA_GIT_REV)
       set(GA_GIT_REV "unknown")
     endif()
@@ -74,8 +58,10 @@ else()
 endif()
 message(STATUS "git revision: ${GA_GIT_REV}")
 target_compile_definitions(ga PRIVATE GA_GIT_REV="${GA_GIT_REV}")
-target_compile_options(ga PRIVATE
-                       -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror)
+target_compile_options(
+  ga
+  PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror
+)
 
 # 覆盖率构建, 只给本地/CI 统计用, 默认关.
 #
@@ -96,41 +82,26 @@ enable_testing()
 
 option(GA_BUILD_TESTS "build tests/ (vendored doctest)" ON)
 if(GA_BUILD_TESTS)
-  add_executable(ga_tests
-    tests/main.cpp
-    tests/test_loss_monitor.cpp
-    tests/test_block_link.cpp
-    tests/test_send_pacer.cpp
-    tests/test_session_record.cpp
-    tests/test_session_set.cpp
-    tests/test_metrics_helpers.cpp
-    tests/test_net_socket.cpp
-    tests/test_socks5.cpp
-    tests/test_cli.cpp
-    tests/test_fec_negotiation.cpp
-    tests/test_fec_tools.cpp
-    tests/test_session_edge.cpp
-    tests/test_crypto_malformed.cpp
-    tests/test_carrier_malformed.cpp
-    tests/test_raw_socket.cpp
-    tests/test_forward_spec.cpp
-    tests/test_flow_table.cpp
-    tests/test_accept_gate.cpp
-    tests/test_probe_gate.cpp
-  )
+  file(GLOB GA_TEST_SOURCES CONFIGURE_DEPENDS "tests/*.cpp")
+  add_executable(ga_tests ${GA_TEST_SOURCES})
   target_link_libraries(ga_tests PRIVATE ga_core)
   target_include_directories(ga_tests PRIVATE tests)
   # doctest 是 vendored 的第三方单头. SYSTEM 只挡它自己的实现, tests/ 下的代码
   # 仍然吃 -Werror — 否则一个"从框架里漏出来的警告"会把我们的基线弄脏.
   target_include_directories(ga_tests SYSTEM PRIVATE tests/third_party)
-  target_compile_options(ga_tests PRIVATE
-                         -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror)
+  target_compile_options(
+    ga_tests
+    PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror
+  )
   add_test(NAME unit COMMAND ga_tests)
 endif()
 
 add_test(NAME selftest COMMAND ga selftest)
 # main.cpp 的子命令是匿名 namespace 里的静态函数, 单测链接不到 — 只能从
 # 可执行文件这一层冒烟. 不需要 root, 也不碰 netns.
-add_test(NAME cli_smoke
-         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/scripts/regress-cli-smoke.sh
-                 $<TARGET_FILE:ga>)
+add_test(
+  NAME cli_smoke
+  COMMAND
+    bash ${CMAKE_CURRENT_SOURCE_DIR}/scripts/regress-cli-smoke.sh
+    $<TARGET_FILE:ga>
+)

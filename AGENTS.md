@@ -5,17 +5,18 @@
 
 ## 1. 提交前检查
 
-### 每次都跑: 五个体检脚本
+### 每次都跑: 六个体检脚本
 
 | 命令 | 查什么 | 不绿怎么办 |
 |---|---|---|
 | `bash scripts/check-shell.sh` | `scripts/`, `deploy/` 下每个 `.sh` 的语法, `shfmt` 风格, shebang, 755, shellcheck | `--fix` 能改掉格式, mode, shebang; 剩下的手工改 |
 | `bash scripts/check-format.sh` | `src/` 下 C++ 源码是否符合 `.clang-format` | 跑 `--fix`; 没装 `clang-format` 先装 |
+| `bash scripts/check-cmake-format.sh` | `CMakeLists.txt` 与 `*.cmake` 是否符合 `.cmakefmt.yaml` (`cmakefmt`) | 跑 `--fix`; 没装 `cmakefmt` 先装 |
 | `bash scripts/check-docs.sh` | 文档死链, 孤儿页, `源文件:<行号>` 锚点, `selftest N 项` / `代码 N 行` / `N 个提交` | 删数字换指针, 见 §3 |
 | `bash scripts/check-secrets.sh` | 真实 IP, 真实主机名, 邮箱, 家目录, 私钥 | 换代号或文档保留段, 见 §4; `--report-only` 只在脱敏进行中临时用 |
 | `bash scripts/check-text.sh` | 全角标点, `——`, 中英接缝与 `)` 后缺空格, `)(` 相邻, 同级列表项之间的空行与 marker 不一致 (散文, 注释, `ga --help` 输出; 代码块与行内代码豁免) | 换半角标点, 接缝处补一个空格, 列表收紧 |
 
-五个都 `ok` / `clean` 才算完.
+六个都 `ok` / `clean` 才算完.
 
 ### 构建与测试
 

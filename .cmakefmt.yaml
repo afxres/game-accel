@@ -1,0 +1,7 @@
+# cmakefmt 配置, 由 scripts/check-cmake-format.sh 校验与格式化.
+# 缩进和行宽沿用仓库现有 CMake 风格; dangle_parens 让多行调用的右括号独占一行,
+# 与手写排版一致. 其余保持 cmakefmt 默认值.
+format:
+  tab_size: 2
+  line_width: 80
+  dangle_parens: true
