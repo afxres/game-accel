@@ -1,8 +1,6 @@
 # Game Accel
 
 Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-Poly1305), 两条线缆 (UDP / fakeTCP), 单端口, 仅承载 UDP 游戏流量.
-**为什么这样设计, 实测数据是什么**见 `docs/DESIGN.md`;
-出问题怎么查见 `docs/PITFALLS.md`; 还没做什么见 `docs/ISSUES.md`.
 
 | 文档 | 读它的时候 |
 |---|---|
@@ -205,12 +203,10 @@ sudo deploy/install.sh /opt/ga client     # 再跑一次, 这次会保留拷进�
 
 ### 防火墙: nft 与 iptables 两种后端
 
-node-a / node-b 上是 iptables, 开发机上只有 nft, 同一份部署要能落到两种后端上.
+同一份部署要能落到两种后端上.
 
-`FW_BACKEND=auto|nft|iptables|none`, 默认 `auto`: **有 iptables 就用 iptables, 否则用 nft**.
-这个优先级不是随手定的 — 新发行版上 iptables 通常是 iptables-nft 翻译层, 几乎一定存在,
-而纯 legacy 机器上可能根本没有 `nft` 命令; 反过来不成立. 优先 iptables 覆盖面更广,
-node-a / node-b 上 `auto` 就落在 iptables.
+`FW_BACKEND=auto|nft|iptables|none`, 默认 `auto`: **有 nft 就用 nft, 否则用 iptables**.
+没有 `nft` 命令的机器退回 iptables.
 
 两种后端的形态不一样, 这是刻意的:
 
@@ -252,9 +248,9 @@ table ip ga_syn_limit {
 
 **验证边界说清楚**: nft 路径在 netns 里真跑过 (30/30 回显, 上 30 下 30, RTT avg 0.94ms).
 iptables 路径在本机**没有实测** — 开发机只有 nft, 装个 iptables-nft 也只测到翻译层,
-不代表 node-a / node-b 上的 legacy 行为. 所以 iptables 侧只验证到"命令序列与幂等逻辑": 用记录型
+不代表纯 legacy 机器上的行为. 所以 iptables 侧只验证到"命令序列与幂等逻辑": 用记录型
 shim 跑两遍, 确认第一次 `-N` 建链, 第二次不再建, OUTPUT 只挂一条跳转; `FW_ENABLE=0`
-零调用; 非法 `FW_BACKEND` exit 2. 上 node-b 前先跑一遍:
+零调用; 非法 `FW_BACKEND` exit 2. 在只有 iptables 的机器上启用前先跑一遍:
 
 ```
 sudo iptables -nL GA_RST                    # 规则在不在

@@ -71,12 +71,11 @@ fw_backend() {
   [[ -z "$b" ]] && b=auto
   case "$b" in
     auto)
-      # 优先 iptables: 新发行版上它是 iptables-nft 翻译层, 几乎一定存在;
-      # 纯 legacy 机器上可能根本没有 nft 命令. 反过来不成立.
-      if command -v iptables >/dev/null 2>&1; then
-        echo iptables
-      elif command -v nft >/dev/null 2>&1; then
+      # 默认 nft 优先; 没有 nft 命令时退回 iptables.
+      if command -v nft >/dev/null 2>&1; then
         echo nft
+      elif command -v iptables >/dev/null 2>&1; then
+        echo iptables
       else
         echo none
       fi
