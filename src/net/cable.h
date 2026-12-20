@@ -78,7 +78,7 @@ struct CableConfig {
   int handshake_timeout_ms = 30000;
 
   // server 认领 SYN 发出 SYN|ACK 后, 等三次握手最终 ACK 的超时 (ms).
-  // <= 0 时沿用 handshake_timeout_ms; 设短 (如 4000ms) 可防止半开扫描锁死
+  // <= 0 时沿用 handshake_timeout_ms; 设短 (如 2000ms) 可防止半开扫描锁死
   // worker.
   int tcp_ack_timeout_ms = 0;
 

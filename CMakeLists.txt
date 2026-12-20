@@ -116,6 +116,7 @@ if(GA_BUILD_TESTS)
     tests/test_forward_spec.cpp
     tests/test_flow_table.cpp
     tests/test_accept_gate.cpp
+    tests/test_probe_gate.cpp
   )
   target_link_libraries(ga_tests PRIVATE ga_core)
   target_include_directories(ga_tests PRIVATE tests)

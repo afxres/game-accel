@@ -223,6 +223,23 @@ node-a / node-b 上 `auto` 就落在 iptables.
 - 规则本身两端一样: `-p tcp --sport <port> --tcp-flags RST RST -j DROP`, 丢的是**本机发出的**
   RST, 不是入包.
 
+公网服务端还应给入向端口加一条初始 SYN 限速: 伪造 SYN 会占住一个 worker 直到三次握手
+超时 (程序已按源 IP 限制未认证并发槽位, 并把等最终 ACK 的超时压到 2s; 但分布式伪造源
+地址只能在包到达 worker 之前限掉). nft 示例 (端口换成实际 LISTEN):
+
+```
+table ip ga_syn_limit {
+  chain input {
+    type filter hook input priority 0; policy accept;
+    tcp dport 4042 tcp flags & (fin | syn | rst | ack) == syn limit rate 20/second burst 40 packets accept
+    tcp dport 4042 tcp flags & (fin | syn | rst | ack) == syn drop
+  }
+}
+```
+
+只丢超过速率的裸 SYN, 不碰已建立会话的数据段与 ACK; 客户端侧匹配不到入向裸 SYN,
+装上也无害. `FW_BACKEND=nft` 时可把它并进 `deploy/nftables.conf` 的同一张表.
+
 装规则失败一律显式退出, 不是继续跑: 继续跑的表现是"两边都在发包, 都没有日志, 就是不通",
 比启动失败难查一个数量级.
 

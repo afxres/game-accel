@@ -1,8 +1,8 @@
 #include <array>
-#include <array>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <span>
 #include <string>
 #include <vector>
@@ -124,9 +124,13 @@ TEST_SUITE("handshake_edges") {
     CHECK_FALSE(hb.failed());
   }
 
-  TEST_CASE("a corrupted RESP key-confirmation tag is fatal") {
-    Handshake hi(Role::kInitiator, psk_filled(1), 1);
-    Handshake hr(Role::kResponder, psk_filled(1), 2);
+  TEST_CASE("corrupted RESP tag is ignored and a later valid RESP still wins") {
+    using Opts = std::array<std::uint8_t, ga::crypto::kSessionOptLen>;
+    ga::crypto::Psk psk = psk_filled(1);
+    Opts opts{};
+    opts.fill(0x5a);
+    Handshake hi(Role::kInitiator, psk, 1, opts);
+    Handshake hr(Role::kResponder, psk, 2);
     std::vector<std::uint8_t> init;
     std::vector<std::uint8_t> resp;
     std::vector<std::uint8_t> fin;
@@ -134,16 +138,75 @@ TEST_SUITE("handshake_edges") {
     REQUIRE(hr.feed(init, &resp) == Step::kOk);
     REQUIRE(resp.size() > ga::crypto::kRespPrefixLen);
 
-    // RESP 的 tag 在覆盖流里; 直接翻线上字节, 解覆盖后正文仍完好, 只有确认
-    // tag 变了一位 — 这正是"对端没有同一把 PSK"的形状.
-    resp[ga::crypto::kRespPrefixLen] ^= 0x01;
-    CHECK(hi.feed(resp, &fin) == Step::kFatal);
-    CHECK(hi.failed());
+    // 只翻 RESP 末尾真正的 tag 一位: 解覆盖后头, 选项与转录都完好, 只有
+    // 密钥确认失败. 不能 kFatal, 也不能把回显选项写进 peer_opts.
+    std::vector<std::uint8_t> bad = resp;
+    REQUIRE(bad.size() > ga::crypto::kTagLen);
+    bad[bad.size() - ga::crypto::kTagLen] ^= 0x01;
+    CHECK(hi.feed(bad, &fin) == Step::kIgnored);
+    CHECK_FALSE(hi.failed());
+    CHECK(hi.state() == Handshake::State::kWaitResp);
+    CHECK(hi.key_confirm_failures() == 1);
+    CHECK(hi.peer_opts() == Opts{});
+    CHECK(fin.empty());
     CHECK(std::string(hi.error()).find("key confirmation") !=
           std::string::npos);
+
+    // 同一个坏帧反复来也只继续忽略, 状态与临时私钥仍在.
+    CHECK(hi.feed(bad, &fin) == Step::kIgnored);
+    CHECK(hi.key_confirm_failures() == 2);
+    CHECK(hi.state() == Handshake::State::kWaitResp);
+
+    // 真正的 RESP 随后到达, 仍能完成这次握手并拿到正确回显.
+    REQUIRE(hi.feed(resp, &fin) == Step::kOk);
+    CHECK(hi.done());
+    CHECK(hi.peer_opts() == opts);
+    REQUIRE(!fin.empty());
+    std::vector<std::uint8_t> sink;
+    CHECK(hr.feed(fin, &sink) == Step::kOk);
+    CHECK(hr.done());
   }
 
-  TEST_CASE("a corrupted FINISH tag is fatal on the responder") {
+  TEST_CASE("replayed old RESP cannot abort a fresh handshake") {
+    using Opts = std::array<std::uint8_t, ga::crypto::kSessionOptLen>;
+    ga::crypto::Psk psk = psk_filled(1);
+    Opts old_opts{};
+    old_opts.fill(0x11);
+    Opts new_opts{};
+    new_opts.fill(0x22);
+
+    // 上一轮握手留下的一份合法 RESP.
+    Handshake old_cli(Role::kInitiator, psk, 1, old_opts);
+    Handshake old_srv(Role::kResponder, psk, 2);
+    std::vector<std::uint8_t> old_init;
+    std::vector<std::uint8_t> old_resp;
+    REQUIRE(old_cli.begin(&old_init));
+    REQUIRE(old_srv.feed(old_init, &old_resp) == Step::kOk);
+
+    // 新一轮: 旧 RESP 能过覆盖流与头校验, 但 tag 对不上这一轮的转录.
+    Handshake hi(Role::kInitiator, psk, 1, new_opts);
+    Handshake hr(Role::kResponder, psk, 2);
+    std::vector<std::uint8_t> init;
+    std::vector<std::uint8_t> resp;
+    std::vector<std::uint8_t> fin;
+    REQUIRE(hi.begin(&init));
+    REQUIRE(hr.feed(init, &resp) == Step::kOk);
+    CHECK(hi.feed(old_resp, &fin) == Step::kIgnored);
+    CHECK_FALSE(hi.failed());
+    CHECK(hi.state() == Handshake::State::kWaitResp);
+    CHECK(hi.key_confirm_failures() == 1);
+    // 旧 RESP 里的旧选项不能污染这一轮 (0x11 不该出现在 peer_opts).
+    CHECK(hi.peer_opts() == Opts{});
+
+    REQUIRE(hi.feed(resp, &fin) == Step::kOk);
+    CHECK(hi.done());
+    CHECK(hi.peer_opts() == new_opts);
+    std::vector<std::uint8_t> sink;
+    CHECK(hr.feed(fin, &sink) == Step::kOk);
+    CHECK(hr.done());
+  }
+
+  TEST_CASE("corrupted FINISH tag is ignored and a valid retransmit completes") {
     Handshake hi(Role::kInitiator, psk_filled(1), 1);
     Handshake hr(Role::kResponder, psk_filled(1), 2);
     std::vector<std::uint8_t> init;
@@ -155,12 +218,24 @@ TEST_SUITE("handshake_edges") {
     REQUIRE(hi.feed(resp, &fin) == Step::kOk);
     REQUIRE(!fin.empty());
 
-    // FINISH 整帧都在掩码里: 翻第 5 个字节 (头 4 字节之后) 就是翻 tag.
-    fin[ga::crypto::kMsgHeaderLen] ^= 0x01;
-    CHECK(hr.feed(fin, &sink) == Step::kFatal);
-    CHECK(hr.failed());
+    // FINISH 整帧都在掩码里: 翻头 4 字节之后的第一个字节就是翻 tag.
+    std::vector<std::uint8_t> bad = fin;
+    bad[ga::crypto::kMsgHeaderLen] ^= 0x01;
+    CHECK(hr.feed(bad, &sink) == Step::kIgnored);
+    CHECK_FALSE(hr.failed());
+    CHECK(hr.state() == Handshake::State::kWaitFinish);
+    CHECK(hr.key_confirm_failures() == 1);
+    CHECK(sink.empty());
     CHECK(std::string(hr.error()).find("key confirmation") !=
           std::string::npos);
+    // 重复的坏帧也只计数忽略, 待 FINISH 的密钥不被清掉.
+    CHECK(hr.feed(bad, &sink) == Step::kIgnored);
+    CHECK(hr.key_confirm_failures() == 2);
+    CHECK(hr.state() == Handshake::State::kWaitFinish);
+
+    // 合法 FINISH 重传仍能完成握手.
+    REQUIRE(hr.feed(fin, &sink) == Step::kOk);
+    CHECK(hr.done());
   }
 
   TEST_CASE("responder rejects session options with the negotiator's reason") {
@@ -189,6 +264,106 @@ TEST_SUITE("handshake_edges") {
     CHECK(hr2.feed(init, &resp) == Step::kFatal);
     CHECK(hr2.failed());
     CHECK(std::string(hr2.error()) == "session options rejected");
+  }
+
+  TEST_CASE("InitReplayGuard admits only strictly newer timestamps") {
+    ga::crypto::InitReplayGuard guard;
+    CHECK_FALSE(guard.seen());
+    // 首次接受任意值 (0 是单测里的默认时间戳, 旧端不传时的占位).
+    CHECK(guard.accept(0));
+    CHECK(guard.seen());
+    CHECK(guard.high_water() == 0);
+    CHECK_FALSE(guard.accept(0));
+    CHECK(guard.accept(7));
+    CHECK_FALSE(guard.accept(6));
+    CHECK_FALSE(guard.accept(7));
+    // 64 位无符号全范围, 不做符号/截断.
+    CHECK(guard.accept(0xffffffffffffffffull));
+    CHECK_FALSE(guard.accept(0xfffffffffffffffeull));
+  }
+
+  TEST_CASE("INIT body carries the initiator timestamp") {
+    ga::crypto::InitMsg m;
+    m.peer_id = 0x01020304u;
+    m.timestamp_ns = 0x1122334455667788ull;
+    std::vector<std::uint8_t> bytes;
+    REQUIRE(ga::crypto::encode_init(m, &bytes));
+    ga::crypto::InitMsg back;
+    REQUIRE(ga::crypto::decode_init(bytes, &back));
+    CHECK(back.peer_id == m.peer_id);
+    CHECK(back.timestamp_ns == m.timestamp_ns);
+    CHECK(back.e_i == m.e_i);
+    CHECK(back.opts == m.opts);
+  }
+
+  TEST_CASE("replayed old INIT is dropped before curve work and state changes") {
+    const auto psk = psk_filled(1);
+    ga::crypto::InitReplayGuard guard;
+    Handshake hr(Role::kResponder, psk, 2);
+    hr.set_init_replay_guard(&guard);
+
+    Handshake c1(Role::kInitiator, psk, 1);
+    std::vector<std::uint8_t> init1;
+    REQUIRE(c1.begin(&init1, 1000));
+    std::vector<std::uint8_t> resp1;
+    REQUIRE(hr.feed(init1, &resp1) == Step::kOk);
+    REQUIRE(hr.state() == Handshake::State::kWaitFinish);
+    REQUIRE(guard.seen());
+    CHECK(guard.high_water() == 1000);
+
+    // 完全相同的重传: 走缓存 RESP, 不查重放门, 也不算新 INIT.
+    std::vector<std::uint8_t> resp_again;
+    CHECK(hr.feed(init1, &resp_again) == Step::kOk);
+    CHECK(resp_again == resp1);
+
+    // 旧连接留下的 INIT (时间戳更小, 字节不同): 必须是 kReplay — 不回包,
+    // 不替换当前 RESP, 不推进高水位, 也不能被当成 FINISH 解出致命失败.
+    Handshake old_cli(Role::kInitiator, psk, 1);
+    std::vector<std::uint8_t> old_init;
+    REQUIRE(old_cli.begin(&old_init, 900));
+    std::vector<std::uint8_t> sink;
+    CHECK(hr.feed(old_init, &sink) == Step::kReplay);
+    CHECK(sink.empty());
+    CHECK(hr.state() == Handshake::State::kWaitFinish);
+    CHECK(guard.high_water() == 1000);
+
+    // 这一轮握手没有被旧 INIT 打断: 合法 FINISH 仍能完成.
+    std::vector<std::uint8_t> fin;
+    REQUIRE(c1.feed(resp1, &fin) == Step::kOk);
+    CHECK(hr.feed(fin, &sink) == Step::kOk);
+    CHECK(hr.done());
+
+    // 新时间戳 (客户端重连/新一轮) 仍被接受并重启握手.
+    Handshake hr2(Role::kResponder, psk, 2);
+    hr2.set_init_replay_guard(&guard);
+    Handshake c2(Role::kInitiator, psk, 1);
+    std::vector<std::uint8_t> init2;
+    REQUIRE(c2.begin(&init2, 1001));
+    std::vector<std::uint8_t> resp2;
+    CHECK(hr2.feed(init2, &resp2) == Step::kOk);
+    REQUIRE(hr2.state() == Handshake::State::kWaitFinish);
+    CHECK(guard.high_water() == 1001);
+
+    // rekey: 新的响应方对象共用同一个门. 重放刚被接受的 INIT 与更早捕获的
+    // INIT 都必须 kReplay — 不生成 RESP, 状态停在 kIdle (没有做 keygen),
+    // 也就不会 stage 一份新代替换当前的 staged.
+    Handshake rk(Role::kResponder, psk, 2);
+    rk.set_init_replay_guard(&guard);
+    CHECK(rk.feed(init2, &sink) == Step::kReplay);
+    CHECK(sink.empty());
+    CHECK(rk.state() == Handshake::State::kIdle);
+    CHECK_FALSE(rk.failed());
+    CHECK(rk.feed(init1, &sink) == Step::kReplay);
+    CHECK(rk.state() == Handshake::State::kIdle);
+    CHECK(guard.high_water() == 1001);
+
+    // 更新的 INIT 正常走完流程.
+    Handshake c3(Role::kInitiator, psk, 1);
+    std::vector<std::uint8_t> init3;
+    REQUIRE(c3.begin(&init3, 2000));
+    CHECK(rk.feed(init3, &sink) == Step::kOk);
+    CHECK(rk.state() == Handshake::State::kWaitFinish);
+    CHECK(guard.high_water() == 2000);
   }
 
   TEST_CASE("feed after done is ignored on both sides") {
@@ -386,5 +561,52 @@ TEST_SUITE("session_edges") {
         1, aad, std::span<const std::uint8_t>(sealed.data(), sealed.size()),
         nullptr));
     CHECK(f.rx->stats().rx_malformed == before + 2);
+  }
+
+  TEST_CASE("Handshake::wipe clears the derived session keys in place") {
+    const ga::crypto::Psk psk = psk_filled(0x3c);
+    Handshake hi(Role::kInitiator, psk, 1);
+    Handshake hr(Role::kResponder, psk, 2);
+    std::vector<std::uint8_t> init;
+    std::vector<std::uint8_t> resp;
+    std::vector<std::uint8_t> fin;
+    std::vector<std::uint8_t> sink;
+    REQUIRE(hi.begin(&init));
+    REQUIRE(hr.feed(init, &resp) == Step::kOk);
+    REQUIRE(hi.feed(resp, &fin) == Step::kOk);
+    REQUIRE(hr.feed(fin, &sink) == Step::kOk);
+
+    const ga::crypto::Key zero{};
+    REQUIRE(hi.keys().c2s != zero);
+    hi.wipe();
+    CHECK(hi.keys().c2s == zero);
+    CHECK(hi.keys().s2c == zero);
+    CHECK(hi.keys().kc_init == zero);
+    CHECK(hi.keys().kc_resp == zero);
+  }
+
+  TEST_CASE("Session destructor wipes keys in place before storage reuse") {
+    ga::crypto::KeySchedule ks{};
+    ks.c2s.fill(0xa1);
+    ks.s2c.fill(0xa2);
+    ks.kc_init.fill(0xa3);
+    ks.kc_resp.fill(0xa4);
+
+    alignas(Session) std::uint8_t storage[sizeof(Session)];
+    Session* s = new (storage) Session(Role::kInitiator, ks);
+    s->~Session();
+
+    const auto contains = [&](const ga::crypto::Key& needle) {
+      for (std::size_t off = 0; off + needle.size() <= sizeof(storage); ++off) {
+        if (std::memcmp(storage + off, needle.data(), needle.size()) == 0) {
+          return true;
+        }
+      }
+      return false;
+    };
+    CHECK_FALSE(contains(ks.c2s));
+    CHECK_FALSE(contains(ks.s2c));
+    CHECK_FALSE(contains(ks.kc_init));
+    CHECK_FALSE(contains(ks.kc_resp));
   }
 }

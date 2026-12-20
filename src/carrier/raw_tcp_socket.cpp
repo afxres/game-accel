@@ -380,6 +380,12 @@ bool RawTcpSocket::recv(ParsedSegment* out, int timeout_ms) {
       ++rx_malformed_;
       continue;
     }
+    // 生产 fakeTCP 只收对端 build_segment 封出的段: IP/TCP 校验和错就是
+    // 损坏或被伪造, 不能写进状态机. 记入 malformed, 面板的 bad 能看到.
+    if (cfg_.verify_checksum && !gro_.checksum_ok()) {
+      ++rx_malformed_;
+      continue;
+    }
     if (gro_.segment_count() > 1) {
       ++rx_gro_split_;
     }

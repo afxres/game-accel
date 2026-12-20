@@ -20,6 +20,20 @@ std::uint32_t get_u32(const std::uint8_t* p) {
          static_cast<std::uint32_t>(p[3]);
 }
 
+void put_u64(std::uint8_t* p, std::uint64_t v) {
+  for (int i = 0; i < 8; ++i) {
+    p[i] = static_cast<std::uint8_t>((v >> (56 - 8 * i)) & 0xffu);
+  }
+}
+
+std::uint64_t get_u64(const std::uint8_t* p) {
+  std::uint64_t v = 0;
+  for (int i = 0; i < 8; ++i) {
+    v = (v << 8) | static_cast<std::uint64_t>(p[i]);
+  }
+  return v;
+}
+
 // 头四字节: type | version | flags (保留, 必须 0) | reserved (必须 0)
 void put_header(std::uint8_t* p, std::uint8_t type) {
   p[0] = type;
@@ -77,6 +91,16 @@ bool pad_frame(std::vector<std::uint8_t>* frame, std::size_t core,
 
 }  // namespace
 
+void wipe_key_schedule(KeySchedule* keys) {
+  if (keys == nullptr) {
+    return;
+  }
+  wipe(keys->c2s.data(), keys->c2s.size());
+  wipe(keys->s2c.data(), keys->s2c.size());
+  wipe(keys->kc_init.data(), keys->kc_init.size());
+  wipe(keys->kc_resp.data(), keys->kc_resp.size());
+}
+
 bool check_header(std::span<const std::uint8_t> in, std::uint8_t type) {
   if (in.size() < kMsgHeaderLen) {
     return false;
@@ -94,9 +118,11 @@ bool encode_init(const InitMsg& m, std::vector<std::uint8_t>* out) {
   std::array<std::uint8_t, kInitBodyLen> body{};
   put_header(body.data(), kMsgInit);
   put_u32(body.data() + kMsgHeaderLen, m.peer_id);
-  std::memcpy(body.data() + kMsgHeaderLen + 4, m.e_i.data(), kPubLen);
-  std::memcpy(body.data() + kMsgHeaderLen + 4 + kPubLen, m.opts.data(),
-              kSessionOptLen);
+  put_u64(body.data() + kMsgHeaderLen + 4, m.timestamp_ns);
+  std::memcpy(body.data() + kMsgHeaderLen + 4 + kInitTsLen, m.e_i.data(),
+              kPubLen);
+  std::memcpy(body.data() + kMsgHeaderLen + 4 + kInitTsLen + kPubLen,
+              m.opts.data(), kSessionOptLen);
 
   // salt 在明处 (接收方要先拿到它才能派生覆盖流), 其余字节由调用方在
   // 追加 mac1 后统一覆盖.
@@ -113,7 +139,7 @@ bool compute_init_mac1(const Psk& psk,
     return false;
   }
   std::array<std::uint8_t, 16> info{};
-  label_info("ga/4 init-mac", &info);
+  label_info("ga/5 init-mac", &info);
   const bool ok = hkdf(psk, init_prefix, info, out);
   wipe(info.data(), info.size());
   return ok;
@@ -125,7 +151,8 @@ bool cover_frame(const Psk& psk, std::span<std::uint8_t> frame) {
   }
   const std::size_t n = frame.size() - kSaltLen;
   std::vector<std::uint8_t> cov(n, 0);
-  if (!mask_derive(psk, frame.first(kSaltLen), "ga/4 frame-cover", cov)) {
+  if (!mask_derive(psk, frame.first(kSaltLen), "ga/5 frame-cover", cov)) {
+    wipe(cov.data(), cov.size());
     return false;
   }
   apply_mask(frame.data() + kSaltLen, n, cov);
@@ -146,8 +173,11 @@ bool decode_init(std::span<const std::uint8_t> in, InitMsg* out) {
     return false;
   }
   out->peer_id = get_u32(body.data() + kMsgHeaderLen);
-  std::memcpy(out->e_i.data(), body.data() + kMsgHeaderLen + 4, kPubLen);
-  std::memcpy(out->opts.data(), body.data() + kMsgHeaderLen + 4 + kPubLen,
+  out->timestamp_ns = get_u64(body.data() + kMsgHeaderLen + 4);
+  std::memcpy(out->e_i.data(), body.data() + kMsgHeaderLen + 4 + kInitTsLen,
+              kPubLen);
+  std::memcpy(out->opts.data(),
+              body.data() + kMsgHeaderLen + 4 + kInitTsLen + kPubLen,
               kSessionOptLen);
   return true;
 }
@@ -197,15 +227,19 @@ bool encode_finish(std::span<const std::uint8_t> tag, const Key& mask_key,
   put_header(body.data(), kMsgFinish);
   std::memcpy(body.data() + kMsgHeaderLen, tag.data(), kTagLen);
   if (!pad_frame(&body, kFinishBodyLen, 0)) {
+    wipe(body.data(), body.size());
     return false;
   }
 
   std::vector<std::uint8_t> mask(body.size(), 0);
   const std::span<const std::uint8_t> key(mask_key.data(), mask_key.size());
-  if (!mask_derive(key, transcript, "ga/4 finish-mask", mask)) {
+  if (!mask_derive(key, transcript, "ga/5 finish-mask", mask)) {
+    wipe(mask.data(), mask.size());
+    wipe(body.data(), body.size());
     return false;
   }
   apply_mask(body.data(), body.size(), mask);
+  wipe(mask.data(), mask.size());
   *out = std::move(body);
   return true;
 }
@@ -218,16 +252,20 @@ bool decode_finish(std::span<const std::uint8_t> in, const Key& mask_key,
   }
   std::vector<std::uint8_t> mask(in.size(), 0);
   const std::span<const std::uint8_t> key(mask_key.data(), mask_key.size());
-  if (!mask_derive(key, transcript, "ga/4 finish-mask", mask)) {
+  if (!mask_derive(key, transcript, "ga/5 finish-mask", mask)) {
+    wipe(mask.data(), mask.size());
     return false;
   }
   std::vector<std::uint8_t> body(in.begin(), in.end());
   apply_mask(body.data(), body.size(), mask);
+  wipe(mask.data(), mask.size());
 
   if (!check_header(body, kMsgFinish)) {
+    wipe(body.data(), body.size());
     return false;
   }
   std::memcpy(tag.data(), body.data() + kMsgHeaderLen, kTagLen);
+  wipe(body.data(), body.size());
   return true;
 }
 
@@ -242,22 +280,17 @@ bool derive_keys(const Psk& psk, std::span<const std::uint8_t> dh,
 
   std::array<std::uint8_t, 16> info{};
   bool ok = true;
-  label_info("ga/4 c2s", &info);
+  label_info("ga/5 c2s", &info);
   ok = ok && hkdf(psk, ikm, info, out->c2s);
-  label_info("ga/4 s2c", &info);
+  label_info("ga/5 s2c", &info);
   ok = ok && hkdf(psk, ikm, info, out->s2c);
-  label_info("ga/4 kc-i", &info);
+  label_info("ga/5 kc-i", &info);
   ok = ok && hkdf(psk, ikm, info, out->kc_init);
-  label_info("ga/4 kc-r", &info);
+  label_info("ga/5 kc-r", &info);
   ok = ok && hkdf(psk, ikm, info, out->kc_resp);
 
   if (!ok) {
-    std::array<std::uint8_t, 4 * kKeyLen> flat{};
-    std::memcpy(flat.data(), out->c2s.data(), kKeyLen);
-    std::memcpy(flat.data() + kKeyLen, out->s2c.data(), kKeyLen);
-    std::memcpy(flat.data() + 2 * kKeyLen, out->kc_init.data(), kKeyLen);
-    std::memcpy(flat.data() + 3 * kKeyLen, out->kc_resp.data(), kKeyLen);
-    wipe(flat.data(), flat.size());
+    wipe_key_schedule(out);
     *out = KeySchedule{};
   }
   wipe(ikm.data(), ikm.size());

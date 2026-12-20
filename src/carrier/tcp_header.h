@@ -137,9 +137,9 @@ inline uint32_t scaled_window(uint16_t window, uint8_t scale) {
   return static_cast<uint32_t>(window) << s;
 }
 
-// RFC 6528 style ISN: a secret-keyed hash of the four-tuple so that two
-// connections between the same pair of endpoints never reuse an ISN, and an
-// off-path observer cannot predict the next one.
+// RFC 6528 style ISN: SipHash-2-4 keyed by |secret| over the four-tuple and a
+// 4 ms clock bucket, so two connections between the same endpoints never reuse
+// an ISN and an off-path observer cannot predict the next one.
 uint32_t generate_isn(const Endpoints& ep, uint64_t secret, uint64_t epoch_ns);
 
 }  // namespace ga::carrier

@@ -26,13 +26,18 @@ struct OptsDecision {
 using OptsNegotiator = std::function<OptsDecision(
     const std::array<std::uint8_t, kSessionOptLen>&)>;
 
-// 一帧的结果. 三种状态而不是 bool, 是因为"丢弃"和"认证失败"必须分开处理:
-// kIgnored — 不是给我们的 (版本不符, 长度不对, 状态不对). 静默丢弃即可,
-// 这本来就会天天发生: 端口扫描, 别的协议, 上一个会话的残包.
-// kFatal — 已经花了曲线运算, 结论是对方不持有 PSK. 必须销毁这次握手,
-// 并且值得记一笔: 这几乎只可能来自探测或密钥配错.
+// 一帧的结果. 四种状态而不是 bool, 是因为"丢弃"和"认证失败"必须分开处理:
+// kIgnored — 不是给我们的 (版本不符, 长度不对, 状态不对), 或密钥确认 tag
+// 校验不匹配. 静默丢弃即可: 端口扫描, 别的协议, 上一个会话的残包, 被篡改的
+// RESP/FINISH 都会天天发生. 单包失败绝不能终止握手 (否则一个包就能打断
+// 握手或 rekey), 合法帧重传还能继续.
+// kReplay — 响应方收到一个 mac1 合法但时间戳不新于已接受值的 INIT (旧的
+// 重放). 它确实来自持有 PSK 的一端, 只是过时了: 状态不变, 不回包, 不碰
+// 曲线, 也不该被当成垃圾或致命错误; 主循环据此不把它计入外层头错误.
+// kFatal — 协议状态已无法继续 (会话选项被拒绝, 内部密码学调用失败等).
+// 必须销毁这次握手并记一笔; 单包认证失败不走这里.
 // kOk — 处理完成.
-enum class Step : std::uint8_t { kIgnored, kOk, kFatal };
+enum class Step : std::uint8_t { kIgnored, kReplay, kOk, kFatal };
 
 // 一次握手的全状态. 它不持有任何套接字, 也不知道对端地址: 地址属于"传输",
 // 那是上一层的事. 这样它可以被单测直接驱动, 而不需要一个网络.
@@ -56,8 +61,18 @@ class Handshake {
   // 原样回显请求 — 那只用于测试, 服务端不设它就是一处配置遗漏.
   void set_negotiator(OptsNegotiator fn) { negotiator_ = std::move(fn); }
 
+  // 响应方专用: 共享的 INIT 重放门. 指向的对象必须活得比本次握手久 —
+  // 首次握手的 pending 与之后每轮 rekey 的响应方共用同一个门, 否则重放
+  // 上一轮 (甚至首次) 的 INIT 会被新对象当成新的. 没设置时不查重放
+  // (单测里的裸握手), 生产响应方必须设置.
+  void set_init_replay_guard(InitReplayGuard* guard) { init_guard_ = guard; }
+
   // 发起方专用: 产出 INIT. 响应方调用返回 false.
-  bool begin(std::vector<std::uint8_t>* out);
+  // timestamp_ns 是写进 INIT 体的单调时钟读数 (纳秒): 响应方按它拒收重放
+  // 的旧 INIT, 所以同一发起方每发一个不同的 INIT (重连, 新一轮 rekey) 都要
+  // 比上一个更大. 相同的 INIT 重传不重新调用本函数. 默认 0 仅给单测用 —
+  // 生产调用方 (main 的首次握手与 rekey) 必须传严格递增的值.
+  bool begin(std::vector<std::uint8_t>* out, std::uint64_t timestamp_ns = 0);
 
   // 吃进一帧. reply 会在需要回包时被填入 RESP 或 FINISH.
   Step feed(std::span<const std::uint8_t> in, std::vector<std::uint8_t>* reply);
@@ -69,13 +84,18 @@ class Handshake {
   std::uint32_t remote_id() const { return remote_id_; }
   const KeySchedule& keys() const { return keys_; }
   const char* error() const { return error_; }
+  // 密钥确认 (tag_r / tag_i) 校验失败的次数. 失败现在只返回 kIgnored 并
+  // 保留握手状态, 调用方据此打一行日志; 握手对象每个只报第一次, 重放/篡改
+  // 洪泛不会把日志刷满, 也不会把进行中的握手或 rekey 打掉.
+  std::uint64_t key_confirm_failures() const { return key_confirm_failures_; }
   // 对端携带的会话选项. 发起方在收到 RESP 后拿到的是服务端回显的生效值;
   // 响应方在成功解出 INIT 后拿到的是请求原文.
   const std::array<std::uint8_t, kSessionOptLen>& peer_opts() const {
     return peer_opts_;
   }
 
-  // 会话密钥已经被 Session 拿走之后调用: 把 PSK 和临时私钥从内存里抹掉.
+  // 会话密钥已经被 Session 拿走之后调用: 把 PSK, 临时私钥与已派生的会话
+  // 密钥从内存里原地擦掉.
   void wipe();
 
  private:
@@ -93,6 +113,7 @@ class Handshake {
   EphemeralDh dh_{};
   KeySchedule keys_{};
   const char* error_ = "";
+  std::uint64_t key_confirm_failures_ = 0;
   // 拒绝原因要动态拼 (指出是哪一项), 而 error_ 是 const char*, 所以文本存在
   // 这里, error_ 指过来. 成员的生命周期覆盖整个握手, 指针因此稳定.
   std::string err_storage_;
@@ -101,6 +122,8 @@ class Handshake {
   std::array<std::uint8_t, kSessionOptLen> local_opts_{};
   std::array<std::uint8_t, kSessionOptLen> peer_opts_{};
   OptsNegotiator negotiator_;
+  // 响应方的 INIT 重放门 (可为空: 未设置时不查, 只用于单测).
+  InitReplayGuard* init_guard_ = nullptr;
 
   // 转录: INIT 线上字节 (已覆盖), RESP 全帧 (含 tag). 两段都留, 是因为
   // tag_i 要覆盖到 RESP. th3_ 是响应方在发 RESP 前算好的 FINISH 转录哈希,

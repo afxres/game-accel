@@ -41,6 +41,7 @@
 #include "net/cable.h"
 #include "net/flow_table.h"
 #include "net/forward_spec.h"
+#include "net/probe_gate.h"
 #include "net/udp_socket.h"
 #include "proxy/socks5.h"
 #include "tools/cli.h"
@@ -91,7 +92,7 @@ int cmd_version() {
   std::printf("ga 0.0.4\n");
   std::printf("commit   %s\n", GA_GIT_REV);
   std::printf("openssl  %s\n", OpenSSL_version(OPENSSL_VERSION));
-  std::printf("protocol ga/4 (psk + ephemeral x25519, chacha20-poly1305)\n");
+  std::printf("protocol ga/5 (psk + ephemeral x25519, chacha20-poly1305)\n");
   std::printf(
       "carriers udp, raw-faketcp (handshake + seq/ack, no retransmit)\n");
   return 0;
@@ -268,7 +269,7 @@ void apply_relay_defaults(TunnelArgs* args) {
 // 密钥来源优先取文件. 命令行参数会出现在 `ps` 和 /proc/<pid>/cmdline 里,
 // 而一条长期运行的隧道进程, 恰好就是那种"同一台机器上谁都能看到它命令行"的进程.
 bool load_psk(const TunnelArgs& args, ga::crypto::Psk* out) {
-  std::string text = args.psk_hex;
+  std::string text;
   if (!args.psk_file.empty()) {
     std::FILE* f = std::fopen(args.psk_file.c_str(), "r");
     if (f == nullptr) {
@@ -279,16 +280,24 @@ bool load_psk(const TunnelArgs& args, ga::crypto::Psk* out) {
     const std::size_t n = std::fread(buf.data(), 1, buf.size() - 1, f);
     std::fclose(f);
     text.assign(buf.data(), n);
+    ga::crypto::wipe(buf.data(), buf.size());
+  } else {
+    text = args.psk_hex;
   }
+  bool ok = false;
   if (text.empty()) {
     std::fprintf(stderr, "need --psk-file <path>\n");
-    return false;
-  }
-  if (!ga::crypto::parse_psk(text, out)) {
+  } else if (!ga::crypto::parse_psk(text, out)) {
     std::fprintf(stderr, "psk must be exactly 32 bytes (64 hex chars)\n");
-    return false;
+  } else {
+    ok = true;
   }
-  return true;
+  // text 是 PSK 的十六进制副本, 无论成功还是失败都要擦掉, 不能留到堆或
+  // string 的栈内缓冲被复用为止.
+  if (!text.empty()) {
+    ga::crypto::wipe(text.data(), text.size());
+  }
+  return ok;
 }
 
 double now_ms() {
@@ -1284,7 +1293,10 @@ bool relay_target(ExitRelay* r, const ga::proxy::Envelope& e, std::int64_t tns,
 
 // 多客户端接入闸门: 类型与抢占规则见 net/accept_gate.h. 拆出去是为了能单测 —
 // 它原先只存在于这个文件里, 测试够不着, 只能塞进 `ga selftest`.
-constexpr int kServerTcpAckTimeoutMs = 4000;
+// 服务端等最终 ACK 的窗口. 2s 足够覆盖客户端收到 SYN|ACK 后立即回 ACK 的
+// 正常路径; 缩短占位时间, 降低伪造 SYN 占满 worker 池的成本 (公网仍建议在
+// 入向端口加 SYN 限速, 见 docs/OPERATIONS.md).
+constexpr int kServerTcpAckTimeoutMs = 2000;
 constexpr std::int64_t kPreAuthTimeoutMs = 5000;
 using ga::net::AcceptGate;
 
@@ -1341,7 +1353,7 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
     }
     return ServeResult::kDone;
   }
-  std::printf("[srv%d] tunnel server: %s  proto ga/4  %s\n", wid,
+  std::printf("[srv%d] tunnel server: %s  proto ga/5  %s\n", wid,
               cable->describe().c_str(), "FEC per session (client-negotiated)");
   std::printf("  panel %dms  sim-loss %.1f%%\n", args.stats_ms,
               args.sim_loss * 100.0);
@@ -1365,6 +1377,10 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
   // 所有"有没有会话"的判断仍然是一个指针比较, 而换代由 SessionSet 负责.
   ga::crypto::SessionSet sessions;
   ga::crypto::Session* session = nullptr;
+  // INIT 重放门: 首次握手与之后每轮 rekey 共用同一个. 高水位只活在这条连线
+  // (serve_one_client 的一次生命周期) 里, 新连接重新开始 — 重放旧 INIT 在
+  // 任何曲线运算和 staged 替换之前就被挡下 (见 crypto/handshake.h).
+  ga::crypto::InitReplayGuard init_guard;
   std::unique_ptr<ga::crypto::Handshake> pending;
   // rekey 的响应方状态. 与首次握手的 pending 严格分开: 首次握手只在没有
   // 会话时存在, 而 rekey 只在会话活着时存在 — 两者永远不会同时非空.
@@ -1378,10 +1394,11 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
   // 提升), 后到的 FINISH 会被一个空状态机判成"解不开". 那不是掩码损坏,
   // 计进 outer_bad 会把每次 rekey 都变成一次假故障.
   std::int64_t rekey_grace_until = 0;
-  // 冷启动试握手的节流. 会话建立之后, 每一个解不开的包都要按握手试一次 —
-  // 那是 2 次 HKDF. 合法 rekey 的 INIT 150–400ms 重发一次, 50ms 的门限不会
-  // 漏掉它; 但端口扫描/垃圾洪泛就只能把频率压到 20 次/秒, 而不是跟着包率走.
-  std::int64_t next_rekey_probe_ns = 0;
+  // 冷启动试握手的配额. 会话建立之后, 每一个解不开的包都要按握手试一次 —
+  // 那是 2 次 HKDF. 合法 rekey 的 INIT 150-400ms 重发一次, 固定 50ms 窗口
+  // 里给 K 次尝试, 单个垃圾包不会把窗口锁死; 洪泛下总频率仍有 160 次/秒的
+  // 上界 (为什么不是"一次探测锁 50ms", 见 net/probe_gate.h).
+  ga::net::RekeyProbeGate rekey_probe_gate;
   std::unique_ptr<ga::wire::LayeredSender> tx;
   std::unique_ptr<ga::wire::BlockReceiver> rx;
   // 本会话协商出的 FEC 参数. 服务端是**纯跟随者**: 它没有自己的 FEC 配置,
@@ -1461,14 +1478,15 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
       *was_running = rekey_hs != nullptr;
     }
     if (!rekey_hs) {
-      if (now_tns < next_rekey_probe_ns) {
+      if (!rekey_probe_gate.allow(now_tns)) {
         return false;
       }
-      next_rekey_probe_ns = now_tns + 50'000'000;
       rekey_hs = std::make_unique<ga::crypto::Handshake>(
           ga::crypto::Role::kResponder, psk, 0);
+      rekey_hs->set_init_replay_guard(&init_guard);
     }
     std::vector<std::uint8_t> rep;
+    const std::uint64_t confirm_fails = rekey_hs->key_confirm_failures();
     const auto step = rekey_hs->feed(in, &rep);
     if (step == ga::crypto::Step::kFatal) {
       std::printf("[%s] rekey rejected: %s\n", tag.c_str(), rekey_hs->error());
@@ -1479,7 +1497,21 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
       ++rekey_failed;
       return true;
     }
+    if (step == ga::crypto::Step::kReplay) {
+      // 旧 INIT 重放: mac1 合法但时间戳不新. 不回包, 不 stage, 不动当前
+      // 握手; 也不能计入外层头错误 (它是合法握手帧).
+      return true;
+    }
     if (step == ga::crypto::Step::kIgnored) {
+      // 密钥确认失败只忽略这一帧, 不销毁进行中的 rekey; 每个握手对象只
+      // 记一次日志, 避免被重放帧刷屏.
+      if (confirm_fails == 0 && rekey_hs->key_confirm_failures() != 0) {
+        std::printf(
+            "[%s] rekey key confirmation failed (ignored, still waiting): "
+            "%s\n",
+            tag.c_str(), rekey_hs->error());
+        std::fflush(stdout);
+      }
       return false;
     }
     if (!rep.empty()) {
@@ -1825,6 +1857,7 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
       if (!pending) {
         pending = std::make_unique<ga::crypto::Handshake>(
             ga::crypto::Role::kResponder, psk, 0);
+        pending->set_init_replay_guard(&init_guard);
         // 会话选项的唯一裁决点. 服务端没有"自己的 FEC 配置", 只有上限:
         // 非法就拒绝整条会话并指出是哪一项, 超上限就夹住并回显实际值.
         pending->set_negotiator(
@@ -1854,6 +1887,7 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
               return out;
             });
       }
+      const std::uint64_t confirm_fails = pending->key_confirm_failures();
       const auto step = pending->feed(dg, &reply);
       if (step == ga::crypto::Step::kFatal) {
         // 认证失败只销毁"进行中的握手", 不碰活着的会话.
@@ -1863,7 +1897,20 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
         pending.reset();
         continue;
       }
+      if (step == ga::crypto::Step::kReplay) {
+        // 旧 INIT 重放: 不重启进行中的握手, 不回包, 不报错.
+        continue;
+      }
       if (step == ga::crypto::Step::kIgnored) {
+        // 密钥确认 tag 不匹配: 只忽略这一帧, 保留待 FINISH 的握手状态,
+        // 等合法 FINISH 重传. 每个握手对象只报一次.
+        if (confirm_fails == 0 && pending->key_confirm_failures() != 0) {
+          std::printf(
+              "handshake key confirmation failed from %s: %s (ignored, "
+              "still waiting)\n",
+              ga::net::format_addr(from).c_str(), pending->error());
+          std::fflush(stdout);
+        }
         continue;
       }
       if (!reply.empty()) {
@@ -2225,7 +2272,7 @@ int cmd_tunnel_server(int argc, char** argv) {
   std::vector<std::thread> workers;
   workers.reserve(static_cast<std::size_t>(args.workers));
   std::printf(
-      "tunnel server: %d workers on %s:%u  proto ga/4  per-session fec\n",
+      "tunnel server: %d workers on %s:%u  proto ga/5  per-session fec\n",
       args.workers, args.bind.c_str(), args.listen_port);
   if (args.relay) {
     std::printf("  exit relay: %s  per-flow sockets  class=negotiated\n",
@@ -2611,6 +2658,15 @@ int cmd_tunnel_client(int argc, char** argv) {
   bool prev_established = false;
   bool wait_for_traffic = false;
   int rc = 0;
+  // INIT 的单调时间戳 (纳秒). 服务端按"严格大于此前接受过的值"拒收旧 INIT
+  // 重放, 所以本进程发出的每个不同的 INIT (首次, 每轮 rekey, 每次重连) 都要
+  // 比上一个更大. now_ns() 是 steady_clock, 本身单调; +1 兜住同一时刻连发.
+  std::uint64_t last_init_ts_ns = 0;
+  const auto next_init_ts_ns = [&last_init_ts_ns]() -> std::uint64_t {
+    const auto now = static_cast<std::uint64_t>(now_ns());
+    last_init_ts_ns = now > last_init_ts_ns ? now : last_init_ts_ns + 1;
+    return last_init_ts_ns;
+  };
   for (int attempt = 1;; ++attempt) {
     if (wait_for_traffic) {
       // 业务闲时断开后不主动重连: 等到本地入口真的有人要用, 再花一次
@@ -2691,7 +2747,7 @@ int cmd_tunnel_client(int argc, char** argv) {
 
     ga::crypto::Handshake hs(ga::crypto::Role::kInitiator, psk, 0, fec_opts);
     std::vector<uint8_t> init;
-    if (!hs.begin(&init)) {
+    if (!hs.begin(&init, next_init_ts_ns())) {
       std::fprintf(stderr, "handshake begin failed: %s\n", hs.error());
       return 1;
     }
@@ -2889,7 +2945,7 @@ int cmd_tunnel_client(int argc, char** argv) {
       }
     };
 
-    std::printf("tunnel client: %s  proto ga/4  %s\n",
+    std::printf("tunnel client: %s  proto ga/5  %s\n",
                 cable->describe().c_str(),
                 args.fec ? "fec requested" : "passthrough");
     if (args.fec) {
@@ -2916,6 +2972,7 @@ int cmd_tunnel_client(int argc, char** argv) {
         return false;
       }
       std::vector<std::uint8_t> rep;
+      const std::uint64_t confirm_fails = rekey_hs->key_confirm_failures();
       const auto step = rekey_hs->feed(in, &rep);
       if (step == ga::crypto::Step::kFatal) {
         std::fprintf(stderr, "[rekey] failed: %s\n", rekey_hs->error());
@@ -2924,7 +2981,18 @@ int cmd_tunnel_client(int argc, char** argv) {
         next_rekey_ns = now_tns + 5'000'000'000;
         return true;
       }
+      if (step == ga::crypto::Step::kReplay) {
+        // 发起方不会收到 kReplay (重放门只在响应方); 保守按已消费处理,
+        // 不计外层头错误.
+        return true;
+      }
       if (step == ga::crypto::Step::kIgnored) {
+        // 重放/被改的 RESP: 只忽略, 继续等真正的 RESP 或重传 INIT, 不把
+        // 本轮 rekey 直接打掉. 每个握手对象只报一次.
+        if (confirm_fails == 0 && rekey_hs->key_confirm_failures() != 0) {
+          std::fprintf(stderr, "[rekey] %s (ignored, still waiting)\n",
+                       rekey_hs->error());
+        }
         return false;
       }
       if (!rep.empty()) {
@@ -2970,7 +3038,7 @@ int cmd_tunnel_client(int argc, char** argv) {
             tns >= next_rekey_ns) {
           rekey_hs = std::make_unique<ga::crypto::Handshake>(
               ga::crypto::Role::kInitiator, psk, 0);
-          if (!rekey_hs->begin(&rekey_init)) {
+          if (!rekey_hs->begin(&rekey_init, next_init_ts_ns())) {
             std::fprintf(stderr, "[rekey] begin failed: %s\n",
                          rekey_hs->error());
             rekey_hs.reset();
@@ -3453,12 +3521,20 @@ int cmd_tunnel_client(int argc, char** argv) {
 
       // 握手帧首字节现在是随机 salt, 未建会话时不能按字节分流.
       if (!session) {
+        const std::uint64_t confirm_fails = hs.key_confirm_failures();
         const auto step = hs.feed(dg, &reply);
         if (step == ga::crypto::Step::kFatal) {
           std::fprintf(stderr, "handshake failed: %s\n", hs.error());
           return 1;
         }
-        if (step == ga::crypto::Step::kIgnored) {
+        if (step == ga::crypto::Step::kIgnored ||
+            step == ga::crypto::Step::kReplay) {
+          // 重放/被改的 RESP: 忽略并继续等, 一个包不能把首次握手打掉.
+          // 每个握手对象只报一次.
+          if (confirm_fails == 0 && hs.key_confirm_failures() != 0) {
+            std::fprintf(stderr, "handshake: %s (ignored, still waiting)\n",
+                         hs.error());
+          }
           continue;
         }
         if (!reply.empty()) {
@@ -3929,11 +4005,15 @@ int cmd_raw_listen(int argc, char** argv) {
         "        (b) it was copied out before the checksum was filled in --\n"
         "            locally generated TCP traffic reaches a raw socket while\n"
         "            the field is still a CHECKSUM_PARTIAL placeholder.\n"
-        "      The receive path must therefore never reject on this field.\n"
-        "      Segments emitted by our own fakeTCP state machine are (b) on\n"
-        "      loopback and clean on a veth/wire path; the difference is the\n"
-        "      device's checksum offload, not our header code. Integrity of a\n"
-        "      carrier packet is QUIC's AEAD's job, end to end.\n",
+        "      This diagnostic (verify_checksum=false) therefore only reports "
+        "the\n"
+        "      field. Production FakeTcpCable opts into\n"
+        "      RawTcpConfig::verify_checksum: its peers always build the "
+        "checksum\n"
+        "      on a real wire, so a bad one there is corruption or a forgery "
+        "and\n"
+        "      is dropped as malformed. Tunnel payload integrity is still the\n"
+        "      record layer's AEAD, end to end.\n",
         bad_csum, seen);
   }
   return 0;
@@ -5282,10 +5362,16 @@ int selftest_crypto() {
       cli.begin(&a);
       srv.feed(a, &b);
       // 落在掩码后的 e_r 中间 (salt 之后); 改 salt 会被当成畸形包静默丢弃,
-      // 改消息体则能通过头部校验, 死在 tag 上, 才是 kFatal.
-      b[ga::crypto::kSaltLen + ga::crypto::kMsgHeaderLen] ^= 0x40;
-      check("tampered RESP is rejected",
-            cli.feed(b, &a) == ga::crypto::Step::kFatal);
+      // 改消息体则能通过头部校验, 死在 tag 上: 这一帧只忽略, 握手仍在等.
+      std::vector<uint8_t> bad_resp = b;
+      bad_resp[ga::crypto::kSaltLen + ga::crypto::kMsgHeaderLen] ^= 0x40;
+      check("tampered RESP is ignored, handshake keeps waiting",
+            cli.feed(bad_resp, &a) == ga::crypto::Step::kIgnored &&
+                cli.state() == ga::crypto::Handshake::State::kWaitResp &&
+                !cli.failed() && cli.key_confirm_failures() == 1);
+      // 合法 RESP 仍能完成这次握手 (一个坏包没有把状态机毁掉).
+      check("valid RESP still completes after a tampered one",
+            cli.feed(b, &a) == ga::crypto::Step::kOk && cli.done());
     }
 
     // 垃圾包不应该是 kFatal: 端口扫描天天发生, 那不是攻击信号.
@@ -6136,12 +6222,20 @@ int cmd_selftest() {
                          2200) == TcpStep::kNone);
     check("passive side is established", srv.established());
 
-    // RST tears the state down rather than inviting a retry here.
+    // RST tears the state down rather than inviting a retry here. 只有带
+    // 可接受 ACK (ack == iss+1) 的 RST 才被认作真对端的复位.
     TcpMinState dead(true, cfg, kIss, 0);
     dead.begin();
-    check("RST moves to kReset",
+    check("blind bare RST in SynSent is ignored",
           dead.on_inbound(inbound(ga::carrier::kRst, 0, 0, 0, false, 0, false),
-                          500) == TcpStep::kNone);
+                          480) == TcpStep::kNone &&
+              dead.state() == TcpState::kSynSent);
+    check("RST moves to kReset",
+          dead.on_inbound(inbound(static_cast<uint8_t>(ga::carrier::kRst |
+                                                       ga::carrier::kAck),
+                                  0, kIss + 1, 0, false, 0, false),
+                          500) == TcpStep::kNone &&
+              dead.state() == TcpState::kReset);
     check("RST state rejects further input",
           dead.on_inbound(synack(), 600) == TcpStep::kNone);
     check("RST state emits no data", [&] {
@@ -6156,7 +6250,11 @@ int cmd_selftest() {
       TcpMinConfig wrap_cfg = cfg;
       TcpMinState w(true, wrap_cfg, 0xFFFFFF00u, 0);
       w.begin();
-      w.on_inbound(synack_at(0x00001000), 1000);
+      // 这一端的 ISN 是 0xFFFFFF00, 所以 SYN-ACK 的 ack 必须是 0xFFFFFF01,
+      // 不能套用外层 cli 的 kIss+1.
+      w.on_inbound(inbound(kSA, 0x00001000, 0xFFFFFF01u, 1460, true, 7, true),
+                   1000);
+      check("wrap handshake established", w.established());
       std::array<uint8_t, 2048> b{};
       const std::array<uint8_t, 300> pl{};
       bool all_ok = true;

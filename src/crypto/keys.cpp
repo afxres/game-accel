@@ -86,14 +86,14 @@ bool parse_psk(std::string_view text, Psk* out) {
     }
     const int v = hex_val(c);
     if (v < 0) {
-      return false;  // 非法字符: 直接拒绝, 不做"猜一下用户想要什么"
+      break;  // 非法字符: 直接拒绝, 不做"猜一下用户想要什么"
     }
     if (high) {
       acc = v << 4;
       high = false;
     } else {
       if (n >= kPskLen) {
-        return false;  // 长于 32 字节: 拒绝而不是截断
+        break;  // 长于 32 字节: 拒绝而不是截断
       }
       buf[n] = static_cast<std::uint8_t>(acc | v);
       ++n;
@@ -101,12 +101,15 @@ bool parse_psk(std::string_view text, Psk* out) {
       acc = 0;
     }
   }
-  if (!high || n != kPskLen) {
-    return false;
+  // 所有返回路径统一走这里: 解析失败的 buf 里同样已经有半把或整把 PSK,
+  // 不能只擦成功路径的那一份.
+  bool ok = false;
+  if (i == text.size() && high && n == kPskLen) {
+    *out = buf;
+    ok = true;
   }
-  *out = buf;
   wipe(buf.data(), buf.size());
-  return true;
+  return ok;
 }
 
 std::string psk_to_hex(const Psk& psk) {

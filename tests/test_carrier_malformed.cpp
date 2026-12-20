@@ -3,6 +3,7 @@
 #include <limits>
 #include <span>
 
+#include "carrier/raw_tcp_socket.h"
 #include "carrier/tcp_header.h"
 #include "carrier/tcp_state.h"
 #include "doctest.h"
@@ -20,6 +21,7 @@ using ga::carrier::checksum_finish;
 using ga::carrier::Endpoints;
 using ga::carrier::kAck;
 using ga::carrier::kProtoTcp;
+using ga::carrier::kPsh;
 using ga::carrier::kRst;
 using ga::carrier::kSyn;
 using ga::carrier::ParsedSegment;
@@ -150,14 +152,18 @@ TEST_CASE("tcp_state: 畸形段/坏握手/复位后的入包不推进状态") {
   CHECK(passive.established());
   CHECK(passive.peer_mss() == 1300);
 
-  // 握手途中收到 RST: 进 Reset, 之后所有入包都静默.
+  // 握手途中收到 RST: 只有 seq 命中 rcv_nxt_ 才进 Reset; 盲伪造的被忽略.
   TcpMinState reset_state(false, cfg, 1, 0);
   CHECK(reset_state.on_inbound(syn, 0) == TcpStep::kSendSynAck);
   ParsedSegment rst;
   rst.flags = kRst;
+  rst.seq = 0;  // rcv_nxt_ 是 101
   CHECK(reset_state.on_inbound(rst, 1) == TcpStep::kNone);
+  CHECK(reset_state.state() == TcpState::kSynReceived);
+  rst.seq = 101;
+  CHECK(reset_state.on_inbound(rst, 2) == TcpStep::kNone);
   CHECK(reset_state.state() == TcpState::kReset);
-  CHECK(reset_state.on_inbound(syn, 2) == TcpStep::kNone);
+  CHECK(reset_state.on_inbound(syn, 3) == TcpStep::kNone);
 
   // 主动端 SynSent 阶段收到裸 SYN (同时打开) -> 立即 RST.
   TcpMinState active(true, cfg, 777, 0);
@@ -189,4 +195,178 @@ TEST_CASE("tcp_state: 畸形段/坏握手/复位后的入包不推进状态") {
 
 TEST_CASE("tcp_header: 非 TCP 协议常量未被误用") {
   CHECK(kProtoTcp == 6);
+}
+
+TEST_CASE("tcp_state: 握手期盲 RST 与错 ack 的 SYN-ACK 都被忽略") {
+  TcpMinConfig cfg;
+  cfg.ep = ep();
+  cfg.timestamps = false;
+  cfg.advertised_window = 1000;
+  cfg.window_scale = 0;
+
+  // 主动端 SynSent: 裸 RST / 错 ack 的 RST|ACK 都不能复位.
+  TcpMinState active(true, cfg, 1000, 0);
+  REQUIRE(active.begin() == TcpStep::kSendSyn);
+  ParsedSegment rst;
+  rst.flags = kRst;
+  rst.seq = 0;
+  rst.ack = 0;
+  CHECK_FALSE(active.acceptable_rst(rst));
+  CHECK(active.on_inbound(rst, 1) == TcpStep::kNone);
+  CHECK(active.state() == TcpState::kSynSent);
+
+  rst.flags = static_cast<uint8_t>(kRst | kAck);
+  rst.ack = 1000;  // 应为 iss+1 = 1001
+  CHECK_FALSE(active.acceptable_rst(rst));
+  CHECK(active.on_inbound(rst, 2) == TcpStep::kNone);
+  CHECK(active.state() == TcpState::kSynSent);
+
+  // 错 ack 的 SYN|ACK 不能把主动端推成 established.
+  ParsedSegment sa;
+  sa.flags = static_cast<uint8_t>(kSyn | kAck);
+  sa.seq = 500;
+  sa.ack = 1000;
+  CHECK(active.on_inbound(sa, 3) == TcpStep::kNone);
+  CHECK(active.state() == TcpState::kSynSent);
+  sa.ack = 1001;
+  CHECK(active.on_inbound(sa, 4) == TcpStep::kSendAck);
+  CHECK(active.established());
+
+  // 带正确 ack 的 RST|ACK 仍然致命.
+  TcpMinState active2(true, cfg, 2000, 0);
+  REQUIRE(active2.begin() == TcpStep::kSendSyn);
+  ParsedSegment good_rst;
+  good_rst.flags = static_cast<uint8_t>(kRst | kAck);
+  good_rst.ack = 2001;
+  CHECK(active2.acceptable_rst(good_rst));
+  CHECK(active2.on_inbound(good_rst, 5) == TcpStep::kNone);
+  CHECK(active2.state() == TcpState::kReset);
+
+  // 被动端 SynReceived: 只有 seq == rcv_nxt_ (syn.seq+1) 的 RST 有效.
+  TcpMinState passive(false, cfg, 3000, 0);
+  ParsedSegment syn;
+  syn.flags = kSyn;
+  syn.seq = 700;
+  REQUIRE(passive.on_inbound(syn, 0) == TcpStep::kSendSynAck);
+  CHECK(passive.rcv_nxt() == 701);
+  ParsedSegment prst;
+  prst.flags = kRst;
+  prst.seq = 700;
+  CHECK_FALSE(passive.acceptable_rst(prst));
+  CHECK(passive.on_inbound(prst, 1) == TcpStep::kNone);
+  CHECK(passive.state() == TcpState::kSynReceived);
+  prst.seq = 701;
+  CHECK(passive.acceptable_rst(prst));
+  CHECK(passive.on_inbound(prst, 2) == TcpStep::kNone);
+  CHECK(passive.state() == TcpState::kReset);
+}
+
+TEST_CASE("tcp_state: 接收窗口外的大跳跃不推进 rcv_nxt 也不回 ACK") {
+  TcpMinConfig cfg;
+  cfg.ep = ep();
+  cfg.timestamps = false;
+  cfg.advertised_window = 100;
+  cfg.window_scale = 0;  // 通告窗口 = 100
+
+  TcpMinState s(true, cfg, 4000, 0);
+  REQUIRE(s.begin() == TcpStep::kSendSyn);
+  ParsedSegment sa;
+  sa.flags = static_cast<uint8_t>(kSyn | kAck);
+  sa.seq = 900;
+  sa.ack = 4001;
+  REQUIRE(s.on_inbound(sa, 0) == TcpStep::kSendAck);
+  REQUIRE(s.established());
+  REQUIRE(s.rcv_nxt() == 901);
+
+  auto data = [](uint32_t seq, std::span<const std::uint8_t> pl) {
+    ParsedSegment seg;
+    seg.flags = static_cast<uint8_t>(kPsh | kAck);
+    seg.seq = seq;
+    seg.ack = 4001;
+    seg.payload = pl;
+    return seg;
+  };
+  const std::uint8_t ten[10] = {};
+
+  // 伪造远 seq (+1GB): 超出窗口, 丢弃且不推进高水位, 不回 ACK.
+  CHECK(s.on_inbound(data(901u + 0x40000000u, ten), 1) == TcpStep::kNone);
+  CHECK(s.rcv_nxt() == 901);
+  CHECK(s.rx_out_of_window() == 1);
+  CHECK(s.rx_dups() == 0);
+
+  // 窗口内正常推进: 50 字节.
+  const std::uint8_t fifty[50] = {};
+  CHECK(s.on_inbound(data(901, fifty), 2) == TcpStep::kNone);
+  CHECK(s.rcv_nxt() == 951);
+  CHECK(s.rx_out_of_window() == 1);
+
+  // 恰好等于窗口的跳跃仍接受 (advance == 100).
+  const std::uint8_t fifty2[50] = {};
+  CHECK(s.on_inbound(data(1001, fifty2), 3) == TcpStep::kNone);
+  CHECK(s.rcv_nxt() == 1051);
+  CHECK(s.rx_out_of_window() == 1);
+
+  // 超过窗口 1 字节 (advance == 101): 丢弃.
+  const std::uint8_t hundred[100] = {};
+  CHECK(s.on_inbound(data(1052, hundred), 4) == TcpStep::kNone);
+  CHECK(s.rcv_nxt() == 1051);
+  CHECK(s.rx_out_of_window() == 2);
+
+  // 旧 seq 重复段仍按 dup 处理并回 dup ACK, 不混进窗口外计数.
+  CHECK(s.on_inbound(data(901, ten), 5) == TcpStep::kSendAck);
+  CHECK(s.rx_dups() == 1);
+  CHECK(s.rx_out_of_window() == 2);
+  CHECK(s.rcv_nxt() == 1051);
+}
+
+TEST_CASE("tcp_header: ISN 是四元组与时间桶的带密钥 PRF") {
+  Endpoints e = ep();
+  const uint64_t secret = 0x123456789abcdef0ULL;
+  const uint32_t a = ga::carrier::generate_isn(e, secret, 4'000'000ULL);
+  CHECK(ga::carrier::generate_isn(e, secret, 4'000'000ULL) == a);
+  // 同一个 4ms 时间桶内相同; 下一个桶不同.
+  CHECK(ga::carrier::generate_isn(e, secret, 7'999'999ULL) == a);
+  CHECK(ga::carrier::generate_isn(e, secret, 8'000'000ULL) != a);
+
+  // 密钥或四元组任一字段变化, 输出都变.
+  CHECK(ga::carrier::generate_isn(e, secret ^ 1ULL, 4'000'000ULL) != a);
+  Endpoints e2 = e;
+  e2.src_addr ^= 1;
+  CHECK(ga::carrier::generate_isn(e2, secret, 4'000'000ULL) != a);
+  e2 = e;
+  e2.dst_addr ^= 1;
+  CHECK(ga::carrier::generate_isn(e2, secret, 4'000'000ULL) != a);
+  e2 = e;
+  e2.src_port ^= 1;
+  CHECK(ga::carrier::generate_isn(e2, secret, 4'000'000ULL) != a);
+  e2 = e;
+  e2.dst_port ^= 1;
+  CHECK(ga::carrier::generate_isn(e2, secret, 4'000'000ULL) != a);
+}
+
+TEST_CASE("gro: checksum_ok 同时检查 IP 与 TCP 校验和") {
+  std::array<std::uint8_t, 128> buf{};
+  TcpSegment seg;
+  seg.ep = ep();
+  seg.seq = 1;
+  seg.ack = 2;
+  seg.flags = kAck;
+  const std::uint8_t payload[4] = {1, 2, 3, 4};
+  seg.payload = std::span<const std::uint8_t>(payload, sizeof(payload));
+  const size_t n = build_segment(buf, seg);
+  REQUIRE(n == 44);
+
+  ga::carrier::GroReader gro;
+  REQUIRE(gro.reset(std::span<const std::uint8_t>(buf.data(), n), 1448));
+  CHECK(gro.checksum_ok());
+
+  auto bad_tcp = buf;
+  bad_tcp[20 + 16] ^= 0x01;  // TCP checksum 字段
+  REQUIRE(gro.reset(std::span<const std::uint8_t>(bad_tcp.data(), n), 1448));
+  CHECK_FALSE(gro.checksum_ok());
+
+  auto bad_ip = buf;
+  bad_ip[10] ^= 0x01;  // IP checksum 字段
+  REQUIRE(gro.reset(std::span<const std::uint8_t>(bad_ip.data(), n), 1448));
+  CHECK_FALSE(gro.checksum_ok());
 }

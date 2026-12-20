@@ -38,10 +38,15 @@
 // CHECKSUM_PARTIAL placeholder, because the NIC (or, on loopback, the
 // software path) fills it in after the raw socket's copy is taken. On this
 // kernel `tx-checksum-ip-generic` is `[fixed]` for lo and cannot be turned
-// off. So the receive path never *rejects* on a bad TCP checksum -- it
-// only reports it. Integrity is QUIC's AEAD, which authenticates every
-// packet end to end; a TCP checksum that vetoes packets here would make
-// the carrier look dead on any machine whose stack behaves this way.
+// off. So the default raw diagnostic receive path never *rejects* on a bad
+// checksum -- it only reports ip_checksum_ok / tcp_checksum_ok. Integrity of
+// the tunnel itself is still the record layer's AEAD.
+//
+// `RawTcpConfig::verify_checksum` opts a socket into enforcement for
+// cross-host production traffic (FakeTcpCable): segments there are built by
+// the peer's own build_segment, so a bad checksum means corruption or a forged
+// segment and must not reach the state machine. Local loopback diagnostics
+// keep the default (false) because their placeholders would all be dropped.
 
 namespace ga::carrier {
 
@@ -56,6 +61,11 @@ class GroReader {
   bool next(ParsedSegment* out);
 
   size_t segment_count() const { return count_; }
+  // 原始读取的第一个 IP 段的 IP 与 TCP 校验和是否都正确. GRO 合并只会把
+  // 第一段的 IP total length 内的字节算进校验和, 与 parse_segment 一致.
+  bool checksum_ok() const {
+    return base_.ip_checksum_ok && base_.tcp_checksum_ok;
+  }
 
  private:
   ParsedSegment base_{};
@@ -83,6 +93,11 @@ struct RawTcpConfig {
   // Logical payload cap used by GroReader. Should match the largest segment
   // payload we expect to send (MSS minus headers), not the MTU.
   size_t max_payload = 1200;
+
+  // 丢弃 IP/TCP 校验和不正确的段 (计入 rx_malformed), 不给状态机看见.
+  // FakeTcpCable 打开; raw-* 诊断命令保持默认关 (回环上 CHECKSUM_PARTIAL
+  // 占位符会被全丢, 见文件头第 3 条).
+  bool verify_checksum = false;
 };
 
 class RawTcpSocket {

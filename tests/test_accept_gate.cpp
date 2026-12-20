@@ -63,4 +63,24 @@ TEST_SUITE("accept_gate") {
     CHECK(g.is_aborted(1));
     CHECK_FALSE(g.is_aborted(0));
   }
+
+  TEST_CASE("unauthenticated pending slots are capped per source IP") {
+    AcceptGate g(4);
+    // 同一源 IP 换源端口伪造 SYN: 只能占 kMaxPendingPerIp 个未认证槽.
+    CHECK(g.claim("1.2.3.4:1001", 0, kT0));
+    CHECK(g.claim("1.2.3.4:1002", 1, kT0));
+    CHECK_FALSE(g.claim("1.2.3.4:1003", 2, kT0));
+    // 其它源 IP 不受影响.
+    CHECK(g.claim("203.0.113.9:1001", 2, kT0));
+    // 已认证会话不占未认证额度.
+    g.mark_auth(0, kT0 + 1);
+    CHECK(g.claim("1.2.3.4:1004", 3, kT0 + 2));
+    // 释放一个未认证槽后恢复.
+    g.release(1);
+    CHECK(g.claim("1.2.3.4:1005", 1, kT0 + 3));
+    // 受限的只是未认证槽: 认证过的同一源 IP 仍可再抢占/认领.
+    g.mark_auth(1, kT0 + 4);
+    g.mark_auth(3, kT0 + 5);
+    CHECK(g.claim("1.2.3.4:1006", 2, kT0 + 6));
+  }
 }

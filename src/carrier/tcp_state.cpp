@@ -100,6 +100,23 @@ TcpStep TcpMinState::begin() {
   return TcpStep::kSendSyn;
 }
 
+bool TcpMinState::acceptable_rst(const ParsedSegment& seg) const {
+  if ((seg.flags & kRst) == 0) {
+    return false;
+  }
+  if (state_ == TcpState::kSynSent) {
+    // SYN-SENT: 只有 ACK 认可了我们的 SYN (ack == iss+1) 的 RST 才有效.
+    // 裸 RST 或任意 ack 都是盲伪造, 不能中止握手.
+    return (seg.flags & kAck) != 0 && seg.ack == snd_nxt_;
+  }
+  if (state_ == TcpState::kSynReceived) {
+    // 已收 SYN: 对端下一个序号就是 rcv_nxt_; 真栈的 RST (例如最终 ACK 与
+    // close 竞态) 精确带这个 seq, 盲猜 32 位过不了.
+    return seg.seq == rcv_nxt_;
+  }
+  return false;
+}
+
 TcpStep TcpMinState::on_inbound(const ParsedSegment& seg, uint64_t now_ns) {
   if (state_ == TcpState::kReset) {
     return TcpStep::kNone;
@@ -148,12 +165,22 @@ TcpStep TcpMinState::on_inbound(const ParsedSegment& seg, uint64_t now_ns) {
     if (state_ == TcpState::kEstablished) {
       return TcpStep::kNone;
     }
+    // 握手期也只有带着本阶段应有 seq/ack 的 RST 才有效; 盲伪造的 RST 不能
+    // 把状态推到 kReset. 调用方 (Cable) 还会用它决定是否中止 open().
+    if (!acceptable_rst(seg)) {
+      return TcpStep::kNone;
+    }
     state_ = TcpState::kReset;
     return TcpStep::kNone;
   }
 
   if (state_ == TcpState::kSynSent) {
     if ((seg.flags & (kSyn | kAck)) == (kSyn | kAck)) {
+      // SYN-ACK 必须确认我们的 SYN; 不对的 ack 是过期或被伪造的, 不能让它
+      // 把连接推成 established.
+      if (seg.ack != snd_nxt_) {
+        return TcpStep::kNone;
+      }
       rcv_nxt_ = seg.seq + 1;
       peer_negotiated_ = true;
       if (seg.opt_has_mss) {
@@ -233,6 +260,14 @@ TcpStep TcpMinState::on_inbound(const ParsedSegment& seg, uint64_t now_ns) {
     ++rx_dups_;
     pending_ = make_ack();
     return TcpStep::kSendAck;
+  }
+  // 单段把高水位推过通告接收窗口: 伪造的远 seq 会让 rcv_nxt_ 跃迁到 2GB
+  // 以外, 此后每一帧合法数据都变成 dup-ACK 源. 真栈只接受窗口内的段, 这里
+  // 同样丢弃 (不回 ACK, 免得又给伪造段一个放大器), 计数后由后续合法段恢复.
+  const uint32_t advance = end - before;
+  if (advance > scaled_window(cfg_.advertised_window, cfg_.window_scale)) {
+    ++rx_out_of_window_;
+    return TcpStep::kNone;
   }
   const bool overlap = seq_before(seg.seq, before);
   if (overlap) {

@@ -16,7 +16,7 @@
 // → 生态互操作", 这四环在本项目里一环都不需要: 对端只有一个, 身份就是一把 32
 // 字节的密钥. 于是整件事收缩成三帧定长报文, 一次 X25519, 四次 HKDF.
 //
-// I → R INIT salt_i, {e_i, peer_id}, mac1
+// I → R INIT salt_i, {e_i, peer_id, timestamp}, mac1
 // R → I RESP salt_r, {e_r}, tag_r (tag_r 即密钥确认)
 // I → R FINISH {tag_i} (tag_i 即密钥确认)
 //
@@ -41,13 +41,19 @@
 // 这里刻意不解释它们: crypto/ 只负责把它们带过去并让它们进转录哈希, 具体含义
 // 由 wire/ 层定义 (FEC 参数). 反过来做 — 让握手层认识 FEC — 就把"密钥协商"
 // 和"流量策略"焊在一起, 以后每加一个会话级参数都要动密钥派生代码.
+//
+// ga/5 在 INIT 体里加 8 字节单调时间戳, 响应方据此把重放的旧 INIT 在碰曲线
+// 运算之前静默丢掉 (见 InitReplayGuard). 它是握手线格式变更, 两端必须同版本.
 namespace ga::crypto {
 
-inline constexpr std::uint8_t kHandshakeVersion = 4;
+inline constexpr std::uint8_t kHandshakeVersion = 5;
 
 // 会话选项的长度. 它是定长的: 变长会把"这段字节是什么"重新变成一个可观测特征,
 // 而选项内容本来就不该在线上露出来 (被覆盖流盖住, 且进了转录哈希).
 inline constexpr std::size_t kSessionOptLen = 12;
+
+// INIT 里的单调时间戳长度 (大端 64 位, 发起方单调时钟的纳秒读数).
+inline constexpr std::size_t kInitTsLen = 8;
 
 // 握手帧总长的随机区间 (含两端). 低于 kHsMinLen 的入包在未建会话时直接忽略,
 // 高于 kHsMaxLen 的也一样: 两条边界都能在分配前判掉.
@@ -66,15 +72,15 @@ inline constexpr std::size_t kMsgHeaderLen = 4;
 // 除 salt 外整段都被 HKDF(PSK, salt) 派生的覆盖流异或, pad 与 tag 不再是可见
 // 明文; sizes 仍在 [kHsMinLen, kHsMaxLen] 内随机.
 inline constexpr std::size_t kInitBodyLen =
-    kMsgHeaderLen + 4 + kPubLen + kSessionOptLen;  // 52
+    kMsgHeaderLen + 4 + kInitTsLen + kPubLen + kSessionOptLen;  // 60
 inline constexpr std::size_t kRespBodyLen =
     kMsgHeaderLen + kPubLen + kSessionOptLen;                           // 48
 inline constexpr std::size_t kFinishBodyLen = kMsgHeaderLen + kTagLen;  // 20
 
 // salt + 消息体 (被 mac1 覆盖的最小核心前缀)
-inline constexpr std::size_t kInitPrefixLen = kSaltLen + kInitBodyLen;  // 68
+inline constexpr std::size_t kInitPrefixLen = kSaltLen + kInitBodyLen;  // 76
 // 以下三个常量现在是**最小核心长度**, 线上帧还会带随机 pad.
-inline constexpr std::size_t kInitLen = kInitPrefixLen + kTagLen;       // 84
+inline constexpr std::size_t kInitLen = kInitPrefixLen + kTagLen;       // 92
 inline constexpr std::size_t kRespPrefixLen = kSaltLen + kRespBodyLen;  // 64
 inline constexpr std::size_t kRespLen = kRespPrefixLen + kTagLen;       // 80
 inline constexpr std::size_t kFinishLen = kFinishBodyLen;               // 20
@@ -86,6 +92,10 @@ bool cover_frame(const Psk& psk, std::span<std::uint8_t> frame);
 
 struct InitMsg {
   std::uint32_t peer_id = 0;
+  // 发起方生成这一帧时的单调时钟读数 (纳秒). 响应方不做跨机或对墙钟的比较:
+  // 同一对端连线期间, 只接受严格大于已见最大值的 INIT (见 InitReplayGuard).
+  // 相同帧的重传由 Handshake 直接用缓存的 RESP 应答, 不走这里.
+  std::uint64_t timestamp_ns = 0;
   PubKey e_i{};
   std::array<std::uint8_t, kSaltLen> salt_i{};
   // 不透明的会话选项. 握手层不解释, 只保证它进了 mac1 与转录哈希 —
@@ -134,9 +144,46 @@ struct KeySchedule {
   Key kc_resp{};  // tag_r
 };
 
+// 原地擦除整套会话密钥. 不能把成员拷贝到局部数组再擦局部: 被擦的若是副本,
+// 原成员里的密钥会一直留到对象析构或内存复用.
+void wipe_key_schedule(KeySchedule* keys);
+
 // th 必须已经包含双方全部临时公钥 — 少了任何一个, 就给了"未知密钥共享"攻击
 // 把对端的临时公钥换成自己的空间.
 bool derive_keys(const Psk& psk, std::span<const std::uint8_t> dh,
                  std::span<const std::uint8_t> th, KeySchedule* out);
+
+// 响应方对 INIT 重放的单向门.
+//
+// mac1 用的是静态 PSK, 所以被路径观察者原样录下的旧 INIT 永远是"合法"的:
+// 没有这道门时, 重放它就能让响应方每次重做 X25519 keygen + 4 次 HKDF, 回一个
+// 最大 255 B 的 RESP (对最小 128 B 的 INIT 约 2 倍放大), 并在稳态 rekey 里
+// 用旧代替换掉 staged; 首次握手 kWaitFinish 里还会重启进行中的合法握手.
+//
+// ga/5 起 INIT 体带发起方的单调时钟读数. 同一对端连线期间只接受严格大于
+// 已接受最大值的 INIT: 旧 INIT 一律静默丢弃 (Step::kReplay), 不碰曲线也不动
+// 状态. 完全相同的重传由 Handshake 先用缓存 RESP 应答, 不经过这里.
+//
+// 不做跨机比较, 也不要求两端时钟同步 — 只比同一发起方先后两帧的读数, 所以
+// 状态是 8 字节高水位加一个 armed 位, 没有任何需要淘汰的表. 作用域是一条连线
+// (serve_one_client 的一次生命周期): 新连接是新的门.
+class InitReplayGuard {
+ public:
+  // 首次接受任意值 (含 0, 兼容单测默认时间戳); 之后必须严格大于高水位.
+  bool accept(std::uint64_t timestamp_ns) {
+    if (seen_ && timestamp_ns <= high_) {
+      return false;
+    }
+    high_ = timestamp_ns;
+    seen_ = true;
+    return true;
+  }
+  bool seen() const { return seen_; }
+  std::uint64_t high_water() const { return high_; }
+
+ private:
+  std::uint64_t high_ = 0;
+  bool seen_ = false;
+};
 
 }  // namespace ga::crypto

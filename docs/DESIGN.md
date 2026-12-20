@@ -11,11 +11,12 @@
 
 ## 0. 硬约束 (这些是刻意约定, 不是遗漏)
 
-1. **`src/carrier/` 自线缆抽象起一行未改**; `src/net/cable.*` 只在失败分类与握手超时/抢占退出时动过
-   (`7bdca83` 返回 `OpenStatus`, `4dd848a` 加入 `tcp_ack_timeout_ms`/`should_abort`), 均不碰收发语义
-   与状态机. 线缆抽象之后的所有功能 (中继, 多会话, 多客户端) 都实现在载荷层或服务端调度层.
-   想改 `carrier/` 要先说明为什么载荷层做不到 — 历史上两次"想改传输层"的冲动 (线缆迁移,
-   单 socket 分多路) 都被更好的载荷/调度方案替代了.
+1. **`src/carrier/` 只做 TCP 线缆必需的事, 功能类改动一律不进**. 线缆抽象之后的所有功能
+   (中继, 多会话, 多客户端) 都实现在载荷层或服务端调度层; 历史上两次"想改传输层"的冲动
+   (线缆迁移, 单 socket 分多路) 都被更好的载荷/调度方案替代了. 安全基线例外: 校验和准入,
+   握手期 RST 的 seq/ack 校验, 接收窗口上限, ISN 的密钥 PRF 都在 TCP 头/状态机内部 — 载荷层
+   看不到 TCP 头与 seq, 也管不到内核 RST, 只能改 `carrier/` 与 `net/cable.*` (见第 6 节
+   `fakeTCP 载体加固`).
 2. **配置文件永不 `source`.** `deploy/lib.sh` 只做 `KEY=VALUE` 字面解析并严格校验. 给 conf 加一行
    不该等于给代码执行权.
 3. **只在本地提交, 推送要用户明确同意.** 仓库没有 remote, 这是现状不是待办.
@@ -134,8 +135,10 @@ QUIC 唯一值钱的是"与标准生态互通", 而本项目对端唯一, 客户
 整块判成自相矛盾而丢弃 — 不报错, 只是丢包. 把参数放进握手, 不一致就变成一次
 握手失败, 并且写着是哪一项.
 
-**契约**: 握手抬到 ga/4, INIT 携带 12 字节会话选项 (启用位, 类别, k, max_m,
+**契约**: ga/4 起 INIT 携带 12 字节会话选项 (启用位, 类别, k, max_m,
 shard_max, interleave, fb_ms, target_ppm, crit_gap_ms), RESP 回显**实际生效值**.
+当前握手版本是 ga/5, 另在 INIT 体里带 8 字节单调时间戳 (见第 6 节
+`INIT 单调时间戳防重放`).
 两端都按 RESP 的生效值建块层. 选项在掩码里且进入 mac1 与转录哈希, 所以既不可
 被中间人改, 也不存在"忘了认证"的旁路. 校验分两档:
 
@@ -146,7 +149,7 @@ shard_max, interleave, fb_ms, target_ppm, crit_gap_ms), RESP 回显**实际生�
   一条本来能用的隧道挡在门外.
 
 **代价**: 服务端不能单方面给入口流量加保护, 必须等客户端升级; 版本不一致时直接
-握手失败 (ga/3 与 ga/4 不互通). 这是刻意的取舍: 静默降级比不通更难查.
+握手失败 (例如 ga/4 与 ga/5 不互通). 这是刻意的取舍: 静默降级比不通更难查.
 
 **被否决**: 服务端也配一份 FEC (混连必错, 且"谁说了算"没有答案); 用一条独立的
 控制记录在会话建立后协商 (要自己再做认证/排序/重传, 而握手已经把这三件事做完了).
@@ -481,6 +484,122 @@ INIT 一处理完就把新代放进 `staged`, 不等 FINISH — FINISH 丢了也
 **已知的代价**: 每代多一份展平后的重放窗 (几十 KB 量级) 与最多两代旧密钥; 换代瞬间对端可能
 在两代上各收到几个包, 由 `SessionSet` 按代试解. 这些都只在 rekey 窗口内发生, 稳态开销为零.
 
+### 已做: INIT 单调时间戳防重放 (`ga/5`)
+旧 INIT 被路径上的被动观察者原样录下后可以永久重放: `mac1` 只认 PSK, 不认新鲜度.
+没有这道门时, 一个历史的 `INIT` 就能让响应方每次重做 X25519 keygen + 4 次 HKDF,
+回一个最大 255 B 的 `RESP` (对最小 128 B 的 `INIT` 约 2 倍字节放大), 稳态 rekey 里
+还会用一个旧代替换掉 `staged`; 首次握手处于 `kWaitFinish` 时, 字节不同的旧 `INIT`
+会重启进行中的合法握手, 让对端的 `FINISH` 白做.
+
+**做法**: `ga/5` 在 INIT 体里加 8 字节大端单调时间戳 (`InitMsg::timestamp_ns`),
+落在覆盖流里并进入 `mac1` 与转录哈希, 中间人改不了也不可伪造 (没有 PSK 过不了
+`mac1`). 响应方用 `InitReplayGuard` 按连线记住已接受的最大值, 只放行严格更大的
+`INIT`; 不新的回 `Step::kReplay` — 不碰曲线, 不动状态, 不回包, 主循环也不把它计入
+外层头错误. 首次握手的 `pending` 与每轮 rekey 的响应方共用同一个门, 所以重放上一轮
+甚至首次握手的 `INIT` 都挡得住.
+
+**不要求两端时钟同步**: 时间戳是发起方 `steady_clock` 的读数, 响应方不做跨机或对墙钟
+的比较, 只比同一发起方先后两帧; 所以状态只是一份 8 字节高水位 (没有表可满), 也不受
+NTP 回拨影响. 相同 `INIT` 的完全重传在 `Handshake::on_init` 里先被字节比较接住,
+直接回缓存的 `RESP` (不重新裁决, 不重做曲线), 不算重放; 发起方每次新 `begin()`
+(首次, rekey, 重连) 都从自己的单调时钟取严格递增的值.
+
+**边界与残余风险**: 高水位属于一条连线 (worker 的一次 `serve_one_client` 生命周期),
+新连接重新计数; 客户端整机重启后 `steady_clock` 归零, 但旧连接在重启期间已经断开或超时.
+在 `kWaitFinish` 窗口内重放当前这轮 `INIT` 的原字节与合法重传无法区分, 必然会再回一份
+相同的缓存 `RESP` — 这是丢包重传的固有行为; 每条 `INIT` 至多触发一次曲线运算, 放大仍
+以 2 倍为上限, 且需要拿到当前在途的 `INIT`. 握手线格式变更, `ga/4` 与 `ga/5` 不互通,
+两端必须同步升级.
+
+### 已做: 单帧密钥确认失败只忽略, 不终止握手
+`RESP` 的 `tag_r` 与 `FINISH` 的 `tag_i` 是对整段转录的密钥确认. 之前校验失败会把
+`Handshake` 置 `kFailed` 并返回 `kFatal`: 路径上的观察者重放一份历史合法 `RESP`
+(覆盖流与 4 字节头都合法, 只是 tag 对不上当前转录), 就能让发起方立刻中止首次握手
+或整轮 rekey; 翻转一位在途 `FINISH` 也能让响应方销毁待完成的握手. 攻击者不需要
+PSK 就能造成破坏, 问题不是放大而是单包干扰.
+
+**做法**: `tag_r` / `tag_i` 不匹配返回 `Step::kIgnored`, 状态机原地不动: 发起方
+留在 `kWaitResp` (保留临时私钥, 清掉已派生的候选密钥), 响应方留在 `kWaitFinish`
+(保留本轮 `kc_init` 与转录哈希), 合法帧重传仍能完成握手, 最坏只是等到整体超时.
+失败计数进 `Handshake::key_confirm_failures()`, 主循环每个握手对象只打一行日志:
+不再一包一报刷屏, 排查时仍能看到 `key confirmation failed`. `peer_opts_` 也移到
+`tag_r` 验过之后才赋值, 重放的旧 `RESP` 不会先把旧会话选项写进本轮.
+
+**边界**: `kFatal` 仍留给真正无法继续的错误 (会话选项被拒绝, 内部密码学调用失败等).
+无 PSK 的伪造包过不了 `mac1` 与覆盖流, 本来就是 `kIgnored`; 这一条只改"历史合法帧
+被重放或被改动"那一层.
+
+### 已做: rekey 探针改为固定窗口配额
+服务端会话活着时, 外层头解不开的包都要按 rekey 握手试一次 (`cover_frame` + `mac1`
+= 2 次 HKDF), 不设限会被垃圾洪泛按包率烧 CPU. 旧实现是"一次探测后 50ms 内不再
+探", 而且**每个被挡的垃圾包还会把窗口再推后 50ms**: 垃圾流只要每秒 20 个、卡在
+每个 50ms 边界前, 合法客户端每 150-400ms 重发一次的 `INIT` 就会永远落在被推后的
+窗口里 — 会话不破, 但整轮 rekey 被饿死, 密钥永不轮换.
+
+**做法**: `RekeyProbeGate` 改成固定 50ms 窗口配额, 每个窗口最多 8 次尝试
+(`kWindowAttempts`). 一个垃圾包只花掉一次配额, 不会锁死整个窗口; 要把整轮 rekey
+继续饿死, 垃圾包率得从 20 个/秒抬到 8*20 = 160 个/秒以上, 并且仍要抢先占满每个
+窗口的 8 个名额. 最坏探测频率仍被钳在 160 次/秒, 洪泛下 CPU 有上界 (一次探测约
+2 次 HKDF), 且时钟回退按新窗口处理, 不会把门卡死在全拒状态.
+
+**残余风险**: 配额是每 worker 一份的内存状态, 挡不住持续 160 个/秒以上的定向
+垃圾流把每个窗口先填满 — 那是"路径上已经有能力持续注入垃圾包"的前提, 属于链路
+洪泛层的问题; 本条修的是"20 个/秒就能稳定饿死 rekey"的放大.
+
+### 已做: fakeTCP 载体加固 (校验和 / 盲 RST / 窗口 / ISN / SYN 占位)
+TCP 段在记录层 AEAD 之外, 构造合法形状的伪造段不需要 PSK; 而 TCP 头, seq/ack, ISN 与
+校验和都在 `carrier/` 内部, 载荷层看不到, 这是动这个冻结层的唯一理由.
+
+- **校验和**: `FakeTcpCable` 打开 `RawTcpConfig::verify_checksum`. `RawTcpSocket::recv`
+  丢弃 IP 或 TCP 校验和不符的段并计入 `rx_malformed` (面板 `CABLE bad` 可见), 伪造/损坏段
+  不再进状态机. `raw-*` 诊断保持默认关: 同机回环上本机 TCP 栈的段可能带
+  `CHECKSUM_PARTIAL` 占位符, 全拒会误杀 (文件头第 3 条); 真线上两端都由 `build_segment`
+  写完整校验和.
+- **握手期盲 RST**: `TcpMinState::acceptable_rst` — 主动端 SYN-SENT 只认带 `ACK` 且
+  `ack == iss+1` 的 RST (RFC 793); 被动端 SYN-RECEIVED 只认 `seq == rcv_nxt_` 的 RST.
+  `cable::open` 只有通过这道校验的 RST 才中止握手, `on_inbound` 也不再让盲 RST 推进
+  `kReset`; 已建立连接忽略全部入向 RST 且整段丢弃 (不从中取载荷).
+- **接收窗口上限**: established 下 `end - before` 超过通告接收窗口
+  (`scaled_window(advertised_window, window_scale)`) 的段直接丢弃, 不推进 `rcv_nxt_`,
+  不回 ACK, 计入 `rx_out_of_window`. 以前单个伪造远 seq (如 +2GB) 会把 `rcv_nxt_` 推飞,
+  之后每一帧合法数据都被判成重复并逐帧回 dup ACK. 旧 seq 的重复段仍按真实 TCP 形状回
+  dup ACK. SYN-SENT 的 SYN-ACK 也要求 `ack == snd_nxt_`, 防止错 ack 的伪造 SYN-ACK
+  直接把连接推成 established.
+- **ISN 随机源**: `random_u64` 失败时 `open()` 返回 `kEnvBroken` (不再悄悄退化到
+  `mono_ns()`); 只有重传抖动允许退回时钟. `generate_isn` 从 FNV-1a 改为带密钥的
+  SipHash-2-4 (四元组 + 4ms 时间桶, 64-bit secret 经 splitmix 展开成两个 key word).
+- **不完整握手的占位**: 服务端等最终 ACK 的超时从 4s 压到 2s; `AcceptGate` 对同一源 IP
+  最多放 `kMaxPendingPerIp` 个未认证槽位 (已认证会话与被顶掉的旧槽不占额度), 同 IP
+  换源端口伪造 SYN 只能占住有限 worker. 分布式伪造源地址仍只能靠部署侧限速: 公网服务端
+  入向端口加初始 SYN 的 nftables rate limit, 写法见 `README.md` 的"防火墙"一节.
+
+**残余风险**: 校验和与窗口上限挡的是无状态伪造与损坏; 能观察到 seq/ack 的 on-path 攻击者
+仍能构造"形状完全合法"的段 (真实 TCP 同样如此), 载荷完整性仍由记录层 AEAD 保证.
+
+### 已做: 密钥材料在原址擦除
+`Handshake::wipe()` 与 `Session::~Session()` 原先把 `keys_`, `outer_tx_`, `outer_rx_`
+拷进栈上 `flat` 再擦 `flat`: 被 `OPENSSL_cleanse` 擦掉的是副本, 对象成员里的 PSK 与
+会话密钥原封不动, 等内存复用才被动覆盖. finish 掩码, 密钥派生失败/重试路径, 以及从
+文件或十六进制读入 PSK 的临时缓冲也都只在部分路径擦除; X25519 共享秘密 `dh` 用完未擦.
+
+**做法**:
+- `wipe_key_schedule()` 逐字段原地擦 `c2s/s2c/kc_init/kc_resp`; `Handshake::wipe()` 擦
+  `psk_` + 密钥表 + 释放临时私钥; `Session::~Session()` 擦密钥表与方向外键
+  `outer_tx_/outer_rx_`. 重试或密钥确认失败清候选密钥时也走原地擦除, 不靠赋值覆盖.
+- `on_init` / `on_resp` 的 X25519 共享秘密 `dh` 在 `derive_keys()` 后立即擦, 成功/失败
+  都擦.
+- `encode_finish` / `decode_finish` 的派生 mask 与明文 body 在所有返回路径擦除;
+  `cover_frame` 失败分支也擦已生成的流; `derive_keys` 失败原地擦输出密钥表.
+- `parse_psk` 改为单一出口, 无论成功/失败都擦栈上 32 字节 `buf`; `load_psk` 擦读文件
+  的栈缓冲 `buf` 和局部 `text` (含失败路径).
+- 新增单测验证 `Handshake::wipe()` 后 `keys()` 四个成员全零, 以及 `Session` 析构后
+  对象存储里不再留有会话密钥字节.
+
+**边界**: `OPENSSL_cleanse` 防的是编译器把清零优化掉, 挡不住 OS 交换/核心转储或进程内
+其它副本: `--psk-hex` 本来就会进 `argv` 与 `TunnelArgs`, `psk_to_hex()` 的返回值归调用方
+所有. 这里保证的是密码学对象自己保有的 PSK, 共享秘密与会话密钥在生命周期结束/交接后
+不再留在原址.
+
 ### 已做: PSK 认证的 `mac1` (`365874a`, 已上线)
 先分清两种威胁:
 - **伪造 INIT 试图连入**: `tag_r` / `tag_i` 双向密钥确认已挡住 — 没有 PSK 过不了 `tag_i`; 不用改.
@@ -562,7 +681,7 @@ FINISH. 代价是任意 72 B 垃圾都会触发 2 次 HKDF; 现有 8 个 worker 
 |---|---|---|
 | `mac1` (无状态对称 MAC) | 未授权包静默丢弃, 不进 ECDH | **已落地 PSK 版** |
 | `cookie reply` + `mac2` | 先证明"能收到回包", 限速才有意义 | 未采用: 共享 PSK 下 `mac1` 更省 |
-| TAI64N 时间戳 | 防重放旧 INIT 踢掉合法连接 | 不需要: 每次 INIT 换新 `e_r`/`salt_r`, 旧 RESP/FINISH 复用不上 |
+| TAI64N 时间戳 | 防重放旧 INIT 踢掉合法连接 | **已落地等价目标** (ga/5): INIT 单调时间戳 + `InitReplayGuard` (见上), 只比同一对端自身先后, 不要求时钟同步 |
 
 三层治的病不同, 别混: **mac1 治反射放大, cookie/mac2 治伪造源打 CPU, 时间戳治踢线**.
 WireGuard 自己承认"mac2 生效前那波 INIT 照样做 ECDH". 原文: <https://wireguard.com/protocol>.

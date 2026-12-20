@@ -108,6 +108,13 @@ class TcpMinState {
   // Drives the machine from one inbound segment.
   TcpStep on_inbound(const ParsedSegment& seg, uint64_t now_ns);
 
+  // Handshake 期的 RST 是否带着这个阶段该有的 seq/ack.
+  // SYN-SENT (主动端): 必须带 ACK 且 ack == 我们的 SYN 序号+1; 裸 RST 或任意
+  // ack 都是 off-path 伪造, 不能让它中止握手.
+  // SYN-RECEIVED (被动端): seq 必须精确等于 rcv_nxt_ (已收到的 SYN 之后那位).
+  // 其它状态一律 false (已建立连接忽略入向 RST 由调用方/on_inbound 负责).
+  bool acceptable_rst(const ParsedSegment& seg) const;
+
   // Delayed-ack timer. Call periodically; returns kSendAck when the ack delay
   // expired with bytes still unacknowledged.
   TcpStep poll(uint64_t now_ns);
@@ -149,10 +156,15 @@ class TcpMinState {
   // Diagnostics: inbound segments that do not extend the received high-water
   // mark. They are duplicates, retransmissions or the far end reusing an old
   // seq for a new payload -- not "the path reordered something", because with
-  // a high-water ack every forward jump is accepted as in order. A rising
-  // count paired with a rising retx_frames() on the peer is the expected
-  // shape; any other combination is worth looking at.
+  // a high-water ack every forward jump inside the receive window is accepted
+  // as in order (jumps beyond it are dropped and counted in rx_out_of_window).
+  // A rising count paired with a rising retx_frames() on the peer is the
+  // expected shape; any other combination is worth looking at.
   uint64_t rx_dups() const { return rx_dups_; }
+
+  // 超出通告接收窗口而被丢弃的入向段 (伪造远 seq 的窗口外段). 不推进
+  // rcv_nxt_ 也不回 ACK, 所以不会把之后每一帧合法数据都变成 dup-ACK 源.
+  uint64_t rx_out_of_window() const { return rx_out_of_window_; }
 
   // Simulated retransmission.
   //
@@ -204,6 +216,7 @@ class TcpMinState {
   uint32_t unacked_bytes_ = 0;
   uint64_t last_rx_ns_ = 0;
   uint64_t rx_dups_ = 0;
+  uint64_t rx_out_of_window_ = 0;
   // 本端 TSval 用毫秒时钟; 对端 TSval 回填进 TSecr. peer_ts_ok_ 只有在对端
   // SYN/SYN-ACK 带了 TS 时才置位 — 没协商就不发, 免得对端视为非法选项.
   uint32_t ts_val_ = 0;

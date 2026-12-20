@@ -83,15 +83,11 @@ uint32_t local_ipv4_for(uint32_t dst) {
   return out;
 }
 
-uint64_t random_secret() {
-  uint64_t s = 0;
-  if (RAND_bytes(reinterpret_cast<unsigned char*>(&s), sizeof(s)) != 1) {
-    // 握手 ISN 只要不可预测, 不要求密码学级别的新鲜度; RAND 失败时退化到
-    // 单调时钟也不会立刻出事 (ISN 还混了四元组), 但不能静默用 0 — 那会让
-    // 同一对端点的 ISN 在同一时刻完全确定.
-    return mono_ns();
-  }
-  return s;
+// 密码学安全随机数. 失败必须让调用方知道: ISN 的 secret 不能悄悄退化成
+// 单调时钟 (可预测), 否则那条连接从一开始就不是不可猜的.
+bool random_u64(uint64_t* out) {
+  return out != nullptr &&
+         RAND_bytes(reinterpret_cast<unsigned char*>(out), sizeof(*out)) == 1;
 }
 
 // SYN 重传间隔: 退避 + 抖动. 固定 500ms 重发一模一样的 SYN, 本身就是一条
@@ -104,7 +100,13 @@ int syn_retry_delay_ms(int attempt) {
   if (base > 2000) {
     base = 2000;
   }
-  return base + static_cast<int>(random_secret() % 401ULL);
+  uint64_t jitter = 0;
+  if (!random_u64(&jitter)) {
+    // 重传抖动不是安全参数: 允许退回单调时钟. ISN 的 secret 是 fail-closed
+    // 的 (RAND 失败时 open() 直接 kEnvBroken), 这里不会把可预测性带进 ISN.
+    jitter = mono_ns();
+  }
+  return base + static_cast<int>(jitter % 401ULL);
 }
 
 bool send_pending(ga::carrier::RawTcpSocket& sock, ga::carrier::TcpMinState& sm,
@@ -257,6 +259,9 @@ class FakeTcpCable final : public Cable {
     ga::carrier::RawTcpConfig rc;
     rc.max_payload = kMtuPayload;
     rc.rcvbuf = cfg.rcvbuf;
+    // 跨主机生产流量: 校验和不符的段 (伪造或损坏) 不能进状态机.
+    // raw-* 诊断命令不打开这个开关 (回环上有 CHECKSUM_PARTIAL 占位符).
+    rc.verify_checksum = true;
     // server 只看目的端口; client 同时按对端端口过滤, 避免把同端口的其它
     // 连接误收进来. BPF 在包进 userspace 之前就滤掉, 这既是正确性也是礼貌:
     // 不过滤的 raw socket 在外部看起来就是一次端口扫描.
@@ -278,7 +283,11 @@ class FakeTcpCable final : public Cable {
       return OpenStatus::kEnvBroken;
     }
 
-    const uint64_t secret = random_secret();
+    uint64_t secret = 0;
+    if (!random_u64(&secret)) {
+      *err = "RAND_bytes failed";
+      return OpenStatus::kEnvBroken;
+    }
     ga::carrier::Endpoints ep{};
     uint32_t initial_syn_seq = 0;
 
@@ -421,6 +430,11 @@ class FakeTcpCable final : public Cable {
         return OpenStatus::kNoPeer;
       }
       if ((seg.flags & ga::carrier::kRst) != 0) {
+        if (!sm_->acceptable_rst(seg)) {
+          // seq/ack 对不上这一轮握手的 RST 是盲伪造: 丢弃, 不喂状态机,
+          // 更不能当成"对端拒绝"中止握手 (一个包就能打断建链).
+          continue;
+        }
         *err =
             "peer sent RST during handshake -- a real socket owns that "
             "port, or the RST-suppression rule is missing on the peer";
@@ -547,11 +561,14 @@ class FakeTcpCable final : public Cable {
       // 已建立连接上的入向 RST 不可信: 它在记录层 AEAD 之外, 没有认证,
       // 中间盒 (NAT 超时, 防火墙 idle 清理, IDS 误判) 都能伪造. 丢掉它,
       // 判活交给 last_rx_ns + idle 超时; 握手期的 RST 仍然致命 (见 open()).
-      if ((seg.flags & ga::carrier::kRst) != 0 && !rst_noted_) {
-        rst_noted_ = true;
-        std::fprintf(stderr,
-                     "carrier: ignoring inbound RST on an established link "
-                     "(idle timeout decides)\n");
+      if ((seg.flags & ga::carrier::kRst) != 0) {
+        if (!rst_noted_) {
+          rst_noted_ = true;
+          std::fprintf(stderr,
+                       "carrier: ignoring inbound RST on an established link "
+                       "(idle timeout decides)\n");
+        }
+        continue;
       }
 
       // 关键: **先拷 payload, 再喂状态机**. TcpMinState::on_inbound 只对推进

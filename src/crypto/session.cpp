@@ -34,16 +34,12 @@ Handshake::~Handshake() { wipe(); }
 
 void Handshake::wipe() {
   ga::crypto::wipe(psk_.data(), psk_.size());
-  std::array<std::uint8_t, 4 * kKeyLen> flat{};
-  std::memcpy(flat.data(), keys_.c2s.data(), kKeyLen);
-  std::memcpy(flat.data() + kKeyLen, keys_.s2c.data(), kKeyLen);
-  std::memcpy(flat.data() + 2 * kKeyLen, keys_.kc_init.data(), kKeyLen);
-  std::memcpy(flat.data() + 3 * kKeyLen, keys_.kc_resp.data(), kKeyLen);
-  ga::crypto::wipe(flat.data(), flat.size());
+  wipe_key_schedule(&keys_);
   dh_.reset();
 }
 
-bool Handshake::begin(std::vector<std::uint8_t>* out) {
+bool Handshake::begin(std::vector<std::uint8_t>* out,
+                      std::uint64_t timestamp_ns) {
   if (out == nullptr || role_ != Role::kInitiator || state_ != State::kIdle) {
     return false;
   }
@@ -54,6 +50,7 @@ bool Handshake::begin(std::vector<std::uint8_t>* out) {
   }
   InitMsg m;
   m.peer_id = local_id_;
+  m.timestamp_ns = timestamp_ns;
   m.e_i = dh_.pub();
   m.opts = local_opts_;
   if (!random_bytes(m.salt_i.data(), m.salt_i.size())) {
@@ -104,10 +101,9 @@ Step Handshake::feed(std::span<const std::uint8_t> in,
     return on_resp(in, reply);
   }
   // 响应方: 等待中的 FINISH 优先, 但一个通过解掩码 + mac1 的新 INIT 会重启
-  // 本次握手. 重启是安全的, 因为进行中的握手和已建立的会话是两份独立状态 —
-  // 即使攻击者重放旧 INIT, 最多也只影响未完成的那轮握手, 动摇不了已经在跑的
-  // 隧道; 而伪造或没有 PSK 的 INIT 在 on_init 开头就被 mac1 静默丢弃, 不会打断
-  // 正在进行的握手.
+  // 本次握手. 重启是安全的: 未完成的握手和已建立的会话是两份独立状态, 而
+  // 重放的旧 INIT 在 on_init 里被重放门拦下 (kReplay), 既不会重启握手, 也不
+  // 会替换已 staged 的新代; 伪造或没有 PSK 的 INIT 在 mac1 处静默丢弃.
   //
   // 首字节已经不再携带类型, 长度也统一落在 [kHsMinLen, kHsMaxLen], 所以分流
   // 只能靠"状态 + 试解":
@@ -160,12 +156,33 @@ Step Handshake::on_init(std::span<const std::uint8_t> in,
     return Step::kIgnored;
   }
 
+  // 同一个 INIT 再来一次 — 要么它的 RESET 丢了, 要么我们的 RESP 丢了.
+  // 这时唯一正确的动作是把上一轮的 RESP 原样重发: 不重新生成临时密钥, 也不
+  // 重做裁决与 HKDF. 如果这里走"重新开始", 一次丢包就会让双方各算一套密钥,
+  // 而症状是"握手偶尔失败", 最难查的那一类.
+  //
+  // 必须排在重放门之前: 完全相同的重传带的就是已接受过的那个时间戳, 门会判
+  // 它不新, 但重传不是攻击而是响应丢了. 也排在裁决之前: 它的裁决结果已经在
+  // 缓存的 resp_bytes_ 里, 重跑一遍只是多一次调用.
+  if (state_ == State::kWaitFinish && in.size() == init_bytes_.size() &&
+      std::memcmp(in.data(), init_bytes_.data(), in.size()) == 0) {
+    *reply = resp_bytes_;
+    return Step::kOk;
+  }
+
+  // 重放门: 旧 INIT (被路径观察者录下的历史字节) 的 mac1 同样合法, 但没有
+  // 新的时间戳就不该再触发一次曲线运算, 更不能替换进行中的握手或 staged.
+  // 返回 kReplay 而不是 kIgnored: 主循环不该把它算成外层头损坏.
+  if (init_guard_ != nullptr && !init_guard_->accept(m.timestamp_ns)) {
+    return Step::kReplay;
+  }
+
   // 会话选项裁决. 必须在生成临时密钥与任何 HKDF 之前: 被拒绝的参数不值得
   // 一次曲线运算; 而"先握手再拒"会让服务端对每一轮错误配置都多付一次 ECDH.
   //
-  // 重传的 INIT 会重跑一次裁决. 裁决必须是纯函数 (同一个请求给同一个回显),
-  // 这条要求不是形式主义: 两次裁决不同的话, 重发的 RESP 与原 RESP 就不一致,
-  // 发起方会用一个"服务端并不认"的选项集开始发包.
+  // 裁决必须是纯函数 (同一个请求给同一个回显), 因为相同的重传 INIT 虽然直接
+  // 回缓存 RESP 不再重跑裁决, 但同一请求若以新时间戳重发, 两次裁决不同就会
+  // 让两次 RESP 给出不同选项, 发起方会按一个"服务端并不认"的选项集发包.
   std::array<std::uint8_t, kSessionOptLen> reply_opts = m.opts;
   if (negotiator_) {
     OptsDecision d = negotiator_(m.opts);
@@ -179,21 +196,11 @@ Step Handshake::on_init(std::span<const std::uint8_t> in,
   }
   peer_opts_ = m.opts;
 
-  // 同一个 INIT 再来一次 — 要么它的 RESET 丢了, 要么我们的 RESP 丢了.
-  // 这时唯一正确的动作是把上一轮的 RESP 原样重发: 不重新生成临时密钥, 也不
-  // 重做 HKDF. 如果这里走"重新开始", 一次丢包就会让双方各算一套密钥, 而症状
-  // 是"握手偶尔失败", 最难查的那一类.
-  if (state_ == State::kWaitFinish && in.size() == init_bytes_.size() &&
-      std::memcmp(in.data(), init_bytes_.data(), in.size()) == 0) {
-    *reply = resp_bytes_;
-    return Step::kOk;
-  }
-
   // 重新开始: 清掉上一轮的转录与密钥.
   init_bytes_.assign(in.begin(), in.end());
   resp_bytes_.clear();
   th3_ = Hash{};
-  keys_ = KeySchedule{};
+  wipe_key_schedule(&keys_);
   remote_id_ = m.peer_id;
 
   if (!dh_.generate()) {
@@ -230,7 +237,9 @@ Step Handshake::on_init(std::span<const std::uint8_t> in,
     state_ = State::kFailed;
     return Step::kFatal;
   }
-  if (!derive_keys(psk_, dh, th, &keys_)) {
+  const bool derived = derive_keys(psk_, dh, th, &keys_);
+  ga::crypto::wipe(dh.data(), dh.size());
+  if (!derived) {
     error_ = "hkdf failed";
     state_ = State::kFailed;
     return Step::kFatal;
@@ -278,9 +287,6 @@ Step Handshake::on_resp(std::span<const std::uint8_t> in,
   if (!decode_resp(frame, &r)) {
     return Step::kIgnored;
   }
-  // 以对端回显为准: 服务端会把自己的上限夹进去, 本端按请求值发包就等于
-  // 发了一组对端并不接受的参数 — 那种错在线上只表现为"整块莫名丢失".
-  peer_opts_ = r.opts;
   const std::size_t prefix = frame.size() - kTagLen;
 
   Hash th{};
@@ -296,7 +302,9 @@ Step Handshake::on_resp(std::span<const std::uint8_t> in,
     state_ = State::kFailed;
     return Step::kFatal;
   }
-  if (!derive_keys(psk_, dh, th, &keys_)) {
+  const bool derived = derive_keys(psk_, dh, th, &keys_);
+  ga::crypto::wipe(dh.data(), dh.size());
+  if (!derived) {
     error_ = "hkdf failed";
     state_ = State::kFailed;
     return Step::kFatal;
@@ -311,12 +319,20 @@ Step Handshake::on_resp(std::span<const std::uint8_t> in,
   if (!equal_ct(expect, std::span<const std::uint8_t>(frame.data() + prefix,
                                                       kTagLen))) {
     // 这是全协议最关键的一次比较: 它同时证明"对端持有 PSK"和"我们算出了同一
-    // 把密钥". 失败意味着中间有人在改包, 或者两边密钥配错了.
+    // 把密钥". 失败可能来自中间人在改包, 也可能只是一条被重放的旧 RESP.
+    // 只忽略这一帧, 不出 kFatal: 否则一个历史 RESP 就能把在等的合法握手
+    // (首次或 rekey) 直接打掉. 保留 kWaitResp 与临时私钥, 等真正的 RESP 或
+    // 整体超时; 已派生的候选密钥清掉, 不留半个可用状态.
+    ++key_confirm_failures_;
+    wipe_key_schedule(&keys_);
     error_ = "peer failed key confirmation (wrong psk?)";
-    state_ = State::kFailed;
-    return Step::kFatal;
+    return Step::kIgnored;
   }
 
+  // 以对端回显为准: 服务端会把自己的上限夹进去, 本端按请求值发包就等于
+  // 发了一组对端并不接受的参数 — 那种错在线上只表现为"整块莫名丢失".
+  // 必须等 tag 验过才写入: 重放的旧 RESP 里的选项是旧的, 不能污染本次握手.
+  peer_opts_ = r.opts;
   resp_bytes_ = frame;
   Hash th3{};
   if (!sha256(init_bytes_, resp_bytes_, &th3)) {
@@ -362,9 +378,12 @@ Step Handshake::on_finish(std::span<const std::uint8_t> in) {
     return Step::kFatal;
   }
   if (!equal_ct(expect, got)) {
+    // FINISH 的 tag_i 对不上: 包在途中被改, 或是对不上这一轮转录的旧帧.
+    // 状态留在 kWaitFinish, 合法 FINISH 重传还能完成; 一个坏包不能把正在
+    // 等的握手打掉. 计数与 error_ 留给调用方记一行日志.
+    ++key_confirm_failures_;
     error_ = "client failed key confirmation";
-    state_ = State::kFailed;
-    return Step::kFatal;
+    return Step::kIgnored;
   }
   state_ = State::kDone;
   return Step::kOk;
@@ -375,7 +394,7 @@ Session::Session(Role local_role, const KeySchedule& keys)
   // 外层头的方向外键: 每个会话, 每个方向各派生一次, 热路径只跑 ChaCha20.
   std::array<std::uint8_t, kKeyLen> zero_salt{};
   std::array<std::uint8_t, 16> info{};
-  constexpr char kOuterInfo[] = "ga/4 outer-hdr";
+  constexpr char kOuterInfo[] = "ga/5 outer-hdr";
   std::memcpy(info.data(), kOuterInfo, sizeof(kOuterInfo) - 1);
   outer_ready_ = hkdf(zero_salt, tx_key(), info, outer_tx_) &&
                  hkdf(zero_salt, rx_key(), info, outer_rx_);
@@ -384,14 +403,9 @@ Session::Session(Role local_role, const KeySchedule& keys)
 }
 
 Session::~Session() {
-  std::array<std::uint8_t, 6 * kKeyLen> flat{};
-  std::memcpy(flat.data(), keys_.c2s.data(), kKeyLen);
-  std::memcpy(flat.data() + kKeyLen, keys_.s2c.data(), kKeyLen);
-  std::memcpy(flat.data() + 2 * kKeyLen, keys_.kc_init.data(), kKeyLen);
-  std::memcpy(flat.data() + 3 * kKeyLen, keys_.kc_resp.data(), kKeyLen);
-  std::memcpy(flat.data() + 4 * kKeyLen, outer_tx_.data(), kKeyLen);
-  std::memcpy(flat.data() + 5 * kKeyLen, outer_rx_.data(), kKeyLen);
-  ga::crypto::wipe(flat.data(), flat.size());
+  wipe_key_schedule(&keys_);
+  ga::crypto::wipe(outer_tx_.data(), outer_tx_.size());
+  ga::crypto::wipe(outer_rx_.data(), outer_rx_.size());
 }
 
 bool Session::seal(std::span<const std::uint8_t> plain,

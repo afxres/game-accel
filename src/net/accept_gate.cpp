@@ -1,6 +1,14 @@
 #include "net/accept_gate.h"
 
 namespace ga::net {
+namespace {
+
+std::string peer_ip_of(const std::string& peer) {
+  const auto pos = peer.rfind(':');
+  return pos == std::string::npos ? peer : peer.substr(0, pos);
+}
+
+}  // namespace
 
 AcceptGate::AcceptGate(int num_workers)
     : slots_(static_cast<std::size_t>(num_workers)) {}
@@ -11,7 +19,8 @@ bool AcceptGate::claim(const std::string& peer, int wid, std::int64_t now_ns) {
   if (idx >= slots_.size()) {
     return false;
   }
-  const auto it = owners_.find(peer);
+  auto it = owners_.find(peer);
+  int replacing_wid = -1;
   if (it != owners_.end()) {
     const int old_wid = it->second;
     if (old_wid != wid) {
@@ -23,14 +32,37 @@ bool AcceptGate::claim(const std::string& peer, int wid, std::int64_t now_ns) {
         if (now_ns - old.last_auth_ns < grace_ns) {
           return false;
         }
-        slots_[old_idx].aborted = true;
+        replacing_wid = old_wid;
       }
+    }
+  }
+
+  // 按源 IP 的未认证并发上限. 只数未认证且未被顶掉的别的槽位: 已认证的
+  // 真实会话不占额度, 同一次请求换 worker 顶掉的旧槽也不占.
+  const std::string ip = peer_ip_of(peer);
+  std::size_t pending_same_ip = 0;
+  for (std::size_t j = 0; j < slots_.size(); ++j) {
+    if (j == idx || static_cast<int>(j) == replacing_wid) {
+      continue;
+    }
+    const Slot& s = slots_[j];
+    if (s.in_use && !s.authenticated && !s.aborted && s.ip == ip) {
+      ++pending_same_ip;
+    }
+  }
+  if (pending_same_ip >= kMaxPendingPerIp) {
+    return false;
+  }
+
+  if (it != owners_.end()) {
+    if (replacing_wid >= 0) {
+      slots_[static_cast<std::size_t>(replacing_wid)].aborted = true;
     }
     it->second = wid;
   } else {
     owners_.emplace(peer, wid);
   }
-  slots_[idx] = Slot{true, false, now_ns, false};
+  slots_[idx] = Slot{true, false, now_ns, false, ip};
   return true;
 }
 
