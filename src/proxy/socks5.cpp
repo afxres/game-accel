@@ -241,6 +241,11 @@ std::string domain_of(std::span<const std::uint8_t> addr) {
 
 bool resolve_domain(const std::string& host, std::uint16_t port,
                     sockaddr_storage* out) {
+  // 名字来自线上信封, 可能带内嵌 NUL: getaddrinfo 会在第一个 NUL 截断,
+  // 把 "allowed.example\0.evil" 解析成另一台主机. 这种字节序列直接拒绝.
+  if (host.empty() || host.find('\0') != std::string::npos || out == nullptr) {
+    return false;
+  }
   addrinfo hints{};
   hints.ai_family = AF_INET;  // 出口 UDP socket 是 IPv4, 解析结果必须能直接用
   hints.ai_socktype = SOCK_DGRAM;

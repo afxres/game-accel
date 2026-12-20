@@ -507,6 +507,13 @@ class LayeredSender {
   std::uint64_t critical_settled() const { return crit_settled_; }
   bool idle() const;
   bool adaptive() const { return adaptive_; }
+  // 每条流只存一点节奏状态和最多一个块的 pending, 但 flow ID 由对端/本地
+  // 不断变化; 不设上限时, 长期换 ID 会让这张表只增不减.
+  static constexpr std::size_t kMaxAdaptiveFlows = 128;
+  // 这两个读数供面板前的断言与单测确认"换流 ID 不会把内存撑大, 淘汰也没丢
+  // 待发包".
+  std::size_t adaptive_flows() const { return aflows_.size(); }
+  std::uint64_t adaptive_evicted() const { return adaptive_evicted_; }
 
   // 打开发送侧整形. 未调用时行为与旧版完全一致 (单测/仿真不受影响).
   void enable_pacing(const PaceConfig& cfg, std::int64_t now_ns) {
@@ -562,6 +569,7 @@ class LayeredSender {
   CriticalParityController ctl_;
   bool adaptive_ = false;
   std::unordered_map<std::uint32_t, AdaptiveFlow> aflows_;
+  std::uint64_t adaptive_evicted_ = 0;
   // 反馈样本更新时间, 供 adaptive 在两个控制口径之间选较新的一个.
   std::uint32_t prev_stream_exp_ = 0;
   std::uint32_t prev_crit_exp_ = 0;

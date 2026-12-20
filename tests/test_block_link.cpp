@@ -823,6 +823,19 @@ TEST_SUITE("block link malformed") {
     h.k = 16;
     h.m = 17;  // k+m 超上限
     CHECK_FALSE(rcv.feed(h, body, f.rx.get(), 0, &out, &bid));
+    // k+m 在 uint8_t 里回绕成 1: 不能靠截断后的值过校验并占槽位.
+    const std::uint64_t malformed_before = rcv.stats().rx_shards_malformed;
+    const std::uint64_t shards_before = rcv.stats().rx_shards;
+    h.k = 16;
+    h.m = 241;  // 257 -> (uint8_t) 1
+    h.index = 0;
+    CHECK_FALSE(rcv.feed(h, body, f.rx.get(), 0, &out, &bid));
+    CHECK(rcv.stats().rx_shards == shards_before);
+    CHECK(rcv.stats().rx_shards_malformed == malformed_before + 1);
+    std::array<std::uint8_t, ga::fec::kShardHeaderLen> wrap_wire{};
+    ga::fec::write_shard_header(wrap_wire.data(), h);
+    ga::fec::ShardHeader parsed{};
+    CHECK_FALSE(ga::fec::parse_shard_header(wrap_wire, &parsed));
     h.k = 2;
     h.m = 1;
 
@@ -1417,5 +1430,32 @@ TEST_SUITE("adaptive relay sender") {
     // 首包与同一时刻新来的稀疏关键包先走; 抖动后的密集帧仍在后面.
     CHECK(got[0] == 0x11);
     CHECK(got[1] == 0x33);
+  }
+
+  TEST_CASE("自适应流状态表有界, 超出上限后淘汰最旧条目") {
+    Fixture f;
+    REQUIRE(f.ready);
+    BlockConfig sc = adaptive_cfg();
+    auto snd = std::make_unique<LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    const std::int64_t t0 = 13'000'000'000;
+    snd->enable_pacing(ga::wire::PaceConfig{}, t0);
+    setup_adaptive_loss(*snd, 0.02, t0);
+    const std::size_t before = snd->adaptive_flows();
+    REQUIRE(before < LayeredSender::kMaxAdaptiveFlows);
+
+    const std::vector<std::uint8_t> pkt(8, 0x5a);
+    std::vector<std::vector<std::uint8_t>> out;
+    const std::size_t added = LayeredSender::kMaxAdaptiveFlows + 50;
+    for (std::size_t i = 1; i <= added; ++i) {
+      snd->add(ga::fec::kAdaptiveMode, pkt,
+               t0 + static_cast<std::int64_t>(i) * 1'000,
+               static_cast<std::uint32_t>(i));
+    }
+    CHECK(snd->adaptive_flows() <= LayeredSender::kMaxAdaptiveFlows);
+    CHECK(snd->adaptive_evicted() ==
+          added - (LayeredSender::kMaxAdaptiveFlows - before));
+    // 首批包仍能经关键流发出去, 淘汰只丢节奏状态.
+    CHECK(snd->poll(t0 + 1'000'000'000, &out) > 0);
   }
 }

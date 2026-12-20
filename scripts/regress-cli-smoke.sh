@@ -48,6 +48,13 @@ hex=$("$BIN" keygen) || fail "keygen to stdout"
 "$BIN" keygen --out "$TMP/psk" >/dev/null || fail "keygen --out"
 [ "$(wc -c <"$TMP/psk")" -eq 65 ] || fail "psk file is not one 64-char line"
 [ "$(stat -c %a "$TMP/psk")" -eq 600 ] || fail "psk file mode is not 0600"
+# 组/其他人有任何权限的密钥文件必须拒绝, 而不是照常读进来.
+cp "$TMP/psk" "$TMP/psk-644"
+chmod 644 "$TMP/psk-644"
+expect_status 2 "$BIN" tunnel-client --peer 127.0.0.1:1 \
+  --psk-file "$TMP/psk-644"
+grep -q "accessible by owner only" "$TMP/err" ||
+  fail "insecure psk file error message missing"
 expect_status 2 "$BIN" keygen --out
 
 # 观测层仿真器: 两种模式各跑一次, 以及三条参数错误.

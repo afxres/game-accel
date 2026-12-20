@@ -6,6 +6,8 @@
 #include <cstring>
 #include <span>
 
+#include "fec/block_codec.h"
+
 namespace ga::fec {
 
 // 片帧类型. ga/3 起片头整体落进外层掩码, 这个字节不再用于分流; 它作为
@@ -88,7 +90,10 @@ inline bool parse_shard_header(std::span<const std::uint8_t> in,
   out->plain_len =
       static_cast<std::uint16_t>((static_cast<std::uint16_t>(in[9]) << 8) |
                                  static_cast<std::uint16_t>(in[10]));
-  if (out->k == 0 || out->index >= static_cast<std::uint8_t>(out->k + out->m)) {
+  const unsigned total =
+      static_cast<unsigned>(out->k) + static_cast<unsigned>(out->m);
+  if (out->k == 0 || out->k > kMaxDataShards || total > kMaxTotalShards ||
+      out->index >= total) {
     return false;
   }
   return true;

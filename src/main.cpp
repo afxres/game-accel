@@ -6,6 +6,7 @@
 #include <openssl/rand.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -276,6 +277,21 @@ bool load_psk(const TunnelArgs& args, ga::crypto::Psk* out) {
       std::fprintf(stderr, "cannot open psk file: %s\n", args.psk_file.c_str());
       return false;
     }
+    // 密钥文件只给 owner 读: 组/其他人有任何权限都拒绝. 先 fstat 再读,
+    // 不读到内容就退出; keygen --out 落盘的正是 0600, 正常路径不受影响.
+    struct stat st{};
+    if (::fstat(::fileno(f), &st) != 0) {
+      std::fprintf(stderr, "cannot stat psk file: %s\n", args.psk_file.c_str());
+      std::fclose(f);
+      return false;
+    }
+    if ((st.st_mode & (S_IRWXG | S_IRWXO)) != 0) {
+      std::fprintf(
+          stderr, "psk file must be accessible by owner only (chmod 600): %s\n",
+          args.psk_file.c_str());
+      std::fclose(f);
+      return false;
+    }
     std::array<char, 256> buf{};
     const std::size_t n = std::fread(buf.data(), 1, buf.size() - 1, f);
     std::fclose(f);
@@ -298,6 +314,16 @@ bool load_psk(const TunnelArgs& args, ga::crypto::Psk* out) {
     ga::crypto::wipe(text.data(), text.size());
   }
   return ok;
+}
+
+bool session_opts_all_zero(
+    const std::array<std::uint8_t, ga::crypto::kSessionOptLen>& opts) {
+  for (const std::uint8_t b : opts) {
+    if (b != 0) {
+      return false;
+    }
+  }
+  return true;
 }
 
 double now_ms() {
@@ -1154,6 +1180,9 @@ struct ExitRelay {
 // 游戏用域名做分服与负载均衡, 永久缓存会把所有玩家钉死在同一台机器上,
 // 而那个现象看起来像"加速器把玩家分到了错误的区服".
 constexpr std::int64_t kDnsTtlNs = 60LL * 1'000'000'000LL;
+// 域名缓存上限. 过期项只在同域名再次查询时被覆盖, 不主动扫描; 对端不断换
+// 域名时无上限表会一路涨. 满时先清过期项, 仍满就淘汰最早过期的一条.
+constexpr std::size_t kMaxDnsCacheEntries = 256;
 
 // 一条隧道同时承载的流数上限. 两端各自用 LRU 淘汰: 表满时挤掉最久没用的那条,
 // 不管它闲了多久. LRU 单独不够 — 没有新流进来时它永远不触发, 出口 socket 就
@@ -1262,6 +1291,33 @@ std::size_t expire_flows(ExitRelay* r, std::int64_t now_ns,
 // 域名在这里解析 (解析属于出口侧, 见 proxy/socks5.h 的理由). 缓存未命中时
 // 会阻塞一个 DNS 往返 — 这是全链路唯一的阻塞点, 也是最该被知道的一处代价:
 // IP 目标完全不受影响, 域名目标只在 TTL 过期后的第一个包上付出它.
+void dns_cache_store(ExitRelay* r, const std::string& host,
+                     const sockaddr_storage& addr, std::int64_t now_ns) {
+  ExitRelay::Dns entry;
+  entry.addr = addr;
+  entry.expires_ns = now_ns + kDnsTtlNs;
+  if (r->dns.find(host) == r->dns.end() &&
+      r->dns.size() >= kMaxDnsCacheEntries) {
+    for (auto it = r->dns.begin(); it != r->dns.end();) {
+      if (it->second.expires_ns <= now_ns) {
+        it = r->dns.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    while (r->dns.size() >= kMaxDnsCacheEntries) {
+      auto victim = r->dns.begin();
+      for (auto it = r->dns.begin(); it != r->dns.end(); ++it) {
+        if (it->second.expires_ns < victim->second.expires_ns) {
+          victim = it;
+        }
+      }
+      r->dns.erase(victim);
+    }
+  }
+  r->dns.insert_or_assign(host, entry);
+}
+
 bool relay_target(ExitRelay* r, const ga::proxy::Envelope& e, std::int64_t tns,
                   sockaddr_storage* out) {
   if (e.atyp == ga::proxy::kAtypIpv4 || e.atyp == ga::proxy::kAtypIpv6) {
@@ -1281,12 +1337,11 @@ bool relay_target(ExitRelay* r, const ga::proxy::Envelope& e, std::int64_t tns,
       ++r->unresolved;
       return false;
     }
-    ExitRelay::Dns entry;
-    entry.addr = resolved;
-    entry.expires_ns = tns + kDnsTtlNs;
-    it = r->dns.insert_or_assign(host, entry).first;
+    dns_cache_store(r, host, resolved, tns);
+    *out = resolved;
+  } else {
+    *out = it->second.addr;
   }
-  *out = it->second.addr;
   reinterpret_cast<sockaddr_in*>(out)->sin_port = htons(e.port);
   return true;
 }
@@ -1484,6 +1539,20 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
       rekey_hs = std::make_unique<ga::crypto::Handshake>(
           ga::crypto::Role::kResponder, psk, 0);
       rekey_hs->set_init_replay_guard(&init_guard);
+      // rekey 不重新协商 FEC: 新代沿用当前会话的块层参数, 所以 INIT 选项
+      // 必须全零. 不设 negotiator 会原样回显任意 12 字节, 等于留下一条
+      // 没人解释的旁路.
+      rekey_hs->set_negotiator(
+          [](const std::array<std::uint8_t, ga::crypto::kSessionOptLen>& req) {
+            ga::crypto::OptsDecision out;
+            if (!session_opts_all_zero(req)) {
+              out.ok = false;
+              out.error = "rekey session options must be zero";
+              return out;
+            }
+            out.ok = true;
+            return out;
+          });
     }
     std::vector<std::uint8_t> rep;
     const std::uint64_t confirm_fails = rekey_hs->key_confirm_failures();
@@ -2994,6 +3063,17 @@ int cmd_tunnel_client(int argc, char** argv) {
                        rekey_hs->error());
         }
         return false;
+      }
+      if (rekey_hs->done() && !session_opts_all_zero(rekey_hs->peer_opts())) {
+        // 对端回了非零选项: rekey 不允许改 FEC 配置, 这一代不能 stage, 也
+        // 不必把 FINISH 发回去.
+        std::fprintf(stderr,
+                     "[rekey] server echoed non-zero session options\n");
+        rekey_hs->wipe();
+        rekey_hs.reset();
+        ++rekey_fallbacks;
+        next_rekey_ns = now_tns + 5'000'000'000;
+        return true;
       }
       if (!rep.empty()) {
         cable->send(rep, dst, &err);
@@ -5698,6 +5778,14 @@ int selftest_crypto() {
           ga::proxy::parse_flow_envelope(fdenv, &fde));
     check("domain flow keeps id and name",
           fde.flow_id == 77 && ga::proxy::domain_of(fde.env.addr) == "example");
+
+    // 域名缓存有上限: 持续换域名不能让表随查询次数无限增长.
+    ExitRelay relay;
+    const sockaddr_storage addr{};
+    for (std::size_t i = 0; i < kMaxDnsCacheEntries + 32; ++i) {
+      dns_cache_store(&relay, "host" + std::to_string(i), addr, 1000);
+    }
+    check("dns cache stays bounded", relay.dns.size() == kMaxDnsCacheEntries);
   }
 
   return failures;

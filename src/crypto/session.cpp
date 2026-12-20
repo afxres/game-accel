@@ -114,9 +114,6 @@ Step Handshake::feed(std::span<const std::uint8_t> in,
   if (in.size() < kHsMinLen || in.size() > kHsMaxLen) {
     return Step::kIgnored;
   }
-  if (role_ == Role::kInitiator) {
-    return on_resp(in, reply);
-  }
   const Step init_step = on_init(in, reply);
   if (init_step == Step::kIgnored && state_ == State::kWaitFinish) {
     return on_finish(in);

@@ -783,7 +783,8 @@ bool BlockReceiver::feed(const fec::ShardHeader& h,
     return false;
   }
   if (h.k > fec::kMaxDataShards ||
-      static_cast<std::uint8_t>(h.k + h.m) > fec::kMaxTotalShards) {
+      static_cast<unsigned>(h.k) + static_cast<unsigned>(h.m) >
+          fec::kMaxTotalShards) {
     stats_.rx_shards_malformed += 1;
     return false;
   }
@@ -1539,7 +1540,36 @@ void LayeredSender::adaptive_add(std::uint32_t flow,
   if (plain.empty()) {
     return;
   }
-  AdaptiveFlow& f = aflows_[flow];
+  auto it = aflows_.find(flow);
+  if (it == aflows_.end()) {
+    if (aflows_.size() >= kMaxAdaptiveFlows) {
+      // 先挑没有待发包的最旧条目, 只丢它的节奏记忆; 全都在攒批时把最旧的
+      // 那一批按当前死线 flush 出去再丢状态, 不能把包本身吞掉.
+      auto victim = aflows_.end();
+      for (auto i = aflows_.begin(); i != aflows_.end(); ++i) {
+        if (!i->second.pending.empty()) {
+          continue;
+        }
+        if (victim == aflows_.end() ||
+            i->second.last_ns < victim->second.last_ns) {
+          victim = i;
+        }
+      }
+      if (victim == aflows_.end()) {
+        for (auto i = aflows_.begin(); i != aflows_.end(); ++i) {
+          if (victim == aflows_.end() ||
+              i->second.last_ns < victim->second.last_ns) {
+            victim = i;
+          }
+        }
+        adaptive_flush_flow(victim->second, now_ns);
+      }
+      aflows_.erase(victim);
+      ++adaptive_evicted_;
+    }
+    it = aflows_.emplace(flow, AdaptiveFlow{}).first;
+  }
+  AdaptiveFlow& f = it->second;
   const bool had_last = f.have_last;
   const std::int64_t gap =
       had_last ? now_ns - f.last_ns : static_cast<std::int64_t>(1'000'000'000);

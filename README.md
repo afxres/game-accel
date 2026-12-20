@@ -169,7 +169,7 @@ sudo scripts/netns-lab.sh down               # 删 ns, veth/路由/表随之消�
 /opt/ga/
   bin/ga          动态链接的二进制 (ABI 由 trixie 容器钉住, 唯一可执行产物)
   ga.conf         KEY=VALUE, 值不含空格
-  psk             32 字节, 0600
+  psk             32 字节, 0600 (组/其他人有权限时进程拒绝启动)
   nftables.conf   RST 抑制模板, 表名与端口由 run.sh 注入
   run.sh          读 ga.conf → 装 nft → exec bin/ga
 ```
