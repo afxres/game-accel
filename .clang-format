@@ -1,2 +1,2 @@
-# Google style，按 clang-format 21（Debian 包 21.1.8）校准。
+# Google style, 按 clang-format 21 (Debian 包 21.1.8) 校准.
 BasedOnStyle: Google

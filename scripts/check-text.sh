@@ -180,6 +180,7 @@ shopt -s nullglob
 FILES=(
   *.md
   CMakeLists.txt
+  .clang-format .cmakefmt.yaml .editorconfig
   src/*.cpp src/*.h
   src/*/*.cpp src/*/*.h
   tests/*.cpp tests/*.h
