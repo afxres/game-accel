@@ -84,6 +84,7 @@ TEST_CASE("tunnel cli: defaults") {
   CHECK(a.tcp_rate_kbps == 0);
   CHECK(a.probe_max_kbps == 200000);
   CHECK(a.udp_forwards.empty());
+  CHECK(a.tcp_forwards.empty());
   // 默认值本身也要能过校验 (除了两个进程各自补充的必填项).
   CHECK(ga::cli::validate_tunnel_args(a, &err));
 }
@@ -100,7 +101,8 @@ TEST_CASE("tunnel cli: help is rendered from the same table") {
       "--shard-max",   "--interleave",
       "--critical",    "--fb-ms",      "--stats-ms",    "--flow-ttl-ms",
       "--sim-loss",    "--workers",    "--relay",       "--relay-bind",
-      "--relay-class", "--socks5",     "--udp-forward", "--rekey-ms",
+      "--relay-class", "--socks5",     "--udp-forward", "--tcp-forward",
+      "--rekey-ms",
       "--no-retx",     "--business-idle-ms", "--tcp", "--tcp-max-streams",
       "--tcp-idle-ms", "--tcp-rate-kbps", "--probe-max-kbps",
   };
@@ -340,6 +342,28 @@ TEST_CASE("tunnel cli: udp-forward is repeatable") {
   CHECK(b.udp_forwards.empty());
 }
 
+TEST_CASE("tunnel cli: tcp-forward is repeatable and implies --tcp") {
+  TunnelArgs a;
+  std::string err;
+  REQUIRE(parse({"--tcp-forward", "27015=203.0.113.10:27015", "--tcp-forward",
+                 "0.0.0.0:27016=203.0.113.10:27016"},
+                &a, &err));
+  REQUIRE(a.tcp_forwards.size() == 2);
+  CHECK(a.tcp);
+  CHECK(a.tcp_forwards[0].bind == "127.0.0.1");
+  CHECK(a.tcp_forwards[0].local_port == 27015);
+  CHECK(a.tcp_forwards[0].target == "203.0.113.10:27015");
+  CHECK(a.tcp_forwards[1].bind == "0.0.0.0");
+  CHECK(a.tcp_forwards[1].local_port == 27016);
+
+  TunnelArgs b;
+  CHECK_FALSE(parse({"--tcp-forward", "27015"}, &b, &err));
+  CHECK(err.find("--tcp-forward must be [bind:]<local-port>=<ipv4>:<port>, "
+                 "got 27015") != std::string::npos);
+  CHECK(b.tcp_forwards.empty());
+  CHECK_FALSE(b.tcp);
+}
+
 TEST_CASE("tunnel cli: validate rejects instead of clamping") {
   TunnelArgs a;
   std::string err;
@@ -520,6 +544,71 @@ TEST_CASE("tunnel cli: at most 16 forwards") {
   CHECK(err == "--udp-forward can be repeated at most 16 times");
 }
 
+TEST_CASE("tunnel cli: validate catches conflicting tcp-forward mappings") {
+  auto spec = [](int port, const std::string& bind) {
+    return bind + ":" + std::to_string(port) +
+           "=203.0.113.10:" + std::to_string(port);
+  };
+
+  TunnelArgs same;
+  std::string err;
+  REQUIRE(parse({"--tcp-forward", spec(27015, "127.0.0.1"), "--tcp-forward",
+                 spec(27015, "127.0.0.1")},
+                &same, &err));
+  CHECK_FALSE(ga::cli::validate_tunnel_args(same, &err));
+  CHECK(err.find("--tcp-forward 127.0.0.1:27015 conflicts with "
+                 "127.0.0.1:27015") != std::string::npos);
+  CHECK(same.tcp);
+
+  TunnelArgs wild;
+  REQUIRE(parse({"--tcp-forward", spec(27015, "0.0.0.0"), "--tcp-forward",
+                 spec(27015, "127.0.0.1")},
+                &wild, &err));
+  CHECK_FALSE(ga::cli::validate_tunnel_args(wild, &err));
+
+  // 不同 bind 的同端口可以共存; TCP 与 UDP 端口空间独立, 同号也不冲突.
+  TunnelArgs ok;
+  REQUIRE(parse({"--tcp-forward", spec(27015, "127.0.0.1"), "--tcp-forward",
+                 spec(27015, "198.51.100.7"), "--udp-forward",
+                 spec(27015, "127.0.0.1")},
+                &ok, &err));
+  CHECK(ga::cli::validate_tunnel_args(ok, &err));
+
+  TunnelArgs clash;
+  REQUIRE(parse({"--socks5", "127.0.0.1:27015", "--tcp-forward",
+                 spec(27015, "127.0.0.1")},
+                &clash, &err));
+  CHECK_FALSE(ga::cli::validate_tunnel_args(clash, &err));
+  CHECK(err == "--socks5 127.0.0.1:27015 conflicts with --tcp-forward "
+               "127.0.0.1:27015");
+
+  TunnelArgs diff_port;
+  REQUIRE(parse({"--socks5", "127.0.0.1:27015", "--tcp-forward",
+                 spec(27016, "127.0.0.1")},
+                &diff_port, &err));
+  CHECK(ga::cli::validate_tunnel_args(diff_port, &err));
+}
+
+TEST_CASE("tunnel cli: at most 16 tcp-forwards") {
+  std::vector<std::string> args;
+  for (int i = 0; i < 16; ++i) {
+    args.push_back("--tcp-forward");
+    args.push_back(std::to_string(10000 + i) +
+                   "=203.0.113.10:" + std::to_string(10000 + i));
+  }
+  TunnelArgs a;
+  std::string err;
+  REQUIRE(parse(args, &a, &err));
+  CHECK(ga::cli::validate_tunnel_args(a, &err));
+
+  args.push_back("--tcp-forward");
+  args.push_back("20000=203.0.113.10:20000");
+  TunnelArgs b;
+  REQUIRE(parse(args, &b, &err));
+  CHECK_FALSE(ga::cli::validate_tunnel_args(b, &err));
+  CHECK(err == "--tcp-forward can be repeated at most 16 times");
+}
+
 TEST_CASE("tunnel cli: server rejects client-only options") {
   // 服务端没有 FEC 配置: 块层参数由客户端在握手里给, 服务端只校验与跟随.
   // 收下再忽略会让"我明明配了 FEC"和"配了没生效"变成同一种症状.
@@ -527,7 +616,7 @@ TEST_CASE("tunnel cli: server rejects client-only options") {
                                "--fec-target", "--crit-gap-ms", "--shard-max",
                                "--interleave", "--fb-ms",  "--critical",
                                "--relay-class", "--socks5", "--udp-forward",
-                               "--peer",     "--local-port"};
+                               "--tcp-forward", "--peer",     "--local-port"};
   for (const char* name : client_only) {
     std::vector<char*> argv;
     std::string a0 = name;

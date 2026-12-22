@@ -1,6 +1,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <openssl/crypto.h>
 #include <openssl/opensslv.h>
 #include <openssl/rand.h>
@@ -43,6 +44,7 @@
 #include "net/flow_table.h"
 #include "net/forward_spec.h"
 #include "net/probe_gate.h"
+#include "net/tcp_listener.h"
 #include "net/udp_socket.h"
 #include "proxy/socks5.h"
 #include "proxy/tcp_stream.h"
@@ -281,8 +283,9 @@ ga::wire::FecParams fec_params_from_args(const TunnelArgs& args) {
 // 不覆盖用户显式写的 --shard-max: 那会让"我明明写了 900"变成一句谎话.
 // 只在客户端生效: 服务端跟随协商结果, 它没有"自己的片长"这回事.
 void apply_relay_defaults(TunnelArgs* args) {
-  const bool relay_path =
-      args->relay || args->socks5_port != 0 || !args->udp_forwards.empty();
+  const bool relay_path = args->relay || args->socks5_port != 0 ||
+                          !args->udp_forwards.empty() ||
+                          !args->tcp_forwards.empty();
   if (relay_path && args->fec && !args->shard_max_set) {
     args->shard_max = 1427;
   }
@@ -1091,6 +1094,38 @@ void print_cable_panel(const char* who, const ga::net::Cable& cable,
                 static_cast<unsigned long long>(cable.rx_dups()));
   }
   std::printf("\n");
+  std::fflush(stdout);
+}
+
+// 共享预算自己的面板: `g` 只在 `[tcp]` 出现, `pace` 只在 `[FEC]` 出现, 且
+// 两者命名与单位不同, "这条路径探测到多少, 分给谁"没有一个统一的家. 这行只
+// 在确实有消费方 (开了 FEC 整形或 --tcp) 时打印, 避免直通模式每拍输出一条
+// 永远停在初始值的 4 Mbps.
+void print_link_panel(const char* who, const ga::wire::LinkBudget& budget,
+                      std::int64_t now_ns) {
+  const ga::wire::LinkBudgetStats s = budget.stats(now_ns);
+  char rtt[48] = "-";
+  char thr[32] = "-";
+  if (s.have_rtt) {
+    std::snprintf(rtt, sizeof(rtt), "%.2f/%.2fms", s.rtt_base_ms,
+                  s.rtt_last_ms);
+    std::snprintf(thr, sizeof(thr), "%.2fms", s.rtt_threshold_ms);
+  }
+  char loss[24] = "-";
+  if (s.loss >= 0.0) {
+    std::snprintf(loss, sizeof(loss), "%.1f%%", s.loss * 100.0);
+  }
+  const std::int64_t paused_ms = (s.paused_remaining_ns + 999'999) / 1'000'000;
+  const std::int64_t cong_ms = (s.congested_remaining_ns + 999'999) / 1'000'000;
+  std::printf(
+      "[%s][link] rate %dkbps  bo %llu  rtt %s  thr %s  udp_cap %dkbps  "
+      "udp_tx %dkbps  tcp %dkbps  loss %s  paused %lldms  cong %lldms\n",
+      who, static_cast<int>(s.rate_bps / 1000.0 + 0.5),
+      static_cast<unsigned long long>(s.backed_off), rtt, thr,
+      static_cast<int>(s.udp_cap_bps / 1000.0 + 0.5),
+      static_cast<int>(s.udp_recent_bps / 1000.0 + 0.5),
+      static_cast<int>(s.tcp_budget_bps / 1000.0 + 0.5), loss,
+      static_cast<long long>(paused_ms), static_cast<long long>(cong_ms));
   std::fflush(stdout);
 }
 
@@ -2016,6 +2051,10 @@ ServeResult serve_one_client(
             tcp_mgr->rate_backoffs(), tcp_mgr->probed_rate_bps() / 1000.0,
             tcp_mgr->current_window_bytes());
       }
+      if (link_budget != nullptr && link_budget->configured() &&
+          (tx != nullptr || (tcp_mgr != nullptr && tcp_session))) {
+        print_link_panel(tag.c_str(), *link_budget, tns);
+      }
     }
     if (rx != nullptr) {
       rx->poll(tns);  // 释放超时的半块, 否则缺片的槽位永远占着
@@ -2651,8 +2690,9 @@ int cmd_tunnel_client(int argc, char** argv) {
   if (!validate_tunnel_args(args)) {
     return 2;
   }
-  if (args.tcp && args.socks5_port == 0) {
-    std::fprintf(stderr, "--tcp requires --socks5 on the client\n");
+  if (args.tcp && args.socks5_port == 0 && args.tcp_forwards.empty()) {
+    std::fprintf(stderr,
+                 "--tcp requires --socks5 or --tcp-forward on the client\n");
     return 2;
   }
   ga::crypto::Psk psk{};
@@ -2712,11 +2752,23 @@ int cmd_tunnel_client(int argc, char** argv) {
     ga::net::UdpSocket sock;
   };
   std::vector<ForwardIngress> forwards;
+  // 静态 TCP 映射: 一个本地 listener + 固定目标信封. accept 到的每个连接
+  // 是独立的 TCP 流 (一条 stream_id), 目标由这条映射固定. 与 UDP 不同,
+  // 这里不存在"本地源地址 -> 流"的复用表: 每个连接本来就是新流.
+  struct TcpForwardIngress {
+    sockaddr_storage target{};
+    std::vector<std::uint8_t> target_env;
+    ga::net::TcpListener listener;
+  };
+  std::vector<TcpForwardIngress> tcp_forwards;
+  std::uint64_t tcp_fwd_accepted = 0;
+  std::uint64_t tcp_fwd_accept_fail = 0;
   // "有没有本地入口"取代原来的 "socks5 != nullptr": 静态映射既不发探测包,
   // 也只在有本地包时才有活干 — 那些 socket 现在直接进 poll 集合, 所以
   // "醒着才看得见"不再意味着"必须一直醒着".
-  const bool local_ingress =
-      args.socks5_port != 0 || !args.udp_forwards.empty();
+  const bool local_ingress = args.socks5_port != 0 ||
+                             !args.udp_forwards.empty() ||
+                             !args.tcp_forwards.empty();
 
   // 共享入口上的多路复用表. key 是"入口序号 + 本地 UDP 源地址": 只按源地址
   // 会在两个本地端口上撞键, 把 A 端口的回包送给 B 端口.
@@ -2810,7 +2862,7 @@ int cmd_tunnel_client(int argc, char** argv) {
   auto link_budget = std::make_shared<ga::wire::LinkBudget>();
   link_budget->configure(budget_config(args), now_ns());
 
-  if (args.tcp && args.socks5_port != 0) {
+  if (args.tcp && (args.socks5_port != 0 || !args.tcp_forwards.empty())) {
     ga::proxy::TcpStreamManager::Config tcfg;
     tcfg.server = false;
     tcfg.max_streams = static_cast<std::size_t>(args.tcp_max_streams);
@@ -2886,6 +2938,35 @@ int cmd_tunnel_client(int argc, char** argv) {
     std::fflush(stdout);
   }
 
+  for (const auto& spec : args.tcp_forwards) {
+    TcpForwardIngress ti;
+    if (!ga::net::parse_addr(spec.target, 0, &ti.target)) {
+      std::fprintf(stderr, "bad --tcp-forward target: %s\n",
+                   spec.target.c_str());
+      return 2;
+    }
+    // OPEN 目标信封与 SOCKS5 CONNECT 的 ATYP|ADDR|PORT 同形. 目标固定为
+    // IPv4 字面量, 所以这里只借 write_envelope 编码, 不在本地解析任何域名.
+    if (!ga::proxy::write_envelope(ti.target, std::span<const std::uint8_t>(),
+                                   &ti.target_env)) {
+      std::fprintf(stderr, "bad --tcp-forward target: %s\n",
+                   spec.target.c_str());
+      return 2;
+    }
+    if (!ti.listener.listen(spec.local_port, spec.bind, &err)) {
+      std::fprintf(stderr, "tcp-forward bind %s:%u failed: %s\n",
+                   spec.bind.c_str(), spec.local_port, err.c_str());
+      return 1;
+    }
+    std::printf("  tcp-forward: %s:%u -> %s   max %d streams  idle %dms\n",
+                spec.bind.c_str(), spec.local_port, spec.target.c_str(),
+                args.tcp_max_streams, args.tcp_idle_ms);
+    tcp_forwards.push_back(std::move(ti));
+  }
+  if (!tcp_forwards.empty()) {
+    std::fflush(stdout);
+  }
+
   // 业务闲时断开之后的状态: 不主动建链, 等本地入口出现第一个 datagram.
   // SOCKS5 控制连接照常服务 (游戏先 ASSOCIATE 再发 UDP); 真正触发建链的是
   // relay_sock / 静态映射上的可读事件. 等待期间一个字节都不发, 触发连接的那
@@ -2900,6 +2981,12 @@ int cmd_tunnel_client(int argc, char** argv) {
       poll_add(&fds, relay_sock.fd());
       for (const auto& f : forwards) {
         poll_add(&fds, f.sock.fd());
+      }
+      // 静态 TCP 映射的 listener 同样算本地业务: 有待接连接才醒来建链,
+      // 连接留在 listen backlog 里等主循环 accept (不在等待阶段接, 否则
+      // 握手失败回退时会把刚接的连接带进 link_down 一起关掉).
+      for (const auto& tf : tcp_forwards) {
+        poll_add(&fds, tf.listener.fd());
       }
       // 这之后的 fd 属于 SOCKS5 控制连接: 只服务, 不算"有业务".
       const std::size_t udp_count = fds.size();
@@ -3419,6 +3506,13 @@ int cmd_tunnel_client(int argc, char** argv) {
             poll_add(&poll_fds, f.sock.fd());
           }
         }
+        // TCP listener 在握手密钥就绪后才进 poll: 之前 accept 了也只能建
+        // kOpening 流等 OPEN 重发, 而可读的 listener 会让 poll 立刻返回.
+        if (forwarding_ready) {
+          for (const auto& tf : tcp_forwards) {
+            poll_add(&poll_fds, tf.listener.fd());
+          }
+        }
         if (socks5 != nullptr) {
           socks5->append_pollfds(&poll_fds);
         }
@@ -3612,6 +3706,28 @@ int cmd_tunnel_client(int argc, char** argv) {
         }
       }
 
+      // 静态 TCP 映射入口: accept 到的每条连接是一条独立流. 每轮每映射
+      // 上限 64 个, 防止本地连接风暴把主循环钉在 accept 上; 流表满由
+      // TcpStreamManager 拒绝 (计 rejected_full, 直接关 fd).
+      if (forwarding_ready && tcp_mgr != nullptr) {
+        for (auto& tf : tcp_forwards) {
+          for (int i = 0; i < 64; ++i) {
+            const int cfd = tf.listener.accept_one();
+            if (cfd < 0) {
+              const int e = errno;
+              if (e != EAGAIN && e != EWOULDBLOCK) {
+                ++tcp_fwd_accept_fail;
+              }
+              break;
+            }
+            const int one = 1;
+            ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            ++tcp_fwd_accepted;
+            tcp_mgr->on_local_forward(cfd, tf.target_env, tns);
+          }
+        }
+      }
+
       // 探活独立于块层: 即使 tx 为空 (直通模式) 也要发. 直通模式下这是唯一
       // 能看见链路丢包的往返证据.
       if (ping_due && session != nullptr) {
@@ -3741,6 +3857,20 @@ int cmd_tunnel_client(int argc, char** argv) {
               args.tcp_max_streams, tcp_mgr->effective_rate_bps() / 1000.0,
               tcp_mgr->rate_backoffs(), tcp_mgr->probed_rate_bps() / 1000.0,
               tcp_mgr->current_window_bytes());
+        }
+        if (!tcp_forwards.empty()) {
+          // 监听入口自己的账: tcp 面板的 open/fail/full 是连接级, 这里区分
+          // accept 失败 (fd/资源) 与映射条数. 流级失败仍看 [tcp].
+          std::printf(
+              "[tcp-forward] maps %zu  accepted %llu  acceptfail %llu\n",
+              tcp_forwards.size(),
+              static_cast<unsigned long long>(tcp_fwd_accepted),
+              static_cast<unsigned long long>(tcp_fwd_accept_fail));
+          std::fflush(stdout);
+        }
+        if (link_budget != nullptr && link_budget->configured() &&
+            (tx != nullptr || tcp_mgr != nullptr)) {
+          print_link_panel("client", *link_budget, tns);
         }
         next_stats_ns = tns + stats_period_ns;
       }
@@ -4162,6 +4292,12 @@ int cmd_tunnel_client(int argc, char** argv) {
             static_cast<unsigned long long>(relay_bad),
             static_cast<unsigned long long>(relay_unknown),
             static_cast<unsigned long long>(flow_expired));
+      }
+      if (!tcp_forwards.empty()) {
+        std::printf("tcp-forward: maps %zu  accepted %llu  acceptfail %llu\n",
+                    tcp_forwards.size(),
+                    static_cast<unsigned long long>(tcp_fwd_accepted),
+                    static_cast<unsigned long long>(tcp_fwd_accept_fail));
       }
       rc = 0;
     } else {

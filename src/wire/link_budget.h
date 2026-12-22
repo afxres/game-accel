@@ -18,6 +18,24 @@
 // 打到 128 kbps 地板.
 namespace ga::wire {
 
+// 一条路径的共享预算快照, 只给日志/面板看, 不携带可变状态. 单独抽出来是
+// 为了把 `[link]` 行的字段口径钉在一个地方, 也让阈值/剩余暂停时间这些私有
+// 状态不必在 main.cpp 里重复推导.
+struct LinkBudgetStats {
+  double rate_bps = 0.0;
+  double udp_cap_bps = 0.0;
+  double udp_recent_bps = 0.0;
+  double tcp_budget_bps = 0.0;
+  double loss = -1.0;
+  std::uint64_t backed_off = 0;
+  bool have_rtt = false;
+  double rtt_base_ms = 0.0;
+  double rtt_last_ms = 0.0;
+  double rtt_threshold_ms = 0.0;
+  std::int64_t paused_remaining_ns = 0;
+  std::int64_t congested_remaining_ns = 0;
+};
+
 struct LinkBudgetConfig {
   RateProbeConfig probe{};
   // 总预算里允许发送类占用的比例; 余下的是 critical/队列余量.
@@ -77,6 +95,8 @@ class LinkBudget {
   // TCP 当前可用预算: (0.90R - 最近 UDP stream 实际用量) * 温和丢包折扣,
   // 不低于 tcp_min_bps. 不包含调用方自己的显式硬上限.
   double tcp_budget_bps() const;
+  // 当前预算/探测状态快照 (now_ns 用来算暂停与拥塞保持的剩余时间).
+  LinkBudgetStats stats(std::int64_t now_ns) const;
 
   std::int64_t srtt_ns() const { return srtt_ns_; }
   std::int64_t rtt_var_ns() const { return rttvar_ns_; }

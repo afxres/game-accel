@@ -558,7 +558,8 @@ void TcpStreamManager::link_down(std::int64_t now_ns) {
   (void)now_ns;
   for (auto& entry : streams_) {
     Stream& s = entry.second;
-    if (s.state == State::kOpening && s.local_opened && s.fd >= 0) {
+    if (s.state == State::kOpening && s.local_opened && s.fd >= 0 &&
+        s.socks5_reply) {
       send_socks5_reply(s.fd, kRepGeneralFailure);
     }
     if (s.state != State::kOpenErr) {
@@ -581,7 +582,7 @@ void TcpStreamManager::link_down(std::int64_t now_ns) {
 
 void TcpStreamManager::fail_client_open(Stream* s, std::uint8_t rep,
                                         std::int64_t /*now_ns*/, bool timeout) {
-  if (s->fd >= 0) {
+  if (s->fd >= 0 && s->socks5_reply) {
     send_socks5_reply(s->fd, rep);
   }
   close_fd(s);
@@ -626,18 +627,33 @@ void TcpStreamManager::enter_open_ok(Stream* s, std::int64_t now_ns) {
 void TcpStreamManager::on_local_connect(int fd,
                                         std::span<const std::uint8_t> target,
                                         std::int64_t now_ns) {
+  adopt_local(fd, target, now_ns, /*socks5_reply=*/true);
+}
+
+void TcpStreamManager::on_local_forward(int fd,
+                                        std::span<const std::uint8_t> target,
+                                        std::int64_t now_ns) {
+  adopt_local(fd, target, now_ns, /*socks5_reply=*/false);
+}
+
+void TcpStreamManager::adopt_local(int fd, std::span<const std::uint8_t> target,
+                                   std::int64_t now_ns, bool socks5_reply) {
   ++stats_.accepted_connects;
   if (cfg_.server || fd < 0 || target.empty() ||
       target.size() > tcp::kMaxTargetLen) {
     if (fd >= 0) {
-      send_socks5_reply(fd, kRepGeneralFailure);
+      if (socks5_reply) {
+        send_socks5_reply(fd, kRepGeneralFailure);
+      }
       ::close(fd);
     }
     return;
   }
   if (!ensure_capacity(now_ns)) {
     ++stats_.rejected_full;
-    send_socks5_reply(fd, kRepGeneralFailure);
+    if (socks5_reply) {
+      send_socks5_reply(fd, kRepGeneralFailure);
+    }
     ::close(fd);
     return;
   }
@@ -655,6 +671,7 @@ void TcpStreamManager::on_local_connect(int fd,
   s.id = id;
   s.state = State::kOpening;
   s.local_opened = true;
+  s.socks5_reply = socks5_reply;
   s.fd = fd;
   s.target.assign(target.begin(), target.end());
   s.created_ns = now_ns;
@@ -811,7 +828,9 @@ void TcpStreamManager::handle_open_ok(const tcp::Frame& f,
     return;
   }
   if (s.state == State::kOpening) {
-    if (s.fd < 0 || !send_socks5_reply(s.fd, kRepSuccess)) {
+    const bool replied =
+        s.fd >= 0 && (!s.socks5_reply || send_socks5_reply(s.fd, kRepSuccess));
+    if (!replied) {
       ++stats_.fd_errors;
       close_fd(&s);
       streams_.erase(it);
@@ -1183,7 +1202,9 @@ void TcpStreamManager::handle_rst(const tcp::Frame& f,
   }
   Stream& s = it->second;
   if (s.local_opened && s.state == State::kOpening && s.fd >= 0) {
-    send_socks5_reply(s.fd, kRepGeneralFailure);
+    if (s.socks5_reply) {
+      send_socks5_reply(s.fd, kRepGeneralFailure);
+    }
     ++stats_.open_fail;
   }
   ++stats_.reset_recv;

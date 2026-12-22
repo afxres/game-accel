@@ -205,6 +205,34 @@ double LinkBudget::udp_stream_bps() const {
 
 double LinkBudget::udp_recent_bps() const { return udp_recent_bps_; }
 
+LinkBudgetStats LinkBudget::stats(std::int64_t now_ns) const {
+  LinkBudgetStats s;
+  if (!configured_) {
+    return s;
+  }
+  s.rate_bps = rate_bps();
+  s.udp_cap_bps = udp_stream_bps();
+  s.udp_recent_bps = udp_recent_bps_;
+  s.tcp_budget_bps = tcp_budget_bps();
+  s.loss = loss_;
+  const RateProbeStats& ps = probe_.stats();
+  s.backed_off = ps.backed_off;
+  s.have_rtt = ps.have_rtt;
+  s.rtt_base_ms = ps.rtt_base_ms;
+  s.rtt_last_ms = ps.rtt_last_ms;
+  s.rtt_threshold_ms =
+      static_cast<double>(probe_.rtt_threshold_ns()) / 1'000'000.0;
+  s.paused_remaining_ns =
+      paused(now_ns)
+          ? std::max<std::int64_t>(0, probe_.paused_until_ns() - now_ns)
+          : 0;
+  s.congested_remaining_ns =
+      congested(now_ns)
+          ? std::max<std::int64_t>(0, probe_.congested_until_ns() - now_ns)
+          : 0;
+  return s;
+}
+
 double LinkBudget::tcp_budget_bps() const {
   if (!configured_) {
     return 0.0;

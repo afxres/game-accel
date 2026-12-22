@@ -6,6 +6,7 @@
 
 using ga::wire::LinkBudget;
 using ga::wire::LinkBudgetConfig;
+using ga::wire::LinkBudgetStats;
 
 namespace {
 constexpr std::int64_t kMs = 1'000'000;
@@ -131,6 +132,42 @@ TEST_CASE("LinkBudget: 单次 RTT 尖刺只轻度削速, 连续两次才乘性�
   CHECK(b.probe_stats().backed_off == 1);
   CHECK(b.paused(500 * kMs));
   CHECK(b.congested(500 * kMs));
+}
+
+TEST_CASE("LinkBudget: stats snapshot reports shares, threshold and remaining pauses") {
+  LinkBudget b;
+  b.configure(LinkBudget::default_config(), 0);
+  LinkBudgetStats s = b.stats(0);
+  CHECK(s.rate_bps == doctest::Approx(4'000'000.0));
+  CHECK(s.udp_cap_bps == doctest::Approx(2'800'000.0));
+  CHECK(s.udp_recent_bps == doctest::Approx(0.0));
+  CHECK(s.tcp_budget_bps == doctest::Approx(3'600'000.0));
+  CHECK(s.loss == doctest::Approx(-1.0));
+  CHECK_FALSE(s.have_rtt);
+  CHECK(s.rtt_threshold_ms == doctest::Approx(0.0));
+  CHECK(s.paused_remaining_ns == 0);
+  CHECK(s.congested_remaining_ns == 0);
+
+  b.note_backlog(kMs);
+  b.on_rtt_sample(3 * kMs, kMs);
+  s = b.stats(kMs);
+  CHECK(s.have_rtt);
+  CHECK(s.rtt_base_ms == doctest::Approx(3.0));
+  CHECK(s.rtt_last_ms == doctest::Approx(3.0));
+  CHECK(s.rtt_threshold_ms == doctest::Approx(23.0));
+
+  // 连续两个高 RTT 样本触发退让: 80ms 暂停与 1s 拥塞保持都应反映在快照里.
+  b.note_backlog(2 * kMs);
+  b.on_rtt_sample(60 * kMs, 2 * kMs);
+  b.note_backlog(3 * kMs);
+  b.on_rtt_sample(60 * kMs, 3 * kMs);
+  s = b.stats(3 * kMs);
+  CHECK(s.backed_off == 1);
+  CHECK(s.paused_remaining_ns > 0);
+  CHECK(s.congested_remaining_ns > 0);
+  s = b.stats(3 * kMs + 2'000 * kMs);
+  CHECK(s.paused_remaining_ns == 0);
+  CHECK(s.congested_remaining_ns == 0);
 }
 
 TEST_CASE("LinkBudget: 同一 (now, rtt) 样本去重") {

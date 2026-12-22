@@ -77,6 +77,12 @@ ARGS=()
 if [[ -n "$(get STATS_MS)" ]]; then ARGS+=(--stats-ms "$(get STATS_MS)"); fi
 if [[ -n "$(get IDLE_MS)" ]]; then ARGS+=(--idle-ms "$(get IDLE_MS)"); fi
 if [[ -n "$(get FLOW_TTL_MS)" ]]; then ARGS+=(--flow-ttl-ms "$(get FLOW_TTL_MS)"); fi
+# TCP 流代理 (两端都开; 服务端还需 RELAY=1). TCP_FORWARD_N 只在客户端出现,
+# 它隐含客户端 --tcp, 但服务端仍必须显式 TCP=1 才会在握手里接受 TCP 能力.
+if on TCP; then ARGS+=(--tcp); fi
+if [[ -n "$(get TCP_MAX_STREAMS)" ]]; then ARGS+=(--tcp-max-streams "$(get TCP_MAX_STREAMS)"); fi
+if [[ -n "$(get TCP_IDLE_MS)" ]]; then ARGS+=(--tcp-idle-ms "$(get TCP_IDLE_MS)"); fi
+if [[ -n "$(get TCP_RATE_KBPS)" ]]; then ARGS+=(--tcp-rate-kbps "$(get TCP_RATE_KBPS)"); fi
 
 if [[ "$ROLE" == server ]]; then
   CMD=tunnel-server
@@ -115,6 +121,11 @@ else
   for key in "${!CFG[@]}"; do
     [[ "$key" =~ ^UDP_FORWARD_[0-9]+$ ]] || continue
     ARGS+=(--udp-forward "${CFG[$key]}")
+  done
+  # 静态 TCP 映射: 写法与 UDP_FORWARD_N 相同, 每条一个本地 listener.
+  for key in "${!CFG[@]}"; do
+    [[ "$key" =~ ^TCP_FORWARD_[0-9]+$ ]] || continue
+    ARGS+=(--tcp-forward "${CFG[$key]}")
   done
 fi
 

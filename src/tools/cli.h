@@ -134,6 +134,12 @@ struct TunnelArgs {
   // 每条映射自带本地监听地址, 可以一条给本机, 一条给局域网.
   std::vector<ga::net::UdpForwardSpec> udp_forwards;
 
+  // 客户端: 静态 TCP 端口映射 (可重复), 格式与 --udp-forward 相同. 每条映射
+  // 一个本地 TCP 监听 socket, accept 到的连接交给 TcpStreamManager 当一条
+  // 普通流 (流帧走记录层, 不经过 FEC); 服务端需 --relay --tcp, 客户端
+  // 自动隐含 --tcp. 不经过 SOCKS5 握手, 因此不往应用连接写任何 SOCKS5 应答.
+  std::vector<ga::net::TcpForwardSpec> tcp_forwards;
+
   // --shard-max 是否被显式指定. 中继模式要按 datagram 尺寸重设默认值,
   // 但不能覆盖用户自己填的那个数 — 那会让"我明明写了 900"变成一句谎话.
   bool shard_max_set = false;

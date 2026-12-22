@@ -1,6 +1,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cerrno>
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -8,6 +10,7 @@
 #include <vector>
 
 #include "doctest.h"
+#include "proxy/socks5.h"
 #include "proxy/tcp_stream.h"
 #include "wire/link_budget.h"
 
@@ -240,3 +243,79 @@ TEST_CASE("TcpStreamManager: 低速率与低 RTT 时窗口守住下限") {
   CHECK(mgr.current_window_bytes() == 16 * 1024);
 }
 
+
+TEST_CASE("TcpStreamManager: static forward does not write SOCKS replies") {
+  int sv[2] = {-1, -1};
+  REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+
+  TcpStreamManager::Config cfg;
+  cfg.server = false;
+  std::vector<std::vector<std::uint8_t>> sent;
+  auto sender = [&](std::span<const std::uint8_t> frame) {
+    sent.emplace_back(frame.begin(), frame.end());
+    return true;
+  };
+  TcpStreamManager mgr(cfg, sender);
+  mgr.link_up(0);
+  mgr.on_local_forward(sv[0], socks_target(), 0);
+  CHECK(mgr.stats().accepted_connects == 1);
+
+  ga::proxy::tcp::Frame open;
+  REQUIRE_FALSE(sent.empty());
+  REQUIRE(ga::proxy::tcp::decode_frame(sent.back(), &open));
+  CHECK(open.type == ga::proxy::tcp::kFrameOpen);
+  CHECK(open.stream_id == 1);
+  CHECK(open.target == socks_target());
+
+  ga::proxy::tcp::Frame ok;
+  ok.type = ga::proxy::tcp::kFrameOpenOk;
+  ok.stream_id = 1;
+  std::vector<std::uint8_t> wire;
+  REQUIRE(ga::proxy::tcp::encode_frame(ok, &wire));
+  mgr.on_frame(wire, 0);
+
+  // 成功打开也不能往应用连接塞 10 字节 SOCKS 应答.
+  std::uint8_t probe = 0;
+  CHECK(::recv(sv[1], &probe, 1, MSG_DONTWAIT) < 0);
+  const int rerr = errno;
+  const bool again = rerr == EAGAIN || rerr == EWOULDBLOCK;
+  CHECK(again);
+
+  // 正常数据往返仍走同一条流帧路径.
+  const std::vector<std::uint8_t> payload = {'h', 'e', 'l', 'l', 'o'};
+  REQUIRE(::send(sv[1], payload.data(), payload.size(), 0) ==
+          static_cast<ssize_t>(payload.size()));
+  mgr.poll(1 * kMs);
+  bool saw_data = false;
+  for (const auto& raw : sent) {
+    ga::proxy::tcp::Frame f;
+    if (ga::proxy::tcp::decode_frame(raw, &f) &&
+        f.type == ga::proxy::tcp::kFrameData) {
+      CHECK(f.stream_id == 1);
+      CHECK(std::vector<std::uint8_t>(f.payload.begin(), f.payload.end()) ==
+            payload);
+      saw_data = true;
+    }
+  }
+  CHECK(saw_data);
+
+  // 服务端拒绝目标: 关闭本地 fd 即可, 同样不能写 SOCKS 失败应答.
+  int bad[2] = {-1, -1};
+  REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, bad) == 0);
+  mgr.on_local_forward(bad[0], socks_target(), 2 * kMs);
+  REQUIRE(sent.size() >= 2);
+  ga::proxy::tcp::Frame open2;
+  REQUIRE(ga::proxy::tcp::decode_frame(sent.back(), &open2));
+  CHECK(open2.type == ga::proxy::tcp::kFrameOpen);
+  ga::proxy::tcp::Frame err;
+  err.type = ga::proxy::tcp::kFrameOpenErr;
+  err.stream_id = open2.stream_id;
+  err.rep = ga::proxy::kRepConnectionRefused;
+  REQUIRE(ga::proxy::tcp::encode_frame(err, &wire));
+  mgr.on_frame(wire, 3 * kMs);
+  std::uint8_t buf[16] = {};
+  CHECK(::recv(bad[1], buf, sizeof(buf), 0) == 0);
+
+  ::close(sv[1]);
+  ::close(bad[1]);
+}

@@ -107,6 +107,12 @@ class TcpStreamManager {
   void on_local_connect(int fd, std::span<const std::uint8_t> target,
                         std::int64_t now_ns);
 
+  // 客户端: 接管静态 TCP 映射 (--tcp-forward) accept 到的本地 fd. 与
+  // on_local_connect 同一条流路径, 但本地应用不是 SOCKS5 客户端 — 成功/失败
+  // 都不向 fd 写任何应答字节, 失败直接关闭连接.
+  void on_local_forward(int fd, std::span<const std::uint8_t> target,
+                        std::int64_t now_ns);
+
   // 收到一条已认证的记录层流帧 (明文).
   void on_frame(std::span<const std::uint8_t> plain, std::int64_t now_ns);
 
@@ -137,6 +143,10 @@ class TcpStreamManager {
     std::uint32_t id = 0;
     State state = State::kOpening;
     bool local_opened = false;  // 客户端发起的流
+    // 本地 fd 是 SOCKS5 控制连接移交来的: 打开/失败要回 10 字节 SOCKS
+    // 应答. 静态 TCP 映射为 false, 往应用连接写应答等于往应用数据流里掺
+    // 协议字节.
+    bool socks5_reply = false;
     int fd = -1;
     std::vector<std::uint8_t> target;
     std::uint64_t last_data_ns = 0;
@@ -171,6 +181,8 @@ class TcpStreamManager {
   bool ensure_capacity(std::int64_t now_ns);
   void send_rst_and_close(Stream* s, std::uint8_t code, bool count_sent);
   void close_fd(Stream* s);
+  void adopt_local(int fd, std::span<const std::uint8_t> target,
+                   std::int64_t now_ns, bool socks5_reply);
   void fail_client_open(Stream* s, std::uint8_t rep, std::int64_t now_ns,
                         bool timeout);
   void fail_server_connect(Stream* s, int err, std::int64_t now_ns,

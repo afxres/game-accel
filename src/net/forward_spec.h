@@ -11,23 +11,34 @@
 
 namespace ga::net {
 
-// 一条静态 UDP 端口映射: 本地监听地址 + 本地端口 -> 固定远端目标.
+// 一条静态固定端口映射: 本地监听地址 + 本地端口 -> 固定远端目标.
+// UDP (`--udp-forward`) 与 TCP (`--tcp-forward`) 共用这一份形态与解析规则:
+// 两条入口只是承载协议不同, "本地哪条地址哪个端口 -> 哪个 IPv4:端口" 是
+// 同一件事, 分开各写一遍只会让两边对畸形参数的判定慢慢漂开.
 //
 // 本地地址是每条映射自己的: 同一台机器上可以一条绑回环给本机游戏, 另一条
 // 绑局域网地址给主机/掌机, 互不影响. 只接受 IPv4 字面量, 边界和 parse_addr
-// 一致: 目标地址会原样进隧道的信封, 由出口侧投递, 这里不做域名解析. 解析
-// 单独做成纯函数, 是为了能单测 — 参数错的形态 (少个 =, 端口 0, 主机为空)
-// 在运行时不会留下任何证据.
-struct UdpForwardSpec {
+// 一致: 目标地址会原样进隧道的信封 (TCP 则作为 OPEN 目标信封), 由出口侧
+// 投递, 这里不做域名解析. 解析单独做成纯函数, 是为了能单测 — 参数错的形态
+// (少个 =, 端口 0, 主机为空) 在运行时不会留下任何证据.
+struct ForwardSpec {
   std::string bind = "127.0.0.1";  // 本地监听地址, "a.b.c.d"
   std::uint16_t local_port = 0;
   std::string target;  // "a.b.c.d:port", 原样保存, 绑定阶段再转 sockaddr
 };
 
+using UdpForwardSpec = ForwardSpec;
+using TcpForwardSpec = ForwardSpec;
+
+// 客户端最多配多少条静态 TCP 映射. 每条映射一个常驻监听 fd; 16 与 UDP
+// 静态映射的条数上限同量级 (够用且把 fd/poll 集合/配置行数钉在可读范围).
+// TCP 映射条数不参与线上协议 (每条连接各自拿流 ID), 这是本地资源上限.
+inline constexpr std::size_t kMaxTcpForwards = 16;
+
 // 解析 "[本地 IPv4:]本地端口=IPv4:端口". 省略本地地址即 127.0.0.1.
 // 两端端口都必须在 1..65535, 主机必须是 IPv4 字面量, 且不接受端口后的多余
 // 字符 (parse_addr 用 strtol, 会吞掉尾巴).
-inline bool parse_udp_forward_spec(std::string_view spec, UdpForwardSpec* out) {
+inline bool parse_forward_spec(std::string_view spec, ForwardSpec* out) {
   if (out == nullptr) {
     return false;
   }
@@ -87,6 +98,16 @@ inline bool parse_udp_forward_spec(std::string_view spec, UdpForwardSpec* out) {
   out->local_port = static_cast<std::uint16_t>(local);
   out->target = target;
   return true;
+}
+
+// 两个协议各留一个名字: 调用点写清入口类型, 出错文案也能直接说
+// `--udp-forward` 或 `--tcp-forward`.
+inline bool parse_udp_forward_spec(std::string_view spec, UdpForwardSpec* out) {
+  return parse_forward_spec(spec, out);
+}
+
+inline bool parse_tcp_forward_spec(std::string_view spec, TcpForwardSpec* out) {
+  return parse_forward_spec(spec, out);
 }
 
 }  // namespace ga::net

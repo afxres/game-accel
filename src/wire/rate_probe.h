@@ -92,6 +92,11 @@ class RateProbe {
   std::int64_t paused_until_ns() const { return stream_paused_until_ns_; }
   double rate_bps() const { return rate_bps_; }
   const RateProbeStats& stats() const { return stats_; }
+  // 当前 RTT 越线阈值 (ns); 还没有 RTT 样本时为 0. 面板只看不改状态.
+  std::int64_t rtt_threshold_ns() const {
+    return configured_ && have_rtt_ ? threshold_ns(rtt_base_ns_) : 0;
+  }
+  std::int64_t congested_until_ns() const { return congested_until_ns_; }
 
  private:
   void backoff(std::int64_t now_ns);

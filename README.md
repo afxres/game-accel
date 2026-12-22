@@ -1,6 +1,6 @@
 # Game Accel
 
-Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-Poly1305), 两条线缆 (UDP / fakeTCP), 单端口, UDP 游戏流量为主; `--tcp` 可选在 fakeTCP 隧道上承载最低限度 SOCKS5 TCP CONNECT (不保证吞吐/延迟).
+Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-Poly1305), 两条线缆 (UDP / fakeTCP), 单端口, UDP 游戏流量为主; `--tcp` 可选在 fakeTCP 隧道上承载最低限度 SOCKS5 TCP CONNECT 与固定 TCP 端口映射 `--tcp-forward` (不保证吞吐/延迟).
 
 | 文档 | 读它的时候 |
 |---|---|
@@ -44,6 +44,7 @@ ctest --test-dir build --output-on-failure
 | `ga tunnel-client --peer <host:port> --psk-file <p> [--fec] [--fec-k n] [--fec-m max] [--fec-target pct] [--crit-gap-ms ms] [--critical] [--sim-loss p] [--rekey-ms ms] [--business-idle-ms ms] [--cable udp\|faketcp]` | ✅ faketcp | 握手 + 发探测包, 报 RTT; `--peer` 支持域名, 每次重连都重新解析; `--fec` 走块层且**块层参数由客户端决定**, `--fec-m` 是最大校验片数 (实际 m 从 0 起随丢包自适应), `--fec-target` 是目标残损失效率 (默认 0.8%), `--crit-gap-ms` 是关键类相邻校验片的发送间隔 (默认 1ms, 0 = 一起发), `--critical` 把探测包标成关键类; `--rekey-ms` 每 N ms 无缝换一代会话 (默认 600000, 0 关闭, 非 0 时 ≥1000); `--business-idle-ms` (默认 1800000, 0 关闭) 业务空闲到点后结束会话, 本地监听端口不动, 等本地流量到来再按需重连 |
 | `ga tunnel-client ... --socks5 [<bind>:]<port> [--tcp] [--tcp-max-streams n] [--tcp-idle-ms ms] [--tcp-rate-kbps n] [--probe-max-kbps n]` | ✅ | 本地 SOCKS5 代理, 一个端口同时处理 UDP ASSOCIATE 和 (开了 `--tcp` 时的) TCP CONNECT: UDP datagram 经隧道到出口; CONNECT 由客户端本地流表转成记录层流帧 (动态窗口/累计 ACK+SACK 选择重传/延迟 ACK, 不经过 FEC), 服务端连目标 TCP; relay 固定绑同端口的 UDP, 省略 bind 即 `127.0.0.1`, 写 `0.0.0.0:<port>` 时 BND 回控制连接的本端地址 (局域网设备可用). 每会话流上限默认 64, 空闲阈值默认 20 分钟. TCP 发送速率默认自动 (`--tcp-rate-kbps 0`): 与 UDP stream 共用一份 `LinkBudget` 速率探测 (4 Mbps 起, 探测地板 256 kbps, TCP 预算地板 64 kbps, 探测上限默认 200 Mbps, 可用 `--probe-max-kbps` 调整, 0 = 不设上限, 两端需同值); 探测速率的 90% 为发送总预算, UDP stream 最多占 70%, TCP 用剩余部分, 丢包按 0.9/0.75/0.5 温和折扣; 窗口随共享预算与 ACK 实测的数据面 RTT 动态缩放. 显式给 `--tcp-rate-kbps` 时作为硬上限. |
 | `ga tunnel-client ... --udp-forward [<bind>:]<port>=<ipv4>:<port>` | ✅ | 静态 UDP 端口映射 (可重复, 最多 16 条; 静态流总数也以 16 为硬上限): 本地裸 datagram 经隧道到固定目标, 回程剥掉信封; 每条可绑不同本地地址, 省略 bind 即 `127.0.0.1`; 非 SOCKS5 设备用, 服务端需 `--relay` |
+| `ga tunnel-client ... --tcp-forward [<bind>:]<port>=<ipv4>:<port>` | ✅ | 静态 TCP 端口映射 (可重复, 最多 16 条, 格式同 `--udp-forward`, 隐含客户端 `--tcp`): 每条映射一个本地 TCP 监听, accept 到的每个连接复用一条 TCP 流帧 (`OPEN/DATA/ACK/FIN/RST`, 不经过 FEC) 到固定目标; 不经过 SOCKS5, 因此不向应用连接写 SOCKS 应答; 服务端需 `--relay --tcp`, 每会话并发仍受 `--tcp-max-streams` 与 `--tcp-idle-ms` 约束, 空闲后按需重连 |
 | `ga udp-echo --listen/--peer` | | socket 冒烟测试 (早期命令, 仍保留) |
 | `ga raw-listen --port <n> [--peer-port n]` | ✅ | 打印收到的伪 TCP 段 (BPF 只放行本端口) |
 | `ga raw-probe --peer <ip:port> [--payload s] [--corrupt-checksum]` | ✅ | 发一个伪 TCP 段并打印回包 |
@@ -126,7 +127,24 @@ IP 包字节 (重启清零).
 (与直通同形), 丢包升上来才逐级加, 是否动过看 `mchg`. `rxm` 是**对端**在本方向实际发的
 校验片数, 与 `red` / `crit m` (本端上行) 合起来才是"每方向 m".
 
-### 本地入口 `[socks5]` / `[forward]`
+### 共享预算 `[link]`
+
+开了 FEC 整形或 `--tcp` 时, `stats-ms` 周期额外打一行, 报告这条路径的共享 `LinkBudget` 快照.
+直通模式 (没有整形器与 TCP 消费方) 不打.
+
+| 字段 | 含义 | 字段 | 含义 |
+|---|---|---|---|
+| `rate` | 全局探测速率 R (kbps) | `bo` | 探测环乘性退让次数 |
+| `rtt` | RTT 基线/最近样本 (ms, `-` 为尚无样本) | `thr` | 当前 RTT 越线阈值 (ms) |
+| `udp_cap` | UDP stream 速率上限 0.70R (kbps) | `udp_tx` | 最近 UDP stream 发送速率 EWMA (kbps) |
+| `tcp` | TCP 当前预算 (kbps, 含共享分配与丢包折扣) | `loss` | 最近丢包样本 (无则 `-`) |
+| `paused` | 距解除暂停剩余 (ms) | `cong` | 距拥塞保持结束剩余 (ms) |
+
+`[tcp]` 的 `g` 与这里 `rate` 是同一份探测速率, `[FEC]` 的 `pace` 是它的 Mbps 显示.
+`[tcp]` 的 `rate` 是 TCP 实际预算, `[link]` 的 `tcp` 是同一口径, 加上 `udp_cap`/`udp_tx`
+就能看出预算为什么是这个数.
+
+### 本地入口 `[socks5]` / `[forward]` / `[tcp-forward]`
 
 | 缩写 | 含义 | 缩写 | 含义 |
 |---|---|---|---|
@@ -135,10 +153,12 @@ IP 包字节 (重启清零).
 | `noflow` | 无流 | `nores` | 解析失败 |
 | `over` | 超出静态流上限被丢的本地源 | `outer` | 外层头解不开 |
 | `pad` | 控制帧填充字节 | `expired` | 空闲超时回收的流 |
+| `accepted` | 静态 TCP 映射 accept 到的本地连接数 | `acceptfail` | accept 真错误次数 |
 
-`bad` / `trunc` 在入口行也出现, `dlv` 在块层行也出现, 含义不变. `[rekey]` 行的
-`init` / `promoted` / `failed` (服务端) 与 `started` / `promoted` / `fallback`
-(客户端) 是次数, 不是缩写.
+`bad` / `trunc` 在入口行也出现, `dlv` 在块层行也出现, 含义不变. `[tcp-forward]` 只报
+监听入口 (`maps` / `accepted` / `acceptfail`), 每条连接的 open/fail/full/idle 与流量都记在同一条
+`[tcp]` 面板里. `[rekey]` 行的 `init` / `promoted` / `failed` (服务端) 与 `started` /
+`promoted` / `fallback` (客户端) 是次数, 不是缩写.
 
 ### TCP 代理 `[tcp]`
 
@@ -153,7 +173,7 @@ IP 包字节 (重启清零).
 | `bad` | 畸形/非法状态流帧 | `txsfail` | 发送回调失败 |
 | `fderr` | 本地/出口 socket 读写失败 | `thr` | 有可读数据但令牌不足的等待次数 |
 | `rate` | 当前生效的 TCP 速率预算 (kbps, 含共享分配与丢包折扣) | `bo` | 探测环乘性退让次数 |
-| `g` | 全局探测速率 (kbps) | `win` | 当前每流发送窗口 (字节) |
+| `g` | 全局探测速率 (kbps, 与 `[link]` 的 `rate` 同源) | `win` | 当前每流发送窗口 (字节) |
 | `fast` | 快速重传次数 | `wlim` | 窗口满/排队导致的限流次数 |
 
 `idle` 只算"连续没有业务数据"的流: 显式关闭, ACK, 控制帧不刷新计时; 超过
@@ -348,6 +368,8 @@ capabilities, `ExecStart=run.sh` + `ExecStopPost=teardown.sh`), 差别只有三�
 ```
 src/main.cpp                 子命令入口 (version / selftest / keygen / tunnel-* / udp-echo / socks-probe / raw-* / tcp-* / stats-sim)
 src/net/udp_socket.*         非阻塞 UDP 封装 (喂字节/吐字节, 不带协议状态)
+src/net/tcp_listener.*       非阻塞 TCP 监听/accept 封装 (只持 fd, 供 --tcp-forward 用)
+src/net/forward_spec.h       静态 UDP/TCP 端口映射 spec 解析 (同一语法)
 src/net/cable.*              线缆抽象: UdpCable (透传)/ FakeTcpCable (握手封装在 open 内, 收侧自行交付)
 src/metrics/loss_monitor.*   观测层: 四个丢包率, 游程聚集度, 倍率控制环 (不依赖网络对象)
 src/crypto/keys.*            EVP 原语封装: HKDF-SHA256, ChaCha20-Poly1305, X25519, PSK 编解码
@@ -366,7 +388,7 @@ src/tools/fec_tools.*        FEC 自检 + `ga fec-sim` 离线验证台
 src/tools/cli.*              隧道两端的参数表: 解析、角色过滤 (client/server) 与 `--help` 同源
 src/proxy/socks5.*           SOCKS5 控制状态机 (UDP ASSOCIATE + CONNECT 移交) + 隧道载荷信封
 src/proxy/tcp_protocol.*     TCP 流代理帧编解码与收发窗口/乱序/FIN 纯状态机
-src/proxy/tcp_stream.*       TCP 流表: SOCKS CONNECT / 出口目标桥接, 流上限/空闲回收/令牌桶
+src/proxy/tcp_stream.*       TCP 流表: SOCKS CONNECT / 静态 TCP 映射 / 出口目标桥接, 流上限/空闲回收/令牌桶
 src/carrier/tcp_header.*     fakeTCP 的 IPv4+TCP 头构造/解析, seq 回绕算术, ISN, 窗口缩放, SYN 选项
 src/carrier/tcp_state.*      最小 TCP 状态机 (三次握手 + seq/ack 推进; 无重传, 无流控)
 src/carrier/raw_tcp_socket.* raw socket + BPF 过滤 + GRO 拆包

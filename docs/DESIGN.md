@@ -373,6 +373,45 @@ worker 本来就没有旧流), 恢复后的第一个包会分配新的流 ID.
 自己实现 ASSOCIATE); 服务端反向端口映射 (会话由客户端发起, 多 worker 下"公网端口归哪个客户端"
 没有答案, 见 `ISSUES.md`).
 
+### 固定 TCP 端口映射复用流帧, 不新增线上格式
+`--tcp-forward [bind:]local=ipv4:port` 与 `--udp-forward` 共用 `forward_spec` 解析, 但承载路径
+完全不同: 每条映射在客户端绑一个本地 TCP 监听, accept 到的**每个连接**都交给现有
+`TcpStreamManager` 当一条新流 (单调 `stream_id`), 用固定目标的 `ATYP=1|addr|port` 信封作为
+`OPEN` 目标; 后续 `DATA/ACK/FIN/RST` 就是 `--tcp` 已有那条记录层流帧路径, 服务端由同一份
+`TcpStreamManager` 连目标. 线上没有新帧类型、没有新信封、没有服务端新参数: 服务端只需已有的
+`--relay --tcp`, 客户端 `--tcp-forward` 隐含 `--tcp` 并在握手选项里请求 TCP 能力 (服务端没开
+`--tcp` 时仍由握手显式拒绝, 不回退成静默不通). 这样 HTTP/游戏登录这类只给固定端口的 TCP
+客户端不必先实现 SOCKS5 也能接入; 代价和 SOCKS5 CONNECT 一样是"能用不保证线速", 受同一份
+共享预算/窗口/重传与空闲回收约束.
+
+**为什么不带 `kFlowIdPinned`**: UDP 静态映射的 `flow_id` 是"本地源地址"的长寿身份, 需要
+pinned 位防 LRU 把它换掉; TCP 每条连接本来就是独立流, 结束即销毁, 建连/断开状态机已经负责
+显式 `OPEN`/`FIN`/`RST` 与空闲回收. 所以流表上限仍是 `--tcp-max-streams` (默认 64), 静态
+TCP 映射的条数上限 (16) 只是本地 listener/fd 数量约束, 不进入协议. 多条映射共享同一流表与
+`--tcp-idle-ms`: 表满时没有空闲候选就拒绝新连接 (应用看到连接被关闭), 不静默挤掉活跃流.
+
+**为什么不写 SOCKS5 应答**: `TcpStreamManager` 原本只服务 SOCKS5 CONNECT, 打开成功/失败都往
+本地 fd 写 10 字节应答. 静态映射的应用连接不是 SOCKS5 客户端, 成功时写应答等于把它掺进应用
+协议数据流, 失败时写应答也无意义. `on_local_forward` 与 `on_local_connect` 共用 `adopt_local`
+路径, 只多一个 `socks5_reply` 位: 静态映射在成功时不写应答, 失败/超时/表满/RST 时直接关闭本地
+fd. 单测钉住"成功打开后 socketpair 读到 EAGAIN 而不是 10 字节, OPEN_ERR 后读到 EOF".
+
+**监听与按需重连**: listener 端口从启动留到进程退出 (像 SOCKS5 控制端口一样原地不动), 但
+只在业务空闲触发重连后的 `wait_for_local_request` 里参与 poll; 发现可读即认为有本地流量并开始
+握手, 不在等待阶段 accept — 握手失败时连接仍留在内核 listen backlog 里, 等会话真的
+`forwarding_ready` 后主循环再 accept 并 `OPEN`, 不会被一次失败的握手带走. `--tcp-forward` 只
+有监听口时 `local_ingress` 为真, 不会退化成探针模式; 业务闲时断开后首个连接同样按需重连.
+监听冲突规则与 UDP 一致但端口空间独立: TCP 映射之间、以及与 `--socks5` 的同一个 TCP 控制
+监听, 同端口且同地址或任一方通配即拒绝; 与 UDP 映射同端口不冲突 (两个协议栈互不影响).
+
+**记账**: `[tcp-forward] maps/accepted/acceptfail` 只报监听入口的账; 连接级结果
+(open/fail/full/idle) 与流量都仍在 `[tcp]` 面板, 失败时先看哪张表一目了然:
+监听绑不上/accept 失败看 `[tcp-forward]`, 目标拒绝/表满/超时看 `[tcp]` 的 `fail/full/connfail`.
+`scripts/regress-tcp-forward.sh` 钉住功能与按需重连 (含端口冲突启动失败),
+`scripts/stress-tcp-forward.sh` 在同样 netns bridge 上跑 churn/abuse/loss10/loss20/reconnect:
+每轮两端流表归零, `[tcp-forward] accepted` 与 `[tcp]` 的 open/fail/full 对账,
+fd/RSS 不增长; 压测目标是静态映射入口本身, 与 SOCKS5 路径的 `stress-tcp-proxy.sh` 互补.
+
 ### 流表用 LRU 64, 不按时间过期
 挂机, 过场动画几分钟不出包是正常的. 按时间回收会在"复活"那一刻把包送进一个已经不存在的流,
 症状是"游戏卡住但面板一切正常". 被挤掉的流再收到回包记 `noflow` 并**丢弃** —
@@ -427,7 +466,10 @@ fd; 表满时优先回收已超空闲阈值的流, 没有候选就拒绝新流. 
 的 90% 是发送总预算, UDP stream 最多占 70% R, TCP 预算为 `max(64 kbps, 0.90R - 最近
 UDP stream 实际用量)` 再按丢包样本温和折扣 (>=3% / >=8% / >=15% 分别 x0.90 / 0.75 /
 0.50), 不再把速率按档位打到地板. 显式 `--tcp-rate-kbps N` 是 TCP 的硬上限,
-`--probe-max-kbps` 是探测速率本身的封顶 (两端共享的全局预算).
+`--probe-max-kbps` 是探测速率本身的封顶 (两端共享的全局预算). 探测与预算状态归自己的
+面板行: 有整形器或 TCP 消费方时每周期打 `[link]` (`rate`/`bo`/`rtt`/`thr`/`udp_cap`/
+`udp_tx`/`tcp`/`loss`/`paused`/`cong`), 快照由 `LinkBudget::stats()` 统一产出, 不在
+`CABLE` 行里混入估计值, 也不让 `[tcp]`/`[FEC]` 两处各自猜一份.
 
 **窗口、RTT 与重传**: TCP 每流窗口 = TCP 预算速率 x 2 x (srtt + min(4*rttvar, srtt)),
 夹在 `[16 KiB, 2 MiB]`, 会话内活跃流平分 `max_total_window_bytes` (8 MiB); 接收端按

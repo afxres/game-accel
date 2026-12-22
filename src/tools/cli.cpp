@@ -309,6 +309,22 @@ bool apply_udp_forward(TunnelArgs* a, const char* v, std::string* e) {
   return true;
 }
 
+bool apply_tcp_forward(TunnelArgs* a, const char* v, std::string* e) {
+  ga::net::TcpForwardSpec spec;
+  if (!ga::net::parse_tcp_forward_spec(v, &spec)) {
+    *e = std::string(
+             "--tcp-forward must be [bind:]<local-port>=<ipv4>:<port>, got ") +
+         v;
+    return false;
+  }
+  a->tcp_forwards.push_back(std::move(spec));
+  // TCP 流帧只在两端都协商了 --tcp 时存在. 客户端给出固定 TCP 映射就等于
+  // 要求这条路径, 再让用户手写一个 --tcp 只是多一处会漏的重复配置; 服务端
+  // 仍需显式 --tcp --relay, 否则握手会明确拒绝.
+  a->tcp = true;
+  return true;
+}
+
 const OptDef kOptions[] = {
     {"--listen", "<port>", "监听端口; 服务端必需, 客户端作本地源端口",
      [](const TunnelArgs& a) { return std::to_string(a.listen_port); },
@@ -399,7 +415,8 @@ const OptDef kOptions[] = {
      "客户端本地 SOCKS5 监听; UDP relay 绑同端口, --tcp 时同端口也接 CONNECT",
      nullptr, apply_socks5, OptScope::kClient},
     {"--tcp", nullptr,
-     "两端打开: 经 fakeTCP 隧道承载 SOCKS5 CONNECT 流 (服务端需 --relay)",
+     "两端打开: 经 fakeTCP 隧道承载 TCP 流 (SOCKS5 CONNECT / --tcp-forward; "
+     "服务端需 --relay)",
      nullptr, apply_tcp, OptScope::kBoth},
     {"--tcp-max-streams", "<n>", "每会话并发 TCP 流上限 1..1024",
      [](const TunnelArgs& a) { return std::to_string(a.tcp_max_streams); },
@@ -418,6 +435,9 @@ const OptDef kOptions[] = {
      apply_probe_max, OptScope::kBoth},
     {"--udp-forward", "<spec>", "静态 UDP 映射 [bind:]local=ipv4:port, 可重复",
      nullptr, apply_udp_forward, OptScope::kClient},
+    {"--tcp-forward", "<spec>",
+     "静态 TCP 映射 [bind:]local=ipv4:port, 可重复, 隐含 --tcp", nullptr,
+     apply_tcp_forward, OptScope::kClient},
 };
 
 const OptDef* find_option(const char* name) {
@@ -550,7 +570,7 @@ bool validate_tunnel_args(const TunnelArgs& args, std::string* err) {
   // SOCKS5 或静态映射模式不发探测包 (它们转发别人给的包), --count
   // 在那里没有意义.
   if (args.socks5_port == 0 && args.udp_forwards.empty() &&
-      (args.count < 1 || args.count > 4096)) {
+      args.tcp_forwards.empty() && (args.count < 1 || args.count > 4096)) {
     *err = "--count must be in 1..4096";
     return false;
   }
@@ -581,6 +601,13 @@ bool validate_tunnel_args(const TunnelArgs& args, std::string* err) {
     std::snprintf(buf, sizeof(buf),
                   "--udp-forward can be repeated at most %zu times",
                   ga::net::kMaxPinnedFlows);
+    *err = buf;
+    return false;
+  }
+  if (args.tcp_forwards.size() > ga::net::kMaxTcpForwards) {
+    std::snprintf(buf, sizeof(buf),
+                  "--tcp-forward can be repeated at most %zu times",
+                  ga::net::kMaxTcpForwards);
     *err = buf;
     return false;
   }
@@ -632,6 +659,58 @@ bool validate_tunnel_args(const TunnelArgs& args, std::string* err) {
           f4->sin_addr.s_addr == INADDR_ANY) {
         std::snprintf(buf, sizeof(buf),
                       "--socks5 %s:%u conflicts with --udp-forward %s:%u",
+                      args.socks5_bind.c_str(),
+                      static_cast<unsigned>(args.socks5_port), f.bind.c_str(),
+                      static_cast<unsigned>(f.local_port));
+        *err = buf;
+        return false;
+      }
+    }
+  }
+  // TCP 固定映射的监听 socket 与 UDP 是两套端口空间, 不与 UDP 映射/relay
+  // 冲突; 会撞的是它们彼此, 以及 --socks5 的同一个 TCP 控制监听. 判据与
+  // UDP 侧一致: 同端口且同一地址或任一方通配.
+  for (std::size_t i = 0; i < args.tcp_forwards.size(); ++i) {
+    sockaddr_storage bi{};
+    ga::net::parse_addr(args.tcp_forwards[i].bind, 0, &bi);
+    const auto* a = reinterpret_cast<const sockaddr_in*>(&bi);
+    for (std::size_t j = 0; j < i; ++j) {
+      if (args.tcp_forwards[i].local_port != args.tcp_forwards[j].local_port) {
+        continue;
+      }
+      sockaddr_storage bj{};
+      ga::net::parse_addr(args.tcp_forwards[j].bind, 0, &bj);
+      const auto* b = reinterpret_cast<const sockaddr_in*>(&bj);
+      if (a->sin_addr.s_addr == b->sin_addr.s_addr ||
+          a->sin_addr.s_addr == INADDR_ANY ||
+          b->sin_addr.s_addr == INADDR_ANY) {
+        std::snprintf(buf, sizeof(buf),
+                      "--tcp-forward %s:%u conflicts with %s:%u",
+                      args.tcp_forwards[i].bind.c_str(),
+                      static_cast<unsigned>(args.tcp_forwards[i].local_port),
+                      args.tcp_forwards[j].bind.c_str(),
+                      static_cast<unsigned>(args.tcp_forwards[j].local_port));
+        *err = buf;
+        return false;
+      }
+    }
+  }
+  if (args.socks5_port != 0) {
+    sockaddr_storage bs{};
+    ga::net::parse_addr(args.socks5_bind, 0, &bs);
+    const auto* s = reinterpret_cast<const sockaddr_in*>(&bs);
+    for (const auto& f : args.tcp_forwards) {
+      if (f.local_port != args.socks5_port) {
+        continue;
+      }
+      sockaddr_storage bf{};
+      ga::net::parse_addr(f.bind, 0, &bf);
+      const auto* f4 = reinterpret_cast<const sockaddr_in*>(&bf);
+      if (s->sin_addr.s_addr == f4->sin_addr.s_addr ||
+          s->sin_addr.s_addr == INADDR_ANY ||
+          f4->sin_addr.s_addr == INADDR_ANY) {
+        std::snprintf(buf, sizeof(buf),
+                      "--socks5 %s:%u conflicts with --tcp-forward %s:%u",
                       args.socks5_bind.c_str(),
                       static_cast<unsigned>(args.socks5_port), f.bind.c_str(),
                       static_cast<unsigned>(f.local_port));

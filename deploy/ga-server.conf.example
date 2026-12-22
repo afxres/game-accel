@@ -17,6 +17,14 @@ RELAY=1
 # 只看得到信封). 这里不配 RELAY_CLASS, 配了 run.sh 会拒绝启动.
 # RELAY_BIND=0.0.0.0
 
+# ── TCP 流代理 (可选) ──────────────────────────────────────────────────────
+# 打开 --tcp (需 RELAY=1): 接受客户端 SOCKS5 CONNECT 与 --tcp-forward 的
+# TCP 流帧, 出口连真实 TCP 目标; 流帧走记录层, 不经过 FEC.
+# TCP=1
+# TCP_MAX_STREAMS=64
+# TCP_IDLE_MS=1200000
+# TCP_RATE_KBPS=0
+
 # FEC 由客户端配置, 服务端纯跟随: 是否启用块层, k/m 上限, 片长都写在握手
 # 的会话选项里, 服务端只做校验 (非法即拒绝会话) 与夹住 (超出硬上限时回显
 # 实际值). 所以这里没有 FEC= / FEC_K= / FEC_M= / FB_MS= / CRIT_GAP_MS=.
