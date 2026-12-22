@@ -27,6 +27,9 @@ inline constexpr std::uint8_t kRecordFeedback = 3;
 // 编号继续避开 4.
 inline constexpr std::uint8_t kRecordPing = 5;
 inline constexpr std::uint8_t kRecordPong = 6;
+// TCP 流代理帧. 明文是 proxy/tcp_protocol.h 的定长小帧; 直接走记录层,
+// 不经过 FEC 块层 (TCP 自己有重传, 再套一层块恢复只会增加延迟与冗余).
+inline constexpr std::uint8_t kRecordStream = 7;
 
 // 外层头 (记录帧与片共用):
 // seed[8] | masked[12]

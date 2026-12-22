@@ -228,6 +228,16 @@ bool envelope_addr_to_sockaddr(std::uint8_t atyp,
   return false;  // 域名由出口解析, 不在这里变成地址
 }
 
+bool send_socks5_reply(int fd, std::uint8_t rep) {
+  if (fd < 0) {
+    return false;
+  }
+  const std::uint8_t r[10] = {
+      kSocksVersion, rep, 0x00, kAtypIpv4, 0, 0, 0, 0, 0, 0};
+  return ::send(fd, r, sizeof(r), MSG_NOSIGNAL) ==
+         static_cast<ssize_t>(sizeof(r));
+}
+
 std::string domain_of(std::span<const std::uint8_t> addr) {
   if (addr.empty()) {
     return {};
@@ -377,9 +387,21 @@ bool Socks5Server::advance(Conn* c, int* granted) {
       if (c->in.size() < 4 + alen + 2) {
         return true;
       }
+      if (cmd == kCmdConnect) {
+        if (!connect_handler_) {
+          reply_fail(c->fd, kRepCmdNotSupported);
+          return false;
+        }
+        std::vector<std::uint8_t> target(
+            c->in.begin() + 3,
+            c->in.begin() + static_cast<std::ptrdiff_t>(4 + alen + 2));
+        const int fd = c->fd;
+        c->fd = -1;  // 所有权交给回调, drop() 不能再 close 它.
+        connect_handler_(ConnectRequest{fd, std::move(target)});
+        return false;
+      }
       if (cmd != kCmdUdpAssociate) {
-        // 只做 UDP ASSOCIATE. CONNECT 要在不可靠链路上重造可靠有序流,
-        // BIND 对加速器没有用途 — 两者都明确拒绝, 而不是半吊子支持.
+        // BIND 对加速器没有用途; 未知命令明确拒绝而不是半吊子支持.
         reply_fail(c->fd, kRepCmdNotSupported);
         return false;
       }

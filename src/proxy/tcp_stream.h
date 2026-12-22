@@ -1,0 +1,236 @@
+#pragma once
+
+#include <poll.h>
+#include <sys/socket.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <span>
+#include <unordered_map>
+#include <vector>
+
+#include "proxy/tcp_protocol.h"
+#include "wire/link_budget.h"
+
+namespace ga::proxy {
+
+// SOCKS5 CONNECT 的可靠流表. 客户端与服务端共用一份实现, 角色由 Config::server
+// 区分:
+//   · 客户端: 本地 TCP fd (SOCKS CONNECT 移交进来) ↔ 流帧;
+//   · 服务端: 流帧 OPEN ↔ 出口目标 TCP fd.
+//
+// 加密与线缆发送由外部回调注入, 管理器不持有密钥也不认识 fakeTCP. 所有 socket
+// 操作非阻塞; 主循环只需把 append_pollfds 的 fd 放进 poll, 每轮调用 poll(now).
+class TcpStreamManager {
+ public:
+  struct Config {
+    bool server = false;
+    std::size_t max_streams = static_cast<std::size_t>(tcp::kDefaultMaxStreams);
+    // 连续无数据超时. 0 = 关闭. 流表满时优先回收超过该阈值的连接;
+    // 无候选则拒绝新流.
+    std::int64_t idle_timeout_ns = tcp::kDefaultIdleNs;
+    std::int64_t open_timeout_ns = tcp::kOpenTimeoutNs;
+    std::int64_t connect_timeout_ns = tcp::kConnectTimeoutNs;
+    // 显式 TCP 发送速率上限 (字节/秒). 0 = 只用共享 LinkBudget 的 TCP 预算.
+    double rate_cap_bytes_per_sec = 0.0;
+    // 共享路径速率预算. 非空时与 UDP stream 整形器共用一份估计并跨会话保留;
+    // 为空时管理器自己建一份 (单测/嵌入用法).
+    std::shared_ptr<ga::wire::LinkBudget> link_budget;
+    // 动态发送窗口: 按 TCP 预算速率 * 数据面 RTT * window_rtt_factor 计算,
+    // 夹在 [min_window_bytes, max_window_bytes], 会话内所有流合计不超过
+    // max_total_window_bytes (按活跃流数均分).
+    std::size_t min_window_bytes = 16 * 1024;
+    std::size_t max_window_bytes = 2 * 1024 * 1024;
+    std::size_t max_total_window_bytes = 8 * 1024 * 1024;
+    double window_rtt_factor = 2.0;
+    std::int64_t window_update_period_ns = 100'000'000;
+    // 令牌桶突发随速率放大: rate_bytes_per_sec * token_burst_ms, 夹在
+    // [min_token_burst_bytes, max_token_burst_bytes]. 1ms 的 poll 粒度下,
+    // 突发至少要覆盖 1ms 的额度, 否则高速率会被令牌桶切成 4KiB/ms 的小水龙头.
+    double token_burst_ms = 2.0;
+    std::size_t min_token_burst_bytes = 8 * 1024;
+    std::size_t max_token_burst_bytes = 256 * 1024;
+    // 每流每次 poll 最多读出的字节数; 避免一条大流把一轮事件循环钉死.
+    std::size_t max_read_bytes_per_poll = 128 * 1024;
+  };
+
+  struct Stats {
+    std::uint64_t accepted_connects = 0;  // 本地 CONNECT 数
+    std::uint64_t open_ok = 0;            // 目标连接成功 / 收到 OPEN_OK
+    std::uint64_t open_fail = 0;
+    std::uint64_t open_timeout = 0;
+    std::uint64_t connect_fail = 0;
+    std::uint64_t rejected_full = 0;  // 表满且没有可回收的空闲流
+    std::uint64_t idle_close = 0;     // 无数据超时回收 (含表满优先回收)
+    std::uint64_t link_down_closed = 0;
+    std::uint64_t tx_data_bytes = 0;
+    std::uint64_t rx_data_bytes = 0;
+    std::uint64_t retx_frames = 0;
+    std::uint64_t retx_bytes = 0;
+    std::uint64_t acks_sent = 0;
+    std::uint64_t reset_sent = 0;
+    std::uint64_t reset_recv = 0;
+    std::uint64_t unknown_stream = 0;
+    std::uint64_t bad_frames = 0;
+    std::uint64_t duplicate_open = 0;
+    std::uint64_t send_fail = 0;
+    std::uint64_t fd_errors = 0;
+    std::uint64_t throttle_waits = 0;
+    std::uint64_t fast_retx = 0;
+    std::uint64_t window_limited = 0;
+  };
+
+  using FrameSender = std::function<bool(std::span<const std::uint8_t>)>;
+  // 返回 true 时把目标信封解析成 sockaddr (出口侧做 DNS). 仅服务端需要.
+  using TargetResolver = std::function<bool(std::span<const std::uint8_t>,
+                                            std::int64_t, sockaddr_storage*)>;
+
+  TcpStreamManager(Config cfg, FrameSender sender,
+                   TargetResolver resolver = {});
+  ~TcpStreamManager();
+
+  TcpStreamManager(const TcpStreamManager&) = delete;
+  TcpStreamManager& operator=(const TcpStreamManager&) = delete;
+
+  void set_sender(FrameSender sender);
+  // p < 0 = 未知; 平时 0..0.5. 仅调整后续令牌桶速率.
+  void set_udp_loss(double loss);
+  // PONG 的往返样本 (与 UDP stream 的 SendPacer 同源): 驱动速率探测/退让.
+  void on_rtt_sample(std::int64_t rtt_ns, std::int64_t now_ns);
+  void link_up(std::int64_t now_ns);
+  void link_down(std::int64_t now_ns);
+
+  // 客户端: 接管 SOCKS CONNECT 的本地 TCP fd. 负责回 SOCKS 应答和关闭.
+  void on_local_connect(int fd, std::span<const std::uint8_t> target,
+                        std::int64_t now_ns);
+
+  // 收到一条已认证的记录层流帧 (明文).
+  void on_frame(std::span<const std::uint8_t> plain, std::int64_t now_ns);
+
+  void poll(std::int64_t now_ns);
+  void append_pollfds(std::vector<pollfd>* out, std::int64_t now_ns);
+  std::int64_t next_deadline_ns(std::int64_t now_ns);
+  bool has_pending_open() const;
+
+  std::size_t active_streams() const;
+  const Stats& stats() const { return stats_; }
+  // 当前生效的 TCP 发送速率 (含共享预算分配/上限/温和丢包折扣) 与全局探测
+  // 速率.
+  double effective_rate_bps() const;
+  double probed_rate_bps() const;
+  std::uint64_t rate_backoffs() const;
+  std::size_t current_window_bytes() const { return current_window_bytes_; }
+  std::shared_ptr<ga::wire::LinkBudget> link_budget() const { return budget_; }
+
+ private:
+  enum class State : std::uint8_t {
+    kOpening,     // 客户端: 已回? 等 OPEN_OK/OPEN_ERR
+    kConnecting,  // 服务端: 非阻塞 connect 目标中
+    kOpen,        // 已建立 (服务端未确认前不读目标)
+    kOpenErr,     // 服务端: 连接失败墓碑, 重发 OPEN_ERR 直到过期
+  };
+
+  struct Stream {
+    std::uint32_t id = 0;
+    State state = State::kOpening;
+    bool local_opened = false;  // 客户端发起的流
+    int fd = -1;
+    std::vector<std::uint8_t> target;
+    std::uint64_t last_data_ns = 0;
+    std::int64_t created_ns = 0;
+    std::int64_t open_retry_ns = 0;
+    std::int64_t open_deadline_ns = 0;
+    std::int64_t connect_deadline_ns = 0;
+    std::uint8_t err_rep = 0;
+    bool open_confirmed = false;  // 服务端: 已收到客户端任一帧确认 OPEN_OK
+    bool read_eof = false;
+    // 本地 socket 可读字节的下界缓存. FIONREAD 在 TCP socket 上是一整条
+    // ioctl 路径, 高包率下每帧查一次会明显吃掉 CPU. 记下上次 FIONREAD 的
+    // 值, 每次 recv 扣掉读走的字节; 对端新到的数据只会让它变多, 所以它
+    // 始终是下界, >= kMaxChunk 时可以直接当"有整帧可读", 不必再查.
+    mutable std::size_t rx_pending_hint = 0;
+    // 延迟 ACK: 每 8 个按序 DATA 或 5ms 内凑不齐时回一个. 每个小 ACK 都是
+    // 一条独立加密记录, 走一次用户态主循环; 每 2 帧回一个时 ACK 包数能到
+    // DATA 的一半, 单核吞吐先被它吃掉.
+    std::uint32_t rx_ack_pending = 0;
+    std::int64_t ack_due_ns = 0;
+    tcp::SendState send;
+    tcp::RecvState recv;
+  };
+
+  bool send_frame(const tcp::Frame& f);
+  bool send_data_frame(std::uint32_t stream_id, std::uint64_t seq,
+                       std::span<const std::uint8_t> payload);
+  bool send_open(Stream* s, std::int64_t now_ns);
+  bool send_ack(Stream* s);
+  void sweep_idle(std::int64_t now_ns);
+  bool reclaim_idle(std::int64_t now_ns);
+  bool ensure_capacity(std::int64_t now_ns);
+  void send_rst_and_close(Stream* s, std::uint8_t code, bool count_sent);
+  void close_fd(Stream* s);
+  void fail_client_open(Stream* s, std::uint8_t rep, std::int64_t now_ns,
+                        bool timeout);
+  void fail_server_connect(Stream* s, int err, std::int64_t now_ns,
+                           bool timeout);
+  void enter_open_ok(Stream* s, std::int64_t now_ns);
+  bool handle_open(const tcp::Frame& f, std::int64_t now_ns);
+  void handle_open_ok(const tcp::Frame& f, std::int64_t now_ns);
+  void handle_open_err(const tcp::Frame& f);
+  void handle_data(const tcp::Frame& f, std::int64_t now_ns);
+  void handle_ack(const tcp::Frame& f, std::int64_t now_ns);
+  void handle_fin(const tcp::Frame& f, std::int64_t now_ns);
+  void handle_rst(const tcp::Frame& f, std::int64_t now_ns);
+  bool flush_to_local(Stream* s, bool* progressed);
+  bool apply_fin_if_ready(Stream* s, bool* progressed);
+  bool read_and_send(Stream* s, std::int64_t now_ns);
+  bool stream_done(const Stream& s) const;
+  void erase_stream(std::uint32_t id);
+  void refill_tokens(std::int64_t now_ns);
+  double token_burst_bytes() const;
+  double effective_rate() const;
+  std::int64_t base_rto_ns() const;
+  void note_tcp_rtt(std::int64_t rtt_ns);
+  void refresh_rate_windows(std::int64_t now_ns);
+  void enqueue_retransmit(Stream* s, std::size_t max_count = 0);
+  void drain_retx(std::int64_t now_ns);
+  bool stream_has_pending_input(const Stream& s) const;
+  std::size_t pending_input_bytes(const Stream& s) const;
+  bool can_read_local(const Stream& s) const;
+
+  Config cfg_;
+  FrameSender sender_;
+  TargetResolver resolver_;
+  // 复用编码与解码缓冲, 避免每帧一次堆分配.
+  std::vector<std::uint8_t> wire_buf_;
+  tcp::Frame rx_frame_;
+  std::unordered_map<std::uint32_t, Stream> streams_;
+  std::uint32_t next_id_ = 1;
+  bool link_ready_ = false;
+  Stats stats_;
+
+  std::shared_ptr<ga::wire::LinkBudget> budget_;
+  bool owns_budget_ = false;
+  double tokens_ = 0.0;
+  std::int64_t last_refill_ns_ = 0;
+  bool tokens_ready_ = false;
+  std::size_t current_window_bytes_ = tcp::kSendWindow;
+  std::int64_t next_window_update_ns_ = 0;
+  // 数据面 RTT (由 ACK 覆盖的未重传段测得). 与 PING/PONG 的探活 RTT 分开:
+  // PING 可能绕开数据队列, 用它会低估实际排在路上的时间, 窗口和 RTO 都偏小.
+  std::int64_t tcp_srtt_ns_ = 0;
+  std::int64_t tcp_rttvar_ns_ = 0;
+  struct RetxItem {
+    std::uint32_t stream_id = 0;
+    std::uint64_t seq = 0;
+    bool fin = false;
+  };
+  // 重传帧走和首次发送同一个令牌桶, 否则一次 RTO/快速重传会把整窗未确认段
+  // 未经限速地倒进线缆 (实测会打爆 fakeTCP 的 sendto 并把整条流拖进重传风暴).
+  // 队列只存 (流, seq), 载荷留在 SendState::unacked 里, 发送时再取.
+  std::deque<RetxItem> retx_queue_;
+};
+
+}  // namespace ga::proxy

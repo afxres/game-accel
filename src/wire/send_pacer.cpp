@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <utility>
 
 namespace ga::wire {
@@ -10,45 +11,51 @@ namespace {
 constexpr double kTokenEps = 1e-6;
 }
 
-void SendPacer::configure(const PaceConfig& cfg, std::int64_t now_ns) {
+void SendPacer::configure(const PaceConfig& cfg, std::int64_t now_ns,
+                          std::shared_ptr<LinkBudget> budget) {
   cfg_ = cfg;
   enabled_ = true;
-  stream_frame_bytes_ = 0;
-  rate_bps_ = std::clamp(cfg_.initial_bps, cfg_.min_bps, cfg_.max_bps);
+  budget_ = std::move(budget);
+  if (budget_ == nullptr) {
+    probe_.configure(cfg_, now_ns);
+  }
   stream_tokens_ = 0.0;
   last_refill_ns_ = now_ns;
   have_refill_ = true;
-  have_rtt_ = false;
-  rtt_base_ns_ = 0;
-  rtt_last_ns_ = 0;
-  rtt_window_count_ = 0;
-  rtt_window_next_ = 0;
-  last_rtt_sample_ns_ = -1;
-  last_fb_ns_ = now_ns;
-  last_fb_sent_bytes_ = 0;
-  last_fb_dropped_ = 0;
-  loss_streak_ = 0;
-  high_streak_ = 0;
-  delivered_bps_ = 0.0;
-  have_delivered_ = false;
-  congested_until_ns_ = std::numeric_limits<std::int64_t>::min();
-  last_backoff_ns_ = std::numeric_limits<std::int64_t>::min();
-  stream_paused_until_ns_ = std::numeric_limits<std::int64_t>::min();
-  last_high_rtt_ns_ = std::numeric_limits<std::int64_t>::min();
   last_stream_send_ns_ = std::numeric_limits<std::int64_t>::min();
   stats_ = PaceStats{};
   sync_stats(now_ns);
 }
 
+double SendPacer::rate_bps() const {
+  return budget_ != nullptr ? budget_->rate_bps() : probe_.rate_bps();
+}
+
+double SendPacer::stream_rate_bps() const {
+  if (budget_ != nullptr) {
+    return budget_->udp_stream_bps();
+  }
+  return probe_.rate_bps() * cfg_.stream_share;
+}
+
+bool SendPacer::paused(std::int64_t now_ns) const {
+  return budget_ != nullptr ? budget_->paused(now_ns) : probe_.paused(now_ns);
+}
+
+std::int64_t SendPacer::paused_until_ns() const {
+  return budget_ != nullptr ? budget_->paused_until_ns()
+                            : probe_.paused_until_ns();
+}
+
 double SendPacer::burst_bytes() const {
-  const double by_rate = rate_bps_ / 8.0 * cfg_.burst_ms / 1000.0;
+  const double by_rate = rate_bps() / 8.0 * cfg_.burst_ms / 1000.0;
   const double floor = static_cast<double>(cfg_.min_burst_bytes);
   return std::max(floor, by_rate);
 }
 
 std::size_t SendPacer::queue_cap_bytes() const {
   const double secs = static_cast<double>(cfg_.max_queue_ns) / 1e9;
-  const double raw = rate_bps_ / 8.0 * secs;
+  const double raw = rate_bps() / 8.0 * secs;
   std::size_t cap = raw > 0.0 ? static_cast<std::size_t>(raw) : 0;
   cap = std::max(cap, cfg_.min_queue_bytes);
   cap = std::min(cap, cfg_.max_queue_bytes);
@@ -66,7 +73,7 @@ void SendPacer::refill(std::int64_t now_ns) {
   }
   const double dt = static_cast<double>(now_ns - last_refill_ns_) / 1e9;
   const double cap = burst_bytes();
-  const double stream_rate = rate_bps_ * cfg_.stream_share;
+  const double stream_rate = stream_rate_bps();
   stream_tokens_ = std::min(cap, stream_tokens_ + dt * stream_rate / 8.0);
   last_refill_ns_ = now_ns;
 }
@@ -82,16 +89,19 @@ void SendPacer::trim_crit() {
 }
 
 void SendPacer::sync_stats(std::int64_t now_ns) {
-  stats_.rate_bps = rate_bps_;
-  stats_.delivered_bps = delivered_bps_;
+  const RateProbeStats rp =
+      budget_ != nullptr ? budget_->probe_stats() : probe_.stats();
+  stats_.rate_bps = rate_bps();
+  stats_.delivered_bps = rp.delivered_bps;
   stats_.queued_bytes = queued_bytes_;
   if (queued_bytes_ > stats_.queued_peak_bytes) {
     stats_.queued_peak_bytes = queued_bytes_;
   }
-  stats_.have_rtt = have_rtt_;
-  if (have_rtt_) {
-    stats_.rtt_base_ms = static_cast<double>(rtt_base_ns_) / 1e6;
-    stats_.rtt_last_ms = static_cast<double>(rtt_last_ns_) / 1e6;
+  stats_.backed_off = rp.backed_off;
+  stats_.have_rtt = rp.have_rtt;
+  if (rp.have_rtt) {
+    stats_.rtt_base_ms = rp.rtt_base_ms;
+    stats_.rtt_last_ms = rp.rtt_last_ms;
   }
   (void)now_ns;
 }
@@ -107,7 +117,11 @@ void SendPacer::enqueue(OutFrame&& frame, std::int64_t now_ns) {
     crit_.push_back(std::move(frame));
     trim_crit();
   } else {
-    stream_frame_bytes_ = std::max(stream_frame_bytes_, n);
+    if (budget_ != nullptr) {
+      budget_->note_frame_bytes(n);
+    } else {
+      probe_.note_frame_bytes(n);
+    }
     // stream 单帧: 放得下才收, 不从队头挤. 整块由 enqueue_stream_batch 负责.
     if (queued_bytes_ + n > queue_cap_bytes()) {
       stats_.dropped_stream += 1;
@@ -127,12 +141,13 @@ void SendPacer::enqueue_stream_batch(std::vector<OutFrame>&& frames,
   std::size_t total = 0;
   for (const OutFrame& f : frames) {
     total += f.bytes.size();
+    probe_.note_frame_bytes(f.bytes.size());
+    if (budget_ != nullptr) {
+      budget_->note_frame_bytes(f.bytes.size());
+    }
   }
   if (total == 0) {
     return;
-  }
-  for (const OutFrame& f : frames) {
-    stream_frame_bytes_ = std::max(stream_frame_bytes_, f.bytes.size());
   }
   // 整批准入: 装不下就整批丢掉. FEC 流块缺任何一片都解不出来, 收半批只会让
   // 前面那几片白占队列和带宽.
@@ -166,7 +181,7 @@ void SendPacer::poll(std::int64_t now_ns,
       stats_.sent_frames += 1;
       continue;
     }
-    if (!stream_.empty() && now_ns >= stream_paused_until_ns_) {
+    if (!stream_.empty() && now_ns >= paused_until_ns()) {
       const std::size_t need = stream_.front().bytes.size();
       if (stream_tokens_ + kTokenEps < static_cast<double>(need)) {
         break;
@@ -179,9 +194,16 @@ void SendPacer::poll(std::int64_t now_ns,
       last_stream_send_ns_ = now_ns;
       stats_.sent_bytes += need;
       stats_.sent_frames += 1;
+      if (budget_ != nullptr) {
+        budget_->note_udp_stream_tx(need, now_ns);
+      }
       continue;
     }
     break;
+  }
+  if (budget_ != nullptr && !stream_.empty()) {
+    // stream 队列仍被令牌/暂停卡住 = 这条路径确实有积压, 允许探测抬速.
+    budget_->note_backlog(now_ns);
   }
   sync_stats(now_ns);
 }
@@ -208,7 +230,7 @@ void SendPacer::flush(std::vector<std::vector<std::uint8_t>>* out) {
 }
 
 std::int64_t SendPacer::next_deadline_ns(std::int64_t now_ns) const {
-  if (!enabled_ || idle() || rate_bps_ <= 0.0) {
+  if (!enabled_ || idle() || rate_bps() <= 0.0) {
     return std::numeric_limits<std::int64_t>::max();
   }
   double dt_s = 0.0;
@@ -220,10 +242,10 @@ std::int64_t SendPacer::next_deadline_ns(std::int64_t now_ns) const {
     return now_ns;
   }
   // critical 队列为空, stream 才有资格排.
-  if (!stream_.empty() && now_ns < stream_paused_until_ns_) {
-    return stream_paused_until_ns_;
+  if (!stream_.empty() && now_ns < paused_until_ns()) {
+    return paused_until_ns();
   }
-  const double stream_rate = rate_bps_ * cfg_.stream_share;
+  const double stream_rate = stream_rate_bps();
   if (stream_rate <= 0.0) {
     return std::numeric_limits<std::int64_t>::max();
   }
@@ -245,87 +267,23 @@ std::int64_t SendPacer::next_deadline_ns(std::int64_t now_ns) const {
   return static_cast<std::int64_t>(wake);
 }
 
-void SendPacer::backoff(std::int64_t now_ns) {
-  const std::int64_t hold_until = now_ns + cfg_.congestion_hold_ns;
-  if (hold_until > congested_until_ns_) {
-    congested_until_ns_ = hold_until;
-  }
-  const bool can_reduce =
-      last_backoff_ns_ == std::numeric_limits<std::int64_t>::min() ||
-      now_ns - last_backoff_ns_ >= cfg_.backoff_min_gap_ns;
-  if (can_reduce) {
-    rate_bps_ = std::max(cfg_.min_bps, rate_bps_ * cfg_.backoff);
-    last_backoff_ns_ = now_ns;
-    stats_.backed_off += 1;
-  }
-  if (now_ns + cfg_.stream_pause_ns > stream_paused_until_ns_) {
-    stream_paused_until_ns_ = now_ns + cfg_.stream_pause_ns;
-  }
-}
-
 void SendPacer::on_feedback(bool have_delivered, double delivered_bps,
                             std::int64_t now_ns) {
   if (!enabled_) {
     return;
   }
-  const bool valid_delivered =
-      have_delivered && delivered_bps >= 0.0 && std::isfinite(delivered_bps);
-  if (valid_delivered) {
-    if (have_delivered_) {
-      delivered_bps_ += 0.25 * (delivered_bps - delivered_bps_);
-    } else {
-      delivered_bps_ = delivered_bps;
-      have_delivered_ = true;
-    }
+  if (budget_ != nullptr) {
+    // 速率抬升/退让由共享 LinkBudget 在主循环 tick 中统一驱动; 这里不重复
+    // 喂样本, 只做面板同步.
+    (void)have_delivered;
+    (void)delivered_bps;
+    sync_stats(now_ns);
+    return;
   }
-  // 严重拥塞时 PING/PONG 自己也会被丢光; 用 feedback 里的交付/发送比兜底.
-  // 但整形器自己丢的帧不算网络拥塞: 那些帧根本没上线, 却会把块层 FEC 块打残,
-  // 让交付比看起来像链路丢包. 若把它当拥塞继续退让, 速率会锁死在下限,
-  // 而自适应层又会在 hold 过期时重新加副本, 反而把关键流挤爆.
-  if (valid_delivered && last_fb_ns_ >= 0 && now_ns > last_fb_ns_) {
-    const double dt = static_cast<double>(now_ns - last_fb_ns_) / 1e9;
-    const std::uint64_t dsent = stats_.sent_bytes - last_fb_sent_bytes_;
-    const std::uint64_t ddropped =
-        stats_.dropped_stream + stats_.dropped_critical - last_fb_dropped_;
-    const double sent_bps = static_cast<double>(dsent) * 8.0 / dt;
-    const bool loss_hot = ddropped == 0 && sent_bps > cfg_.min_probe_bps &&
-                          delivered_bps < sent_bps * cfg_.loss_congest_ratio;
-    loss_streak_ = loss_hot ? loss_streak_ + 1 : 0;
-    if (loss_streak_ >= cfg_.loss_congest_feedback) {
-      backoff(now_ns);
-    }
-  }
-  last_fb_ns_ = now_ns;
-  last_fb_sent_bytes_ = stats_.sent_bytes;
-  last_fb_dropped_ = stats_.dropped_stream + stats_.dropped_critical;
-
-  if (have_rtt_ && last_rtt_sample_ns_ >= 0 &&
-      now_ns - last_rtt_sample_ns_ > cfg_.rtt_stale_ns && !stream_.empty()) {
-    backoff(now_ns);
-    // 同一段无样本期只退让一次: 否则在 PONG 恢复前每个 feedback 都乘性退让,
-    // 一次偶发心跳丢失就会把速率打到下限.
-    last_rtt_sample_ns_ = now_ns;
-  }
-  const bool rtt_fresh = have_rtt_ && last_rtt_sample_ns_ >= 0 &&
-                         now_ns - last_rtt_sample_ns_ <= cfg_.rtt_stale_ns;
-  const std::int64_t ratio_slack = static_cast<std::int64_t>(
-      static_cast<double>(rtt_base_ns_) * cfg_.rtt_ratio);
-  const std::int64_t threshold =
-      rtt_base_ns_ + std::max(cfg_.rtt_slack_ns, ratio_slack) +
-      std::min(
-          cfg_.frame_ser_cap_ns,
-          static_cast<std::int64_t>(static_cast<double>(stream_frame_bytes_) *
-                                    8.0 / std::max(1.0, rate_bps_) * 1e9));
-  const bool rtt_clean =
-      have_rtt_ && high_streak_ == 0 && rtt_last_ns_ <= threshold;
-  const bool cooled =
-      last_high_rtt_ns_ == std::numeric_limits<std::int64_t>::min() ||
-      now_ns - last_high_rtt_ns_ >= cfg_.grow_cooldown_ns;
-  if (rtt_fresh && rtt_clean && cooled && !congested(now_ns) &&
-      !stream_.empty() && now_ns >= stream_paused_until_ns_) {
-    rate_bps_ =
-        std::min(cfg_.max_bps, rate_bps_ * cfg_.growth + cfg_.growth_add_bps);
-  }
+  const bool active = !stream_.empty();
+  probe_.on_feedback(now_ns, active, active, have_delivered, delivered_bps,
+                     stats_.sent_bytes,
+                     stats_.dropped_stream + stats_.dropped_critical);
   sync_stats(now_ns);
 }
 
@@ -333,66 +291,20 @@ void SendPacer::on_rtt_sample(std::int64_t rtt_ns, std::int64_t now_ns) {
   if (!enabled_ || rtt_ns <= 0) {
     return;
   }
-  rtt_last_ns_ = rtt_ns;
-  last_rtt_sample_ns_ = now_ns;
-  rtt_window_[rtt_window_next_] = rtt_ns;
-  rtt_window_next_ = (rtt_window_next_ + 1) % kRttWindow;
-  if (rtt_window_count_ < kRttWindow) {
-    ++rtt_window_count_;
+  if (budget_ != nullptr) {
+    // 共享预算的 RTT 样本由主循环统一喂; 这里转发会被 LinkBudget 按
+    // (now, rtt) 去重, 因此多一条调用链不会重复计样本.
+    budget_->on_rtt_sample(rtt_ns, now_ns);
+    return;
   }
-  std::int64_t base = rtt_window_[0];
-  for (std::size_t i = 1; i < rtt_window_count_; ++i) {
-    if (rtt_window_[i] < base) {
-      base = rtt_window_[i];
-    }
-  }
-  rtt_base_ns_ = base;
-  have_rtt_ = true;
-  const std::int64_t ratio_slack =
-      static_cast<std::int64_t>(static_cast<double>(base) * cfg_.rtt_ratio);
-  const std::int64_t ser_slack = std::min(
-      cfg_.frame_ser_cap_ns,
-      static_cast<std::int64_t>(static_cast<double>(stream_frame_bytes_) * 8.0 /
-                                std::max(1.0, rate_bps_) * 1e9));
-  const std::int64_t slack =
-      std::max(cfg_.rtt_slack_ns, ratio_slack) + ser_slack;
-  const std::int64_t threshold = base + slack;
-  if (rtt_ns > threshold) {
-    ++high_streak_;
-    last_high_rtt_ns_ = now_ns;
-    // 只要样本越线就先停 stream 让瓶颈队列排空; critical 不受影响.
-    if (now_ns + cfg_.stream_pause_ns > stream_paused_until_ns_) {
-      stream_paused_until_ns_ = now_ns + cfg_.stream_pause_ns;
-    }
-    // 整形器当前根本没在发 stream (空载, 或只有稀疏 critical 帧): 这时 RTT
-    // 抬升是路径自身的抖动/基线漂移, 不是本整形器排出来的队列. 不能让它
-    // trim/退让/锁死速率, 否则下一次关键流(含 FEC 副本)或 stream 启动时会
-    // 被低速令牌桶压住, 表现为空载后首包延迟升高与丢包.
-    const bool stream_active =
-        !stream_.empty() ||
-        (last_stream_send_ns_ != std::numeric_limits<std::int64_t>::min() &&
-         now_ns - last_stream_send_ns_ <= cfg_.rtt_stale_ns);
-    if (!stream_active) {
-      high_streak_ = 0;
-      if (have_rtt_) {
-        rtt_base_ns_ = base;
-      }
-      sync_stats(now_ns);
-      return;
-    }
-    const std::int64_t severe = base + slack * 3;
-    // 连续两个样本都高 (200ms 的重叠排队) 或单个样本远超阈值才重退让:
-    // WiFi/调度抖动常是孤立尖刺, 每次都乘性退让会把速率一路打到下限.
-    if (high_streak_ >= 2 || rtt_ns > severe) {
-      backoff(now_ns);
-    } else if (rate_bps_ > cfg_.min_bps) {
-      // 单次越线: 轻度削速, 让工作点回到瓶颈以下; 配合暂停与冷却,
-      // 既不会每拍都触发退让, 也不会继续棘轮抬速把队列越养越大.
-      rate_bps_ = std::max(cfg_.min_bps, rate_bps_ * cfg_.high_trim);
-    }
-  } else {
-    high_streak_ = 0;
-  }
+  // 整形器当前根本没在发 stream (空载, 或只有稀疏 critical 帧) 时, RTT 抬升
+  // 是路径自身的抖动/基线漂移, 不是本整形器排出来的队列.
+  const bool stream_active =
+      !stream_.empty() ||
+      (last_stream_send_ns_ != std::numeric_limits<std::int64_t>::min() &&
+       now_ns - last_stream_send_ns_ <= cfg_.rtt_stale_ns);
+  probe_.on_rtt_sample(rtt_ns, now_ns, stream_active);
   sync_stats(now_ns);
 }
+
 }  // namespace ga::wire

@@ -276,6 +276,27 @@ bool apply_socks5(TunnelArgs* a, const char* v, std::string* e) {
   return true;
 }
 
+bool apply_tcp(TunnelArgs* a, const char* /*v*/, std::string* /*e*/) {
+  a->tcp = true;
+  return true;
+}
+
+bool apply_tcp_max_streams(TunnelArgs* a, const char* v, std::string* e) {
+  return parse_int_value("--tcp-max-streams", v, &a->tcp_max_streams, e);
+}
+
+bool apply_tcp_idle(TunnelArgs* a, const char* v, std::string* e) {
+  return parse_int_value("--tcp-idle-ms", v, &a->tcp_idle_ms, e);
+}
+
+bool apply_tcp_rate(TunnelArgs* a, const char* v, std::string* e) {
+  return parse_int_value("--tcp-rate-kbps", v, &a->tcp_rate_kbps, e);
+}
+
+bool apply_probe_max(TunnelArgs* a, const char* v, std::string* e) {
+  return parse_int_value("--probe-max-kbps", v, &a->probe_max_kbps, e);
+}
+
 bool apply_udp_forward(TunnelArgs* a, const char* v, std::string* e) {
   ga::net::UdpForwardSpec spec;
   if (!ga::net::parse_udp_forward_spec(v, &spec)) {
@@ -374,8 +395,27 @@ const OptDef kOptions[] = {
     {"--relay-class", "<kind>", "中继流量策略: adaptive | critical | stream",
      [](const TunnelArgs& a) { return a.relay_class; }, apply_relay_class,
      OptScope::kClient},
-    {"--socks5", "<[host:]port>", "客户端本地 SOCKS5 监听; UDP relay 绑同端口",
+    {"--socks5", "<[host:]port>",
+     "客户端本地 SOCKS5 监听; UDP relay 绑同端口, --tcp 时同端口也接 CONNECT",
      nullptr, apply_socks5, OptScope::kClient},
+    {"--tcp", nullptr,
+     "两端打开: 经 fakeTCP 隧道承载 SOCKS5 CONNECT 流 (服务端需 --relay)",
+     nullptr, apply_tcp, OptScope::kBoth},
+    {"--tcp-max-streams", "<n>", "每会话并发 TCP 流上限 1..1024",
+     [](const TunnelArgs& a) { return std::to_string(a.tcp_max_streams); },
+     apply_tcp_max_streams, OptScope::kBoth},
+    {"--tcp-idle-ms", "<ms>",
+     "连续无数据回收阈值, 0 = 关闭; 表满时优先回收超过阈值的流",
+     [](const TunnelArgs& a) { return std::to_string(a.tcp_idle_ms); },
+     apply_tcp_idle, OptScope::kBoth},
+    {"--tcp-rate-kbps", "<kbps>",
+     "TCP 发送速率硬上限, 0 = 自动探测 (默认); 随丢包/RTT 反馈退让",
+     [](const TunnelArgs& a) { return std::to_string(a.tcp_rate_kbps); },
+     apply_tcp_rate, OptScope::kBoth},
+    {"--probe-max-kbps", "<kbps>",
+     "路径速率探测上限, 0 = 不设上限; UDP stream 与 TCP 共用",
+     [](const TunnelArgs& a) { return std::to_string(a.probe_max_kbps); },
+     apply_probe_max, OptScope::kBoth},
     {"--udp-forward", "<spec>", "静态 UDP 映射 [bind:]local=ipv4:port, 可重复",
      nullptr, apply_udp_forward, OptScope::kClient},
 };
@@ -609,6 +649,22 @@ bool validate_tunnel_args(const TunnelArgs& args, std::string* err) {
   }
   if (args.sim_loss < 0.0 || args.sim_loss > 0.5) {
     *err = "--sim-loss must be in 0..0.5";
+    return false;
+  }
+  if (args.tcp_max_streams < 1 || args.tcp_max_streams > 1024) {
+    *err = "--tcp-max-streams must be in 1..1024";
+    return false;
+  }
+  if (args.tcp_idle_ms < 0) {
+    *err = "--tcp-idle-ms must be >= 0 (0 disables it)";
+    return false;
+  }
+  if (args.tcp_rate_kbps < 0 || args.tcp_rate_kbps > 100000) {
+    *err = "--tcp-rate-kbps must be in 0..100000";
+    return false;
+  }
+  if (args.probe_max_kbps < 0 || args.probe_max_kbps > 10000000) {
+    *err = "--probe-max-kbps must be in 0..10000000";
     return false;
   }
   if (!args.fec) {

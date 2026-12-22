@@ -300,3 +300,88 @@ return idle_no_peer ? 0 : -1;
 5. **丢包是突然压上来时, 开局的几个包会真的丢**. 副本数从 0 起步, 要观测到窗口内 3 个丢块
    才升档; 10 pps 的业务上这需要 1~2 秒, 那一段没有任何副本. 面板上表现为 `mchg` 在开局
    几秒内 +1、`crit m` 随后到满档. 这不是 FEC 没生效, 稳态的交付率才是判断依据.
+
+## 8. TCP 流代理: 交付 FIN 后的重复帧不回 ACK, 流表卡死到空闲超时
+
+**症状**: 压测里应用侧全部连接都正常关闭, `[tcp]` 面板两端却各剩 `streams 1/64`,
+`retx` 缓慢增长, `bad` 每几秒 +1, 其余计数正常. 链路是 10% 双向丢包; 0 丢包不出现.
+单看每条连接的应用结果都会以为全过了, 只有盯住流表是否归零才能发现 — 消失的那条流
+会一直占着并发名额, 累积多了就开始 `full`/拒绝新连接.
+
+**原因**: 累计 ACK 丢失后, 对端会重传最后的 `FIN` (或 `DATA`), 但接收端 `RecvState::on_fin`
+在 `fin_applied` 后直接返回 false, `on_data` 也在 `fin_applied` 后先返回 false; 上层
+`handle_fin`/`handle_data` 把它当坏帧 (`bad_frames++`) 丢弃, **不再回 ACK**. 于是两边各自
+停在 `recv.fin_applied == true`, 都等对方给自己的 FIN 回 ACK, 互相重传到 `--tcp-idle-ms`.
+`on_fin` 的 `fin_at.has_value()` 分支本来已经处理了"FIN 已到但未交付"的重复, 漏的是
+交付之后的状态.
+
+**修复**: `fin_applied` 后, 与已交付 FIN 序号相同的重复 `FIN` 仍算合法重复; 完全落在 FIN
+之前的重复 `DATA` 也算合法重复 (越过 FIN 的仍拒绝). 两者都返回 true 且 `accepted_new=false`,
+让上层照常发累计 ACK 并检查 `stream_done` 释放流表. 单测在 `tests/test_tcp_protocol.cpp`
+覆盖重复 FIN 与重复旧 DATA; 端到端由 `scripts/stress-tcp-proxy.sh` 的 10%/20% 丢包轮覆盖
+(修复前 10% 轮必现, 修复后两端归零且 `bad=0`).
+
+**教训**: 可靠传输里"重复帧"和"坏帧"的处理必须分开: 重复帧要**回 ACK** 而不是静默丢弃,
+否则丢的恰好是最后一个 ACK 时, 状态机没有后续数据可触发重发, 只能等超时. 面板上
+"应用都成功了但 streams 不归零, bad 在涨"就是这一类.
+
+**同一个控制环接到 TCP 上还有两处坑**:
+- RTT 样本频率: `RateProbe` 的 `rtt_stale` 是 400ms, 而直通模式默认 1s 一次 PING; 不把
+  `--tcp` 会话的 PING 提到 100ms (与 FEC 整形同频), 每个 feedback 都会判成 RTT 失联并
+  乘性退让, 速率锁死在地板. 症状是"面板 rate 一直 64 kbps, bo 在涨, 链路其实干净".
+- 抬速前提必须是"速率本身在卡": 有可读数据 (`FIONREAD` 看到) 但令牌不足才算积压; 窗口满
+  等 ACK 时抬速没有意义 (会越探越高), 空闲或只有 ACK/重传时更不能抬. 丢包样本现在只按
+  0.90/0.75/0.50 温和折减 TCP 预算, 不再冻结抬速或触发乘性退让 — 否则丢包一消失又得
+  从地板慢慢爬.
+
+## 9. TCP 长流吞吐: 小帧、错 RTT、ACK 洪水三种伪装
+
+**症状**: 跨主机长流只有 20-30 Mbps, `thr` 每秒数万次, 平均帧长只有数百字节, `retx`/`fast`
+很高, 但同一路径直连内核 TCP 能跑 400+ Mbps.
+
+**原因与修复**:
+- **令牌桶按小切片放行**: 旧逻辑"够 256 B 就发", 主循环又每收到一个入站包就醒来一次,
+  每次只攒到两三百字节令牌并读同样多的数据, 把数据切成小帧; 包率、ACK 数、每包主循环
+  成本一起涨. 现在默认按整帧 `min(1387, 窗口余量, 本轮剩余配额)` 等令牌并直接 `recv`;
+  只有令牌不足一整帧时才查 `FIONREAD` 看有没有一小段可读数据, 不够发时不监听 `POLLIN`
+  (否则可读 fd 让 poll 原地打转). 每流还把 `FIONREAD` 值缓存为下界 `rx_pending_hint`
+  (每次 recv 扣减; 新到数据只会让它变大), `>= 1387` 时 poll/deadline/发送路径都不进
+  ioctl — 否则一帧一次 ioctl, `perf` 下客户端约 8%、服务端约 4% CPU 耗在 FIONREAD 上.
+  延迟 ACK 也从每 2 帧放到每 8 帧 (5ms 定时兜底), 主循环在读完一包后先再取队列里的下一包.
+- **RTT 样本取自错误平面**: PING/PONG 的往返常绕过数据队列 (面板瞬时 1.7-2ms、10s 均值
+  却 20ms), 拿它算窗口和 RTO 会把窗口算小到只够 20-30 Mbps, RTO 也偏小导致重传. 现在
+  `SendState` 记录每段首次发出时间, 累计 ACK/SACK 覆盖时采数据面 RTT (重传段按 Karn
+  跳过), 窗口/RTO 用它; PING/PONG 只驱动全局探测. 接收窗口上限也从 512 KiB 放到 2 MiB
+  (验收上限 4 MiB).
+
+**排除的假方向**: fakeTCP 的"模拟重传"标签会被接收端高水位丢当重复段, 但关掉 `--no-retx`
+后吞吐几乎不变 (28.9 vs 29.0 Mbps), 所以它不是主因. 修复后在 Debug 构建下实测 (WSL WiFi 到有线出口,
+2 条 TCP 回显流, 10-20s): 上行 72-91 Mbps、下行 72-83 Mbps, 探测速率 130-200 Mbps,
+窗口 1-2 MiB, `txsfail`/`bad` 为 0. 但 `build/` 默认是 `CMAKE_BUILD_TYPE=Debug` (编译只有
+`-g` 没有 `-O`), 这组数字不能当绝对 CPU 开销结论. 切 Release 后同样 2 条流 22s 实测
+125.9 / 122.0 Mbps. `perf` profiling 又找到并修掉两类每包固定开销:
+- 每条记录一次 `RAND_bytes` (外层 seed + 控制帧 pad) 和 `EVP_CIPHER_CTX_new/free`
+  (AEAD 与 `mask12` 的 ChaCha20 各一次). `perf` 中 OpenSSL 占客户端 10.4% / 服务端
+  18.5%, 大量碎片是 `EVP_CIPHER_CTX_ctrl`、`OSSL_PARAM_locate`、`EVP_RAND_generate`.
+  改成会话内 1024 B 随机池分片取用 + 线程级按方向复用 EVP ctx.
+- `FIONREAD` 每帧/每轮多次调用. 改成 `rx_pending_hint` 下界缓存后, `__GI___ioctl`
+  从客户端 3.66% / 服务端 1.76% 降到采样表里几乎不可见 (<0.1%).
+修复后同样条件实测上行 157.2 / 下行 153.9 Mbps, `txsfail`/`bad` 为 0, 探测速率
+162-180 Mbps; 9s `perf` 采样客户端约 4.5s CPU (50% 单核)、服务端约 6.2s (69%),
+内核网络栈占 57-69%. 同一路径直连内核 TCP 约 385-425 / 566-649 Mbps, 余下差距主要
+是单线程每包 raw socket sendto/recvfrom 的内核成本; 后续方向是批量收发/减少 syscall
+与服务端 nftables/conntrack 旁路, 而不是继续放大窗口.
+
+**1 Gbps 探测上限下的三个新坑**: 把 `--probe-max-kbps` 放开后单机 netns 无丢包链路
+应用侧只有约 95-108 Mbps, 最终帧计数看似对得上但 `retx`/`fast` 很高; 逐个插桩才看到
+是 `FakeTcpCable` 收到的帧比发出少几十个 (真实丢包), 而单个缺口就能触发整窗重传:
+- RTO 50ms 在排队 50ms 的链路上会假超时, 且 `append_retransmit` 把整窗未确认段一次
+  全入队; 一次假 RTO 就倒出上千个重复帧, 对端为每个重复帧回 ACK, 反馈放大. RTO 下限
+  改 200ms, 单次 RTO 最多 8 个最早缺口, SACK 区间从 6 提到 32 防止漏报缺口后被当未确认.
+- 默认 1400 B 的 fakeTCP ACK 阈值让每个满载数据段都带回一个纯 ACK, 加上主循环在
+  timeout=0 时仍每包 `poll` + 一次多余 payload 拷贝/1.4 KiB 清零, 单核很快被包率吃掉;
+  改为会话层按 8 帧回 ACK、握手完成后 BPF 丢弃纯 ACK, timeout=0 直接 `recvfrom`.
+- 1 MiB 的 SO_RCVBUF 按 skb truesize 只够排几百个包, 短暂抖动就丢帧; 提高到 4 MiB
+  (内核上限内) 后掉包显著减少, 单机应用侧升到 180-200 / 150-180 Mbps (Release, 单流
+  双向回显, 9s). 结论: 1 Gbps 只是探测安全顶, 不是单线程用户态可达线速; CPU 或缓冲
+  任何一处跟不上都会先表现为零星丢帧, 再经整窗重传放大.

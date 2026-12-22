@@ -108,13 +108,25 @@ struct TunnelArgs {
   // 实测包间隔/丢包率自动选 (默认). 后两者只在对照/回滚时显式指定.
   std::string relay_class = "adaptive";
 
-  // 客户端: 本地 SOCKS5 控制监听, 只接 UDP ASSOCIATE.
-  //
-  // 控制连接走本机 TCP, 从不进隧道 — 所以它不需要隧道支持多连接, 隧道里
-  // 仍然是"一条线缆, 一堆按信封地址复用的 UDP 流". 这是本阶段能不动线缆层
-  // 五元组的全部原因.
+  // 客户端: 本地 SOCKS5 控制监听. 返回 UDP relay 与 (开启 --tcp 时) 同一端口
+  // 上的 TCP CONNECT 入口.
   uint16_t socks5_port = 0;
   std::string socks5_bind = "127.0.0.1";
+
+  // TCP 流代理 (两端都要开; 服务端还需 --relay). 帧走记录层, 不经过 FEC.
+  bool tcp = false;
+  // 每会话并发 TCP 流上限. 默认 64: 16 太少, 浏览器/启动器会同时开几十条.
+  int tcp_max_streams = 64;
+  // 连续无数据多久后回收 (毫秒, 0 = 关闭). 表满时优先回收超过该阈值的流;
+  // 没有空闲超时候选则显式拒绝新 CONNECT, 不静默挤掉活跃连接.
+  int tcp_idle_ms = 1200000;
+  // 每端 TCP 数据发送速率的硬上限 (kbps, 0 = 自动探测). 默认不设静态上限:
+  // 起速与退化参数和 UDP stream 的发送速率探测共用 (320 kbps 起, 128 kbps
+  // 保底, 有积压且 RTT 干净才慢慢抬速, RTT 越线/丢包抬升就退让).
+  int tcp_rate_kbps = 0;
+  // 路径速率探测的安全上限 (kbps, 0 = 不设上限). UDP stream 与 TCP 流代理
+  // 共用同一份 LinkBudget 探测速率, 这是它的封顶; 默认 200000 (200 Mbps).
+  int probe_max_kbps = 200000;
 
   // 客户端: 静态 UDP 端口映射 (可重复). 不经过 SOCKS5, 本地裸 datagram 直接
   // 套上现有信封发到固定目标, 回程剥掉信封再回给本地源地址. 主机/掌机这类

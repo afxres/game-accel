@@ -1,6 +1,6 @@
 # Game Accel
 
-Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-Poly1305), 两条线缆 (UDP / fakeTCP), 单端口, 仅承载 UDP 游戏流量.
+Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-Poly1305), 两条线缆 (UDP / fakeTCP), 单端口, UDP 游戏流量为主; `--tcp` 可选在 fakeTCP 隧道上承载最低限度 SOCKS5 TCP CONNECT (不保证吞吐/延迟).
 
 | 文档 | 读它的时候 |
 |---|---|
@@ -40,9 +40,9 @@ ctest --test-dir build --output-on-failure
 | `ga selftest` | | 纯函数检查, 不开 socket, 不碰网络 (项数现算, 末尾必须是 `selftest: 0 failure(s)`) |
 | `ga keygen [--out <path>]` | | 生成 32 字节 PSK; 写文件时权限 0600 |
 | `ga tunnel-server --listen <port> --psk-file <p> [--cable udp\|faketcp]` | ✅ faketcp | 握手 + 记录层 echo; 块层**按会话跟随客户端协商** (服务端没有 FEC 参数, 收 `--fec` 直接报错); 默认 fakeTCP |
-| `ga tunnel-server ... --relay [--relay-bind 0.0.0.0] [--workers 8] [--business-idle-ms ms]` | ✅ | 出口中继: 按流 ID + 地址信封投递, 每条流一个出口 socket; worker 池接多客户端; 目标是回环时该 socket 自动绑 `127.0.0.1`; 空闲流两端按 `--flow-ttl-ms` (默认 600000) 回收; 会话空载超过 `--business-idle-ms` (默认 1800000, 0 关闭) 后结束, worker 回池子 |
+| `ga tunnel-server ... --relay [--relay-bind 0.0.0.0] [--workers 8] [--business-idle-ms ms] [--tcp] [--tcp-max-streams n] [--tcp-idle-ms ms] [--tcp-rate-kbps n] [--probe-max-kbps n]` | ✅ | 出口中继: 按流 ID + 地址信封投递, 每条流一个出口 socket; worker 池接多客户端; 目标是回环时该 socket 自动绑 `127.0.0.1`; 空闲流两端按 `--flow-ttl-ms` (默认 600000) 回收; 会话空载超过 `--business-idle-ms` (默认 1800000, 0 关闭) 后结束, worker 回池子. `--tcp` (需 `--relay`) 打开 TCP CONNECT 出口: 流帧走记录层不经过 FEC, 每会话并发默认 64 (`1..1024`), 连续无数据 `--tcp-idle-ms` (默认 1200000 = 20min, 0 关闭) 后双向 RST 回收; 表满时先回收已过空闲阈值的流, 没有候选则显式拒绝新流 |
 | `ga tunnel-client --peer <host:port> --psk-file <p> [--fec] [--fec-k n] [--fec-m max] [--fec-target pct] [--crit-gap-ms ms] [--critical] [--sim-loss p] [--rekey-ms ms] [--business-idle-ms ms] [--cable udp\|faketcp]` | ✅ faketcp | 握手 + 发探测包, 报 RTT; `--peer` 支持域名, 每次重连都重新解析; `--fec` 走块层且**块层参数由客户端决定**, `--fec-m` 是最大校验片数 (实际 m 从 0 起随丢包自适应), `--fec-target` 是目标残损失效率 (默认 0.8%), `--crit-gap-ms` 是关键类相邻校验片的发送间隔 (默认 1ms, 0 = 一起发), `--critical` 把探测包标成关键类; `--rekey-ms` 每 N ms 无缝换一代会话 (默认 600000, 0 关闭, 非 0 时 ≥1000); `--business-idle-ms` (默认 1800000, 0 关闭) 业务空闲到点后结束会话, 本地监听端口不动, 等本地流量到来再按需重连 |
-| `ga tunnel-client ... --socks5 [<bind>:]<port>` | ✅ | 本地 SOCKS5 UDP ASSOCIATE 代理, 游戏 datagram 经隧道到出口; UDP relay 固定绑同端口的 UDP, 省略 bind 即 `127.0.0.1`, 写 `0.0.0.0:<port>` 时 BND 回控制连接的本端地址 (局域网设备可用) |
+| `ga tunnel-client ... --socks5 [<bind>:]<port> [--tcp] [--tcp-max-streams n] [--tcp-idle-ms ms] [--tcp-rate-kbps n] [--probe-max-kbps n]` | ✅ | 本地 SOCKS5 代理, 一个端口同时处理 UDP ASSOCIATE 和 (开了 `--tcp` 时的) TCP CONNECT: UDP datagram 经隧道到出口; CONNECT 由客户端本地流表转成记录层流帧 (动态窗口/累计 ACK+SACK 选择重传/延迟 ACK, 不经过 FEC), 服务端连目标 TCP; relay 固定绑同端口的 UDP, 省略 bind 即 `127.0.0.1`, 写 `0.0.0.0:<port>` 时 BND 回控制连接的本端地址 (局域网设备可用). 每会话流上限默认 64, 空闲阈值默认 20 分钟. TCP 发送速率默认自动 (`--tcp-rate-kbps 0`): 与 UDP stream 共用一份 `LinkBudget` 速率探测 (4 Mbps 起, 探测地板 256 kbps, TCP 预算地板 64 kbps, 探测上限默认 200 Mbps, 可用 `--probe-max-kbps` 调整, 0 = 不设上限, 两端需同值); 探测速率的 90% 为发送总预算, UDP stream 最多占 70%, TCP 用剩余部分, 丢包按 0.9/0.75/0.5 温和折扣; 窗口随共享预算与 ACK 实测的数据面 RTT 动态缩放. 显式给 `--tcp-rate-kbps` 时作为硬上限. |
 | `ga tunnel-client ... --udp-forward [<bind>:]<port>=<ipv4>:<port>` | ✅ | 静态 UDP 端口映射 (可重复, 最多 16 条; 静态流总数也以 16 为硬上限): 本地裸 datagram 经隧道到固定目标, 回程剥掉信封; 每条可绑不同本地地址, 省略 bind 即 `127.0.0.1`; 非 SOCKS5 设备用, 服务端需 `--relay` |
 | `ga udp-echo --listen/--peer` | | socket 冒烟测试 (早期命令, 仍保留) |
 | `ga raw-listen --port <n> [--peer-port n]` | ✅ | 打印收到的伪 TCP 段 (BPF 只放行本端口) |
@@ -139,6 +139,27 @@ IP 包字节 (重启清零).
 `bad` / `trunc` 在入口行也出现, `dlv` 在块层行也出现, 含义不变. `[rekey]` 行的
 `init` / `promoted` / `failed` (服务端) 与 `started` / `promoted` / `fallback`
 (客户端) 是次数, 不是缩写.
+
+### TCP 代理 `[tcp]`
+
+| 字段 | 含义 | 字段 | 含义 |
+|---|---|---|---|
+| `streams` | 活跃流/上限 (`active/max`) | `tx` / `rx` | 发出/收到的流帧载荷字节 |
+| `open` | 打开成功次数 | `fail` | 打开失败总数 (含目标拒绝) |
+| `timeout` | 连接/确认/打开超时 | `connfail` | 出口 connect/DNS 失败 |
+| `full` | 表满且无空闲候选被拒的新流 | `idle` | 无数据超时回收的流 |
+| `retx` | 重传帧/字节 | `ack` | 发出的累计 ACK 数 |
+| `rst` | 发出/收到的 RST 数 | `unk` | 未知流帧 (已结束/旧 ID) |
+| `bad` | 畸形/非法状态流帧 | `txsfail` | 发送回调失败 |
+| `fderr` | 本地/出口 socket 读写失败 | `thr` | 有可读数据但令牌不足的等待次数 |
+| `rate` | 当前生效的 TCP 速率预算 (kbps, 含共享分配与丢包折扣) | `bo` | 探测环乘性退让次数 |
+| `g` | 全局探测速率 (kbps) | `win` | 当前每流发送窗口 (字节) |
+| `fast` | 快速重传次数 | `wlim` | 窗口满/排队导致的限流次数 |
+
+`idle` 只算"连续没有业务数据"的流: 显式关闭, ACK, 控制帧不刷新计时; 超过
+`--tcp-idle-ms` 后发 RST 并释放两端 fd. 表满时优先回收这些超时流; 没有可回收的
+流就拒绝新 CONNECT (SOCKS 失败码 0x01), 不静默挤掉已有连接. 流帧直接走记录层帧
+(`kRecordStream`), 不进入 FEC 块层; 两端 `--tcp` 不一致时握手显式拒绝.
 
 ## netns 测试台
 
@@ -343,7 +364,9 @@ src/wire/send_pacer.*        发送侧整形: 有界优先级队列 + stream 令
 src/wire/fec_negotiation.*   会话选项: 客户端的 FEC 请求 / 服务端的校验与夹住 / 定长编解码
 src/tools/fec_tools.*        FEC 自检 + `ga fec-sim` 离线验证台
 src/tools/cli.*              隧道两端的参数表: 解析、角色过滤 (client/server) 与 `--help` 同源
-src/proxy/socks5.*           SOCKS5 UDP ASSOCIATE 控制状态机 + 隧道载荷信封 (地址编解码)
+src/proxy/socks5.*           SOCKS5 控制状态机 (UDP ASSOCIATE + CONNECT 移交) + 隧道载荷信封
+src/proxy/tcp_protocol.*     TCP 流代理帧编解码与收发窗口/乱序/FIN 纯状态机
+src/proxy/tcp_stream.*       TCP 流表: SOCKS CONNECT / 出口目标桥接, 流上限/空闲回收/令牌桶
 src/carrier/tcp_header.*     fakeTCP 的 IPv4+TCP 头构造/解析, seq 回绕算术, ISN, 窗口缩放, SYN 选项
 src/carrier/tcp_state.*      最小 TCP 状态机 (三次握手 + seq/ack 推进; 无重传, 无流控)
 src/carrier/raw_tcp_socket.* raw socket + BPF 过滤 + GRO 拆包

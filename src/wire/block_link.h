@@ -516,8 +516,10 @@ class LayeredSender {
   std::uint64_t adaptive_evicted() const { return adaptive_evicted_; }
 
   // 打开发送侧整形. 未调用时行为与旧版完全一致 (单测/仿真不受影响).
-  void enable_pacing(const PaceConfig& cfg, std::int64_t now_ns) {
-    pacer_.configure(cfg, now_ns);
+  // budget 非空时与 TCP 流代理共享同一份路径速率估计.
+  void enable_pacing(const PaceConfig& cfg, std::int64_t now_ns,
+                     std::shared_ptr<LinkBudget> budget = nullptr) {
+    pacer_.configure(cfg, now_ns, std::move(budget));
   }
   void on_rtt_sample(std::int64_t rtt_ns, std::int64_t now_ns) {
     pacer_.on_rtt_sample(rtt_ns, now_ns);

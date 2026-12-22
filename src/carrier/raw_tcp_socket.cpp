@@ -113,6 +113,14 @@ std::vector<sock_filter> build_filter(const RawTcpConfig& cfg) {
              kFallThrough, kToReject);
   }
 
+  if (cfg.filter_drop_pure_ack) {
+    // 本端与对端同版本, 数据段固定带 PSH|ACK, 纯 ACK 段只有 ACK 位.
+    // 握手完成后再启用, 不能影响握手期的最终 ACK.
+    p.emit(static_cast<uint16_t>(BPF_LD | BPF_B | BPF_IND), kTcpFlagsOffset);
+    p.branch(static_cast<uint16_t>(BPF_JMP | BPF_JEQ | BPF_K), kAck, kToReject,
+             kFallThrough);
+  }
+
   if (cfg.filter_src_port != 0) {
     p.emit(static_cast<uint16_t>(BPF_LD | BPF_H | BPF_IND), 0);
     p.branch(static_cast<uint16_t>(BPF_JMP | BPF_JEQ | BPF_K),
@@ -261,6 +269,7 @@ bool RawTcpSocket::set_filter(const RawTcpConfig& cfg, std::string* err) {
   cfg_.filter_src_port = cfg.filter_src_port;
   cfg_.filter_dst_port = cfg.filter_dst_port;
   cfg_.filter_syn_only = cfg.filter_syn_only;
+  cfg_.filter_drop_pure_ack = cfg.filter_drop_pure_ack;
 
   std::vector<sock_filter> prog = build_filter(cfg_);
   sock_fprog fprog{};
@@ -280,7 +289,6 @@ bool RawTcpSocket::send_wire(std::span<const uint8_t> wire, uint32_t dst_addr,
     *err = "segment larger than the tx buffer";
     return false;
   }
-  std::memcpy(txbuf_.data(), wire.data(), wire.size());
 
   sockaddr_in dst{};
   dst.sin_family = AF_INET;
@@ -288,7 +296,7 @@ bool RawTcpSocket::send_wire(std::span<const uint8_t> wire, uint32_t dst_addr,
   dst.sin_addr.s_addr = htonl(dst_addr);
 
   const ssize_t n =
-      ::sendto(fd_, txbuf_.data(), wire.size(), 0,
+      ::sendto(fd_, wire.data(), wire.size(), 0,
                reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
   if (n < 0) {
     *err = std::string("sendto: ") + std::strerror(errno);
@@ -331,9 +339,12 @@ bool RawTcpSocket::send(const TcpSegment& seg, bool corrupt_checksum,
 }
 
 bool RawTcpSocket::recv(ParsedSegment* out, int timeout_ms) {
-  const auto deadline =
-      std::chrono::steady_clock::now() +
-      std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 0);
+  const bool timed = timeout_ms > 0;
+  std::chrono::steady_clock::time_point deadline;
+  if (timed) {
+    deadline = std::chrono::steady_clock::now() +
+               std::chrono::milliseconds(timeout_ms);
+  }
 
   for (;;) {
     if (pending_) {
@@ -347,25 +358,28 @@ bool RawTcpSocket::recv(ParsedSegment* out, int timeout_ms) {
     // 固定延迟), 而 1ms 一旦被截断成 0, poll 就变成非阻塞: 主循环整圈空转,
     // 客户端和服务端各烧满一个核, 延迟一毫秒也没省下来. 向上取整让 1ms 真的
     // 睡 1ms; timeout_ms=0 仍然是"只探测一次", 语义不变.
-    const auto remain_us =
-        std::chrono::duration_cast<std::chrono::microseconds>(
-            deadline - std::chrono::steady_clock::now())
-            .count();
-    const int wait_ms =
-        remain_us <= 0 ? 0 : static_cast<int>((remain_us + 999) / 1000);
-    pollfd pfd{fd_, POLLIN, 0};
-    const int r = ::poll(&pfd, 1, wait_ms);
-    if (r <= 0) {
-      return false;
+    if (timed) {
+      const auto remain_us =
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              deadline - std::chrono::steady_clock::now())
+              .count();
+      const int wait_ms =
+          remain_us <= 0 ? 0 : static_cast<int>((remain_us + 999) / 1000);
+      pollfd pfd{fd_, POLLIN, 0};
+      const int r = ::poll(&pfd, 1, wait_ms);
+      if (r <= 0) {
+        return false;
+      }
     }
 
-    sockaddr_in from{};
-    socklen_t from_len = sizeof(from);
-    const ssize_t n = ::recvfrom(fd_, rxbuf_.data(), rxbuf_.size(), 0,
-                                 reinterpret_cast<sockaddr*>(&from), &from_len);
+    // 主循环每次收到包后又调用 timeout_ms=0 的 recv 把队列排空; 此时调用方
+    // 已经 poll 过一次, 这里直接对非阻塞 fd 做 recvfrom, 省掉每包一次
+    // 多余的 poll 与时钟读取.
+    const ssize_t n =
+        ::recvfrom(fd_, rxbuf_.data(), rxbuf_.size(), 0, nullptr, nullptr);
     if (n <= 0) {
       if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-        if (std::chrono::steady_clock::now() >= deadline) {
+        if (!timed || std::chrono::steady_clock::now() >= deadline) {
           return false;
         }
         continue;

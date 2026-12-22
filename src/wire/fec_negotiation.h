@@ -34,6 +34,9 @@ inline constexpr std::uint8_t kFecMaxCritGapMs = 20;
 
 struct FecParams {
   bool enabled = false;
+  // TCP 流代理能力位. 两端都开才会使用记录层流帧; 它不影响 FEC 参数, 只是
+  // 复用同一个定长会话选项块 (flag bit1), 让能力不匹配在握手阶段显式失败.
+  bool tcp = false;
   // 本会话中继/业务流量走哪一类. 上线的片头里带着它, 所以它也是统计口径.
   std::uint8_t cls = fec::kClassStream;
   // 连续流的每块数据片数; 关键类固定用 k=1 (整块就是一份副本).

@@ -57,6 +57,15 @@ grep -q "accessible by owner only" "$TMP/err" ||
   fail "insecure psk file error message missing"
 expect_status 2 "$BIN" keygen --out
 
+# --tcp 的前置条件必须显式报错: 客户端要 --socks5, 服务端要 --relay.
+expect_status 2 "$BIN" tunnel-client --peer 127.0.0.1:1 --tcp \
+  --psk-file "$TMP/psk"
+grep -q -- "--tcp requires --socks5" "$TMP/err" ||
+  fail "--tcp client precondition message missing"
+expect_status 2 "$BIN" tunnel-server --listen 1 --tcp --psk-file "$TMP/psk"
+grep -q -- "--tcp on the server requires --relay" "$TMP/err" ||
+  fail "--tcp server precondition message missing"
+
 # 观测层仿真器: 两种模式各跑一次, 以及三条参数错误.
 expect_status 0 "$BIN" stats-sim --table
 expect_status 0 "$BIN" stats-sim --trace --seconds 0.05 --rate-kbps 5000 \

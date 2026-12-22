@@ -42,6 +42,8 @@
 | 中继, SOCKS5 UDP 封装, 业务路径 | `sudo scripts/regress-socks-udp.sh` | 真实 SOCKS5 UDP → relay → 目标 echo; 零丢包, 往返与面板 rtt 相差 ≤40ms | 是 |
 | fakeTCP 手工诊断 (`raw-*`, `tcp-*`) | `sudo scripts/regress-raw-tcp.sh build/ga` + `sudo scripts/regress-raw-probe.sh build/ga` | 手搓的 IPv4+TCP 被真实内核接受 (RST); 坏校验和必须被静默丢掉; accept/connect 完成三次握手并原样回显 | 是 |
 | SOCKS5 UDP 探针, 静态映射, 流表回收 | `sudo scripts/regress-socks-probe.sh build/ga` | UDP ASSOCIATE 后 5 发全回; 空闲超过 TTL 后两端 expired 增长且新包仍通; 第 65 条流触发淘汰后两端的流表稳定在 64, pinned 流不被换掉 | 是 |
+| 可选 TCP CONNECT 流代理 (`proxy/tcp_protocol.*`, `proxy/tcp_stream.*`, `socks5.*`, 主循环流帧接入) | `sudo scripts/regress-tcp-proxy.sh build/ga` | netns fakeTCP 双向 5% 丢包 + 20ms 下: 单流 4 KiB 回显与半关闭; 双子流并发; 目标拒绝回 0x05; 表满拒绝新流且活跃流持续数据续命; 无数据超 `--tcp-idle-ms` 回收并释放容量; 全程两端存活 | 是 |
+| TCP 流代理频繁建毁与高丢包压测 (`proxy/tcp_protocol.*`, `proxy/tcp_stream.*`, `wire/rate_probe.*`, `wire/link_budget.*`) | `sudo scripts/stress-tcp-proxy.sh build/ga` | 默认自动探测 (0 档) 下: 0 丢包 500 顺序 + 160 并发建毁, 混合无数据/中止关闭与目标拒绝, 打满 64 流并拒绝第 65 条后仍能建连, 面板 rate 为探测值 g 的 90% 且 bo=0; 10% / 20% 双向丢包 + 20ms: 大块与并发小包回显, 半关闭, 立即关闭与目标拒绝, 丢包轮按 0.75/0.50 温和折减 (rate 明显低于 0.9*g); 每轮两端 streams 归零, open/fail/full 与压测对账, timeout/bad/txsfail 为 0, fd/RSS 不增长, 两端存活 | 是 |
 | 业务闲时断连, 客户端按需重连 (`--business-idle-ms`) | `sudo scripts/regress-reconnect.sh build/ga` | 两端空载到点各自结束会话; 客户端进程不退出, 本地映射端口不动, 空载期间不主动重连; 第一个本地包触发新会话并原样走完来回, 且首包 ≤150ms, 握手 <80ms (防首个 SYN 被被动端读走, 延迟 ACK 拖后 PING) | 是 |
 | 业务闲时重连 soak | `sudo scripts/soak-reconnect.sh build/ga` | 30 轮闲时↔建链后 fd/RSS 不增长; 等待状态空载 10s 的 CPU 增量为 0 jiffies; 空闲后 50 发 burst 全回 | 是 |
 | 业务闲时重连并发压测 | `sudo scripts/stress-reconnect.sh build/ga` | 6 客户端各 10 轮"活动几发 → 静默 → 按需重连"风暴: 180/180 发都有回包; 服务端不退出, 无致命/环境错误, 无跨客户端 slot 抢占; fd 不增长 | 是 |

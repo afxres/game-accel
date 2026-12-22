@@ -78,6 +78,11 @@ TEST_CASE("tunnel cli: defaults") {
   CHECK(a.relay_class == "adaptive");
   CHECK(a.socks5_port == 0);
   CHECK(a.socks5_bind == "127.0.0.1");
+  CHECK_FALSE(a.tcp);
+  CHECK(a.tcp_max_streams == 64);
+  CHECK(a.tcp_idle_ms == 1200000);
+  CHECK(a.tcp_rate_kbps == 0);
+  CHECK(a.probe_max_kbps == 200000);
   CHECK(a.udp_forwards.empty());
   // 默认值本身也要能过校验 (除了两个进程各自补充的必填项).
   CHECK(ga::cli::validate_tunnel_args(a, &err));
@@ -96,7 +101,8 @@ TEST_CASE("tunnel cli: help is rendered from the same table") {
       "--critical",    "--fb-ms",      "--stats-ms",    "--flow-ttl-ms",
       "--sim-loss",    "--workers",    "--relay",       "--relay-bind",
       "--relay-class", "--socks5",     "--udp-forward", "--rekey-ms",
-      "--no-retx",     "--business-idle-ms",
+      "--no-retx",     "--business-idle-ms", "--tcp", "--tcp-max-streams",
+      "--tcp-idle-ms", "--tcp-rate-kbps", "--probe-max-kbps",
   };
   for (const char* name : expected) {
     CHECK(find(name) != nullptr);
@@ -107,6 +113,9 @@ TEST_CASE("tunnel cli: help is rendered from the same table") {
   CHECK(help.find("(默认 15000)") != std::string::npos);
   CHECK(help.find("(默认 600000)") != std::string::npos);
   CHECK(help.find("(默认 adaptive)") != std::string::npos);
+  CHECK(help.find("(默认 64)") != std::string::npos);
+  CHECK(help.find("(默认 1200000)") != std::string::npos);
+  CHECK(help.find("(默认 0)") != std::string::npos);
 }
 
 TEST_CASE("tunnel cli: flags turn on switches") {
@@ -135,7 +144,9 @@ TEST_CASE("tunnel cli: numeric options") {
        "--interleave",  "4",    "--fb-ms",      "20",   "--stats-ms",  "500",
        "--crit-gap-ms", "2",
        "--flow-ttl-ms", "1000", "--sim-loss",   "0.05", "--workers",   "2",
-       "--rekey-ms",     "5000", "--business-idle-ms", "60000"},
+       "--rekey-ms",     "5000", "--business-idle-ms", "60000",
+       "--tcp", "--tcp-max-streams", "128", "--tcp-idle-ms", "300000",
+       "--tcp-rate-kbps", "256", "--probe-max-kbps", "1000000"},
       &a, &err));
   CHECK(a.listen_port == 4042);
   CHECK(a.local_port == 4043);
@@ -156,6 +167,48 @@ TEST_CASE("tunnel cli: numeric options") {
   CHECK(a.workers == 2);
   CHECK(a.rekey_ms == 5000);
   CHECK(a.business_idle_ms == 60000);
+  CHECK(a.tcp);
+  CHECK(a.tcp_max_streams == 128);
+  CHECK(a.tcp_idle_ms == 300000);
+  CHECK(a.tcp_rate_kbps == 256);
+  CHECK(a.probe_max_kbps == 1000000);
+}
+
+TEST_CASE("tunnel cli: tcp ranges and 0 closes idle / auto-probes rate") {
+  TunnelArgs a;
+  std::string err;
+  REQUIRE(parse({"--tcp", "--tcp-max-streams", "1", "--tcp-idle-ms", "0",
+                 "--tcp-rate-kbps", "0"},
+                &a, &err));
+  CHECK(ga::cli::validate_tunnel_args(a, &err));
+
+  TunnelArgs bad;
+  REQUIRE(parse({"--tcp-max-streams", "0"}, &bad, &err));
+  CHECK_FALSE(ga::cli::validate_tunnel_args(bad, &err));
+  CHECK(err == "--tcp-max-streams must be in 1..1024");
+  REQUIRE(parse({"--tcp-max-streams", "1025"}, &bad, &err));
+  CHECK_FALSE(ga::cli::validate_tunnel_args(bad, &err));
+  {
+    TunnelArgs idle_bad;
+    REQUIRE(parse({"--tcp-idle-ms", "-1"}, &idle_bad, &err));
+    CHECK_FALSE(ga::cli::validate_tunnel_args(idle_bad, &err));
+    CHECK(err == "--tcp-idle-ms must be >= 0 (0 disables it)");
+  }
+  {
+    TunnelArgs rate_bad;
+    REQUIRE(parse({"--tcp-rate-kbps", "-1"}, &rate_bad, &err));
+    CHECK_FALSE(ga::cli::validate_tunnel_args(rate_bad, &err));
+    CHECK(err == "--tcp-rate-kbps must be in 0..100000");
+  }
+  {
+    TunnelArgs probe_bad;
+    REQUIRE(parse({"--probe-max-kbps", "-1"}, &probe_bad, &err));
+    CHECK_FALSE(ga::cli::validate_tunnel_args(probe_bad, &err));
+    CHECK(err == "--probe-max-kbps must be in 0..10000000");
+    TunnelArgs probe_zero;
+    REQUIRE(parse({"--probe-max-kbps", "0"}, &probe_zero, &err));
+    CHECK(ga::cli::validate_tunnel_args(probe_zero, &err));
+  }
 }
 
 TEST_CASE("tunnel cli: --business-idle-ms 0 disables, negative is rejected") {

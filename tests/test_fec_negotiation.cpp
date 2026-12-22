@@ -42,6 +42,7 @@ TEST_CASE("fec opts: 编解码往返") {
   FecParams out;
   CHECK(ga::wire::decode_fec_params(bytes, &out));
   CHECK(out.enabled == in.enabled);
+  CHECK(out.tcp == in.tcp);
   CHECK(out.cls == in.cls);
   CHECK(out.k == in.k);
   CHECK(out.max_m == in.max_m);
@@ -60,8 +61,13 @@ TEST_CASE("fec opts: 解码是严格的") {
   CHECK_FALSE(ga::wire::decode_fec_params(
       std::span<const std::uint8_t>(bytes.data(), kFecParamsLen - 1), &out));
   auto bad = bytes;
-  bad[0] = 0x02;  // 未知标志位
+  bad[0] = 0x04;  // 未知标志位
   CHECK_FALSE(ga::wire::decode_fec_params(bad, &out));
+  bad = bytes;
+  bad[0] = 0x02;  // TCP 能力位 (FEC 关着时也合法)
+  CHECK(ga::wire::decode_fec_params(bad, &out));
+  CHECK(out.tcp);
+  CHECK_FALSE(out.enabled);
   bad = bytes;
   bad[1] = 0x7f;  // 未知类别
   CHECK_FALSE(ga::wire::decode_fec_params(bad, &out));

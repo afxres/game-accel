@@ -88,6 +88,10 @@ struct RawTcpConfig {
   // 只放行 SYN (不带 ACK). 服务端空闲时用: 数据包在进 userspace 之前就被内核
   // 丢掉, 而不是让每个 worker 各收一份再按四元组丢弃 (成本与 workers 成正比).
   bool filter_syn_only = false;
+  // 丢弃纯 ACK 段 (flags == ACK 且无载荷). 握手完成后用: 用户态只需要对端
+  // 数据/流帧来推进状态, 纯 ACK 唯一用途是重传标签的 peer_ack_, 而每个数据
+  // 段本身都携带 ack 字段. 在内核 BPF 里就滤掉, 省掉每包一次入队与 syscall.
+  bool filter_drop_pure_ack = false;
 
   int rcvbuf = 4 << 20;
   // Logical payload cap used by GroReader. Should match the largest segment

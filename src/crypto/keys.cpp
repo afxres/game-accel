@@ -20,6 +20,72 @@ void* mut(std::span<const std::uint8_t> s) {
   return const_cast<std::uint8_t*>(s.data());
 }
 
+// EVP 句柄不是"一次创建永久可用": cipher / ivlen 配好后, 每条记录只要换
+// key 与 nonce 再走 update/final. 按线程各缓存一个方向一个槽, 省掉每条
+// 记录一次的 EVP_CIPHER_CTX_new/free 与 cipher 查找; 失败时 drop 掉,
+// 下一次重建, 不把半个坏状态留给后续记录.
+struct EvpCtxSlot {
+  EVP_CIPHER_CTX* ctx = nullptr;
+  bool configured = false;
+
+  ~EvpCtxSlot() {
+    if (ctx != nullptr) {
+      EVP_CIPHER_CTX_free(ctx);
+    }
+  }
+
+  void drop() {
+    if (ctx != nullptr) {
+      EVP_CIPHER_CTX_free(ctx);
+      ctx = nullptr;
+    }
+    configured = false;
+  }
+
+  EVP_CIPHER_CTX* acquire_aead(bool encrypt) {
+    if (ctx == nullptr) {
+      ctx = EVP_CIPHER_CTX_new();
+      configured = false;
+    }
+    if (ctx == nullptr) {
+      return nullptr;
+    }
+    if (!configured) {
+      const int rc = encrypt ? EVP_EncryptInit_ex(ctx, EVP_chacha20_poly1305(),
+                                                  nullptr, nullptr, nullptr)
+                             : EVP_DecryptInit_ex(ctx, EVP_chacha20_poly1305(),
+                                                  nullptr, nullptr, nullptr);
+      if (rc != 1 ||
+          EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN,
+                              static_cast<int>(kNonceLen), nullptr) != 1) {
+        drop();
+        return nullptr;
+      }
+      configured = true;
+    }
+    return ctx;
+  }
+
+  EVP_CIPHER_CTX* acquire_chacha20() {
+    if (ctx == nullptr) {
+      ctx = EVP_CIPHER_CTX_new();
+      configured = false;
+    }
+    if (ctx == nullptr) {
+      return nullptr;
+    }
+    if (!configured) {
+      if (EVP_EncryptInit_ex(ctx, EVP_chacha20(), nullptr, nullptr, nullptr) !=
+          1) {
+        drop();
+        return nullptr;
+      }
+      configured = true;
+    }
+    return ctx;
+  }
+};
+
 }  // namespace
 
 bool random_bytes(void* dst, std::size_t len) {
@@ -193,22 +259,15 @@ bool aead_seal_into(const Key& key, std::span<const std::uint8_t> nonce,
   if (dst == nullptr || nonce.size() != kNonceLen) {
     return false;
   }
-  bool ok = false;
-  EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+  thread_local EvpCtxSlot slot;
+  EVP_CIPHER_CTX* ctx = slot.acquire_aead(true);
   if (ctx == nullptr) {
     return false;
   }
+  bool ok = false;
   int n = 0;
   int fin = 0;
   do {
-    if (EVP_EncryptInit_ex(ctx, EVP_chacha20_poly1305(), nullptr, nullptr,
-                           nullptr) != 1) {
-      break;
-    }
-    if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN,
-                            static_cast<int>(kNonceLen), nullptr) != 1) {
-      break;
-    }
     if (EVP_EncryptInit_ex(ctx, nullptr, nullptr, key.data(), nonce.data()) !=
         1) {
       break;
@@ -236,7 +295,9 @@ bool aead_seal_into(const Key& key, std::span<const std::uint8_t> nonce,
     }
     ok = true;
   } while (false);
-  EVP_CIPHER_CTX_free(ctx);
+  if (!ok) {
+    slot.drop();
+  }
   return ok;
 }
 
@@ -248,22 +309,15 @@ bool aead_open_into(const Key& key, std::span<const std::uint8_t> nonce,
   }
   const std::size_t ct_len = sealed.size() - kTagLen;
 
-  bool ok = false;
-  EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+  thread_local EvpCtxSlot slot;
+  EVP_CIPHER_CTX* ctx = slot.acquire_aead(false);
   if (ctx == nullptr) {
     return false;
   }
+  bool ok = false;
   int n = 0;
   int fin = 0;
   do {
-    if (EVP_DecryptInit_ex(ctx, EVP_chacha20_poly1305(), nullptr, nullptr,
-                           nullptr) != 1) {
-      break;
-    }
-    if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN,
-                            static_cast<int>(kNonceLen), nullptr) != 1) {
-      break;
-    }
     if (EVP_DecryptInit_ex(ctx, nullptr, nullptr, key.data(), nonce.data()) !=
         1) {
       break;
@@ -290,7 +344,9 @@ bool aead_open_into(const Key& key, std::span<const std::uint8_t> nonce,
     }
     ok = static_cast<std::size_t>(fin) == 0;
   } while (false);
-  EVP_CIPHER_CTX_free(ctx);
+  if (!ok) {
+    slot.drop();
+  }
   return ok;
 }
 
@@ -305,7 +361,8 @@ bool chacha20_keystream(const Key& key,
   std::array<std::uint8_t, 16> iv{};
   std::memcpy(iv.data() + 4, nonce.data(), kNonceLen);
 
-  EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+  thread_local EvpCtxSlot slot;
+  EVP_CIPHER_CTX* ctx = slot.acquire_chacha20();
   if (ctx == nullptr) {
     return false;
   }
@@ -313,8 +370,7 @@ bool chacha20_keystream(const Key& key,
   std::array<std::uint8_t, 256> zeros{};
   std::size_t off = 0;
   do {
-    if (EVP_EncryptInit_ex(ctx, EVP_chacha20(), nullptr, key.data(),
-                           iv.data()) != 1) {
+    if (EVP_EncryptInit_ex(ctx, nullptr, nullptr, key.data(), iv.data()) != 1) {
       break;
     }
     while (off < out.size()) {
@@ -333,7 +389,9 @@ bool chacha20_keystream(const Key& key,
     }
     ok = true;
   } while (false);
-  EVP_CIPHER_CTX_free(ctx);
+  if (!ok) {
+    slot.drop();
+  }
   return ok;
 }
 

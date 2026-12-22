@@ -6,16 +6,15 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <vector>
 
-// SOCKS5(RFC 1928) 里唯一对本项目有意义的那一半: UDP ASSOCIATE.
+// SOCKS5(RFC 1928) 的控制面: UDP ASSOCIATE 与 (可选的) TCP CONNECT.
 //
-// 为什么只做 UDP: 这个加速器只承载 UDP 游戏流量. 做 CONNECT 不是"多一个命令",
-// 而是要在这条不可靠, 不保序, 不重传的链路上重新造一遍可靠有序流 — 重传,
-// 排序, 流控, 窗口, 一个都跑不掉, 而它们在游戏流量上一个字节都用不上. 控制
-// 连接确实要 TCP, 但那是**本机应用与本地代理之间**的连接, 从不进隧道.
+// UDP 数据走现有信封; CONNECT 由接管回调交给独立的可靠流模块, 控制连接本身
+// 在握手完成后也会移交出去. 没有回调时 CONNECT 仍明确回 0x07.
 namespace ga::proxy {
 
 inline constexpr std::uint8_t kSocksVersion = 0x05;
@@ -30,8 +29,18 @@ inline constexpr std::uint8_t kAtypDomain = 0x03;
 inline constexpr std::uint8_t kAtypIpv6 = 0x04;
 
 inline constexpr std::uint8_t kRepSuccess = 0x00;
+inline constexpr std::uint8_t kRepGeneralFailure = 0x01;
+inline constexpr std::uint8_t kRepConnectionNotAllowed = 0x02;
+inline constexpr std::uint8_t kRepNetworkUnreachable = 0x03;
+inline constexpr std::uint8_t kRepHostUnreachable = 0x04;
+inline constexpr std::uint8_t kRepConnectionRefused = 0x05;
+inline constexpr std::uint8_t kRepTtlExpired = 0x06;
 inline constexpr std::uint8_t kRepCmdNotSupported = 0x07;
 inline constexpr std::uint8_t kRepAtypNotSupported = 0x08;
+
+// 写一条完整 SOCKS5 应答 (BND=0.0.0.0:0). 本地控制/TCP 连接是非阻塞的,
+// 10 字节写通常一次完成; 失败返回 false, 调用方负责关闭 fd.
+bool send_socks5_reply(int fd, std::uint8_t rep);
 
 // ── 隧道载荷信封 ────────────────────────────────────────────────────────────
 //
@@ -160,8 +169,20 @@ bool resolve_domain(const std::string& host, std::uint16_t port,
 // 这里没有任何东西值得为它加锁.
 class Socks5Server {
  public:
+  // CONNECT 请求移交. target 是 RFC 1928 请求里的 ATYP|ADDR|PORT (与隧道信封
+  // 同形), fd 所有权同时交给回调; 回调必须负责回 SOCKS5 应答或关闭 fd.
+  struct ConnectRequest {
+    int fd = -1;
+    std::vector<std::uint8_t> target;
+  };
+  using ConnectHandler = std::function<void(ConnectRequest&&)>;
+
   Socks5Server() = default;
   ~Socks5Server();
+
+  void set_connect_handler(ConnectHandler handler) {
+    connect_handler_ = std::move(handler);
+  }
 
   Socks5Server(const Socks5Server&) = delete;
   Socks5Server& operator=(const Socks5Server&) = delete;
@@ -203,6 +224,7 @@ class Socks5Server {
   std::uint16_t port_ = 0;
   sockaddr_storage relay_ep_{};
   std::vector<Conn> conns_;
+  ConnectHandler connect_handler_;
   int assoc_ = 0;
   std::uint64_t accepted_ = 0;
   std::uint64_t rejected_ = 0;

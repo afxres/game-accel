@@ -483,8 +483,8 @@ TEST_SUITE("session_edges") {
       CHECK(f.rx->stats().rx_outer_bad == before + 1);
     };
 
-    // 保留类型.
-    expect_outer_bad(patch(base, 1, 7));
+    // 保留类型 (7 现在是 kRecordStream).
+    expect_outer_bad(patch(base, 1, 8));
     // len < tag: 解不出任何明文.
     expect_outer_bad(patch(patch(base, 2, 0), 3, 0));
     // 未知 kind.

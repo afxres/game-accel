@@ -1,0 +1,108 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+#include "wire/rate_probe.h"
+
+// 一条路径共享的速率估计与带宽预算.
+//
+// 之前 UDP stream 的 SendPacer 与 TCP 代理各自持有一个 RateProbe: 两条路径
+// 各爬各的 (都在 320 kbps 起步), 每次重连各自重置, 还会把对方造成的排队算成
+// 自己的拥塞. 这条路径实际只有一个瓶颈, 估计也应当只有一份.
+//
+// 预算分配: 探测到的总速率 R 只放行 90%, 留 10% 给 critical 和瓶颈队列;
+// UDP stream 仍最多吃 0.70R; TCP 使用 "0.90R - 最近 UDP 实际用量", 空闲时
+// 可以用满 0.90R, 不把总带宽超卖. 丢包只做温和折扣, 不再把速率按档位直接
+// 打到 128 kbps 地板.
+namespace ga::wire {
+
+struct LinkBudgetConfig {
+  RateProbeConfig probe{};
+  // 总预算里允许发送类占用的比例; 余下的是 critical/队列余量.
+  double usable_share = 0.90;
+  // UDP stream 最多占用探测速率的比例 (沿用原 PaceConfig::stream_share).
+  double udp_stream_share = 0.70;
+  // TCP 预算的下限 (bps). 极小速率/极端丢包下仍保留一个可工作的底.
+  double tcp_min_bps = 64'000.0;
+  // 抬速/反馈节拍, 与 PING/PONG 10Hz 对齐.
+  std::int64_t tick_ns = 100'000'000;
+  // 最近这么久内有积压, 才认为这条路径在参与探测 (RTT 尖刺才算拥塞).
+  std::int64_t backlog_hold_ns = 300'000'000;
+  // UDP 实际用量 EWMA 的时间常数.
+  std::int64_t udp_rate_tau_ns = 200'000'000;
+  // 同一条路径空闲超过这么久再连上时, 不沿用旧容量估计.
+  std::int64_t session_reset_ns = 600'000'000'000;
+};
+
+class LinkBudget {
+ public:
+  static LinkBudgetConfig default_config();
+
+  // 首次配置. 只调用一次; 之后跨会话保留速率估计.
+  void configure(const LinkBudgetConfig& cfg, std::int64_t now_ns);
+  bool configured() const { return configured_; }
+  const LinkBudgetConfig& config() const { return cfg_; }
+
+  // 每次会话建立时调用. peer_key 变化或空闲过久则重置到初始速率; 同一路径
+  // 的重连保留上次估计, 只清掉暂停/陈旧样本这些瞬时状态.
+  void begin_session(const std::string& peer_key, std::int64_t now_ns);
+  const std::string& peer_key() const { return peer_key_; }
+
+  // 最近一次 UDP 丢包估计 (<0 = 未知). 只影响 TCP 的温和折扣.
+  void set_loss(double loss);
+  double loss() const { return loss_; }
+  double loss_scale() const;
+
+  // PONG RTT 样本. 同一时刻同一 RTT 的重复调用会被去重 (UDP/TCP 两边可能
+  // 都转发同一个样本). 10Hz 采样, 同时维护 srtt/rttvar 给窗口和 RTO 用.
+  void on_rtt_sample(std::int64_t rtt_ns, std::int64_t now_ns);
+
+  // 有发送积压 (UDP stream 队列非空, TCP 可读数据被令牌/窗口卡住).
+  void note_backlog(std::int64_t now_ns);
+  void note_udp_stream_tx(std::size_t bytes, std::int64_t now_ns);
+  void note_frame_bytes(std::size_t bytes);
+
+  // 主循环每轮调用; 内部按 tick_ns 节流. 处理 UDP 用量衰减与抬速.
+  void tick(std::int64_t now_ns);
+
+  bool paused(std::int64_t now_ns) const;
+  std::int64_t paused_until_ns() const;
+  bool congested(std::int64_t now_ns) const;
+
+  double rate_bps() const;
+  double udp_stream_bps() const;
+  double udp_recent_bps() const;
+  // TCP 当前可用预算: (0.90R - 最近 UDP stream 实际用量) * 温和丢包折扣,
+  // 不低于 tcp_min_bps. 不包含调用方自己的显式硬上限.
+  double tcp_budget_bps() const;
+
+  std::int64_t srtt_ns() const { return srtt_ns_; }
+  std::int64_t rtt_var_ns() const { return rttvar_ns_; }
+  std::int64_t last_rtt_ns() const { return last_rtt_ns_; }
+  const RateProbeStats& probe_stats() const { return probe_.stats(); }
+  std::int64_t next_deadline_ns() const;
+
+ private:
+  void reset_state(std::int64_t now_ns, bool keep_rate);
+
+  LinkBudgetConfig cfg_{};
+  RateProbe probe_;
+  bool configured_ = false;
+  std::string peer_key_;
+  std::int64_t last_seen_ns_ = 0;
+  std::int64_t last_tick_ns_ = 0;
+  std::int64_t next_tick_ns_ = 0;
+  std::int64_t last_backlog_ns_ = 0;
+  double udp_tx_pending_bytes_ = 0.0;
+  double udp_recent_bps_ = 0.0;
+  double loss_ = -1.0;
+  std::int64_t srtt_ns_ = 0;
+  std::int64_t rttvar_ns_ = 0;
+  std::int64_t last_rtt_ns_ = 0;
+  std::int64_t last_input_rtt_ns_ = -1;
+  std::int64_t last_input_now_ns_ = -1;
+};
+
+}  // namespace ga::wire

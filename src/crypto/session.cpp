@@ -403,6 +403,7 @@ Session::~Session() {
   wipe_key_schedule(&keys_);
   ga::crypto::wipe(outer_tx_.data(), outer_tx_.size());
   ga::crypto::wipe(outer_rx_.data(), outer_rx_.size());
+  ga::crypto::wipe(rand_pool_.data(), rand_pool_.size());
 }
 
 bool Session::seal(std::span<const std::uint8_t> plain,
@@ -444,6 +445,28 @@ bool Session::mask12(const Key& key,
       *out);
 }
 
+bool Session::take_random(std::uint8_t* dst, std::size_t len) {
+  if (len == 0) {
+    return true;
+  }
+  if (dst == nullptr) {
+    return false;
+  }
+  if (len > rand_pool_.size()) {
+    return random_bytes(dst, len);
+  }
+  if (rand_pool_pos_ + len > rand_pool_.size()) {
+    if (!random_bytes(rand_pool_.data(), rand_pool_.size())) {
+      rand_pool_pos_ = rand_pool_.size();
+      return false;
+    }
+    rand_pool_pos_ = 0;
+  }
+  std::memcpy(dst, rand_pool_.data() + rand_pool_pos_, len);
+  rand_pool_pos_ += len;
+  return true;
+}
+
 bool Session::seal_with_type(std::span<const std::uint8_t> plain,
                              std::uint8_t type,
                              std::vector<std::uint8_t>* out) {
@@ -467,7 +490,7 @@ bool Session::seal_with_type(std::span<const std::uint8_t> plain,
   std::size_t pad = 0;
   if (control) {
     std::uint8_t r = 0;
-    if (!random_bytes(&r, 1)) {
+    if (!take_random(&r, 1)) {
       return false;
     }
     constexpr std::size_t kSpan = kControlWireMax - kControlWireMin + 1;
@@ -477,7 +500,7 @@ bool Session::seal_with_type(std::span<const std::uint8_t> plain,
     }
   }
   out->resize(core + pad);
-  if (!random_bytes(out->data(), kOuterSeedLen)) {
+  if (!take_random(out->data(), kOuterSeedLen)) {
     out->clear();
     return false;
   }
@@ -513,7 +536,7 @@ bool Session::seal_with_type(std::span<const std::uint8_t> plain,
     out->clear();
     return false;
   }
-  if (pad > 0 && !random_bytes(out->data() + core, pad)) {
+  if (pad > 0 && !take_random(out->data() + core, pad)) {
     out->clear();
     return false;
   }
@@ -576,7 +599,7 @@ bool Session::unwrap_impl(std::span<const std::uint8_t> dg, OuterHeader* out,
 
     if (out->type != kRecordData && out->type != kRecordPad &&
         out->type != kRecordFeedback && out->type != kRecordPing &&
-        out->type != kRecordPong) {
+        out->type != kRecordPong && out->type != kRecordStream) {
       bad();
       return false;
     }
@@ -677,7 +700,7 @@ bool Session::seal_shard_header(std::span<const std::uint8_t> inner,
   if (!outer_ready_ || inner.size() != kOuterShardHdrLen) {
     return false;
   }
-  if (!random_bytes(out.data(), kOuterSeedLen)) {
+  if (!take_random(out.data(), kOuterSeedLen)) {
     return false;
   }
   std::array<std::uint8_t, kOuterMaskedLen> plain{};

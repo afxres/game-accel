@@ -28,7 +28,7 @@ void encode_fec_params(const FecParams& p,
   if (out == nullptr) {
     return;
   }
-  (*out)[0] = p.enabled ? 0x01u : 0x00u;
+  (*out)[0] = (p.enabled ? 0x01u : 0x00u) | (p.tcp ? 0x02u : 0x00u);
   (*out)[1] = p.cls;
   (*out)[2] = p.k;
   (*out)[3] = p.max_m;
@@ -43,14 +43,15 @@ bool decode_fec_params(std::span<const std::uint8_t> in, FecParams* out) {
   if (out == nullptr || in.size() != kFecParamsLen) {
     return false;
   }
-  // 标志位只定义了 bit0 (enabled); 其余位仍必须为 0.
-  if ((in[0] & ~0x01u) != 0) {
+  // 标志位只定义了 bit0 (enabled) 与 bit1 (tcp); 其余位仍必须为 0.
+  if ((in[0] & ~0x03u) != 0) {
     return false;
   }
   if (in[1] > fec::kTrafficClassMax && in[1] != fec::kAdaptiveMode) {
     return false;
   }
   out->enabled = (in[0] & 0x01u) != 0;
+  out->tcp = (in[0] & 0x02u) != 0;
   out->cls = in[1];
   out->k = in[2];
   out->max_m = in[3];
@@ -65,6 +66,7 @@ bool decode_fec_params(std::span<const std::uint8_t> in, FecParams* out) {
 FecDecision decide_fec_params(const FecParams& req) {
   FecDecision d;
   d.effective = req;
+  d.effective.tcp = req.tcp;
   if (!req.enabled) {
     // 关着 FEC 时其余字段没有含义, 原样回显即可: 客户端会忽略它们, 而这里
     // 拒绝一个不会生效的字段只会让"想关 FEC 却关不掉".

@@ -235,6 +235,10 @@ class Session {
   // 上调用 HKDF (keys.cpp 的 hkdf 每次都要 EVP_KDF_fetch, 3–5µs/次).
   bool mask12(const Key& key, std::span<const std::uint8_t, kOuterSeedLen> seed,
               std::array<std::uint8_t, kOuterMaskedLen>* out) const;
+  // 一次取一池公开随机字节, 分给记录 seed / 控制填充 / 片头 seed. 它们会
+  // 原样上线, 不是密钥; 但 seed 决定 mask12 的 ChaCha20 nonce, 每条记录
+  // 必须互不相同, 所以这里只减少 RAND_bytes 的调用次数, 不退化成固定值.
+  bool take_random(std::uint8_t* dst, std::size_t len);
 
   Role role_;
   KeySchedule keys_{};
@@ -242,6 +246,9 @@ class Session {
   Key outer_rx_{};
   bool outer_ready_ = false;
   std::uint64_t tx_counter_ = 0;
+  static constexpr std::size_t kRandPoolBytes = 1024;
+  std::array<std::uint8_t, kRandPoolBytes> rand_pool_{};
+  std::size_t rand_pool_pos_ = kRandPoolBytes;
   ReplayWindow window_{};
   // 块模式单独一套窗口: 记录模式和块模式可能在同一进程里并存 (握手期用记录,
   // 稳态用块), 共用一套 8192 位窗口会让两边的编号互相挤占 —

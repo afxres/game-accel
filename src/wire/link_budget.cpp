@@ -1,0 +1,222 @@
+#include "wire/link_budget.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace ga::wire {
+
+LinkBudgetConfig LinkBudget::default_config() {
+  LinkBudgetConfig c;
+  // 比原 UDP stream 的慢探测快一档: 4 Mbps 起步, 每 100ms ×1.25 + 100kbps.
+  // 400 Mbps 路径在约 2 秒连续积压下爬到上限附近; 原 320 kbps 的慢探测
+  // 第一拍就超过.
+  c.probe.initial_bps = 4'000'000.0;
+  c.probe.min_bps = 256'000.0;
+  c.probe.max_bps = 200'000'000.0;
+  c.probe.growth = 1.25;
+  c.probe.growth_add_bps = 100'000.0;
+  c.probe.backoff = 0.65;
+  // 余量设 20ms: 1Mbit 之类小瓶颈上, 35ms 容忍会让 stream 在退让前把队列
+  // 堆到百毫秒级; 20ms 仍能容忍 WiFi 常态抖动, 同时让 critical 延迟留在
+  // 可玩范围. 单次越线只削速/暂停, 连续两次或严重越线才乘性退让.
+  c.probe.rtt_slack_ns = 20'000'000;
+  c.probe.rtt_ratio = 0.25;
+  c.probe.frame_ser_cap_ns = 6'000'000;
+  c.probe.congestion_hold_ns = 1'000'000'000;
+  c.probe.backoff_min_gap_ns = 250'000'000;
+  c.probe.stream_pause_ns = 80'000'000;
+  c.probe.grow_cooldown_ns = 300'000'000;
+  c.probe.high_trim = 0.9;
+  c.probe.rtt_stale_ns = 400'000'000;
+  // 本对象不喂 delivered_bps 样本, 关闭交付比拥塞判据.
+  c.probe.loss_congest_feedback = 1'000'000;
+  return c;
+}
+
+void LinkBudget::configure(const LinkBudgetConfig& cfg, std::int64_t now_ns) {
+  cfg_ = cfg;
+  if (cfg_.tick_ns <= 0) {
+    cfg_.tick_ns = 100'000'000;
+  }
+  if (cfg_.backlog_hold_ns <= 0) {
+    cfg_.backlog_hold_ns = 300'000'000;
+  }
+  if (cfg_.udp_rate_tau_ns <= 0) {
+    cfg_.udp_rate_tau_ns = 200'000'000;
+  }
+  configured_ = true;
+  peer_key_.clear();
+  last_seen_ns_ = now_ns;
+  last_tick_ns_ = now_ns;
+  next_tick_ns_ = now_ns;
+  loss_ = -1.0;
+  probe_.configure(cfg_.probe, now_ns);
+  reset_state(now_ns, false);
+}
+
+void LinkBudget::reset_state(std::int64_t now_ns, bool keep_rate) {
+  if (!keep_rate) {
+    probe_.configure(cfg_.probe, now_ns);
+  } else {
+    probe_.reset_transient(now_ns);
+  }
+  last_backlog_ns_ = 0;
+  udp_tx_pending_bytes_ = 0.0;
+  udp_recent_bps_ = 0.0;
+  srtt_ns_ = 0;
+  rttvar_ns_ = 0;
+  last_rtt_ns_ = 0;
+  last_input_rtt_ns_ = -1;
+  last_input_now_ns_ = -1;
+  last_tick_ns_ = now_ns;
+  next_tick_ns_ = now_ns;
+}
+
+void LinkBudget::begin_session(const std::string& peer_key,
+                               std::int64_t now_ns) {
+  if (!configured_) {
+    configure(LinkBudgetConfig{}, now_ns);
+  }
+  const bool same = !peer_key_.empty() && peer_key == peer_key_ &&
+                    last_seen_ns_ > 0 &&
+                    now_ns - last_seen_ns_ <= cfg_.session_reset_ns;
+  if (same) {
+    // 同一路径重连: 保留上次容量估计, 清瞬时状态.
+    probe_.reset_transient(now_ns);
+    last_backlog_ns_ = 0;
+    udp_tx_pending_bytes_ = 0.0;
+    udp_recent_bps_ = 0.0;
+    last_input_rtt_ns_ = -1;
+    last_input_now_ns_ = -1;
+    last_tick_ns_ = now_ns;
+    next_tick_ns_ = now_ns;
+  } else {
+    peer_key_ = peer_key;
+    reset_state(now_ns, false);
+  }
+  last_seen_ns_ = now_ns;
+}
+
+void LinkBudget::set_loss(double loss) { loss_ = loss; }
+
+double LinkBudget::loss_scale() const {
+  if (!(loss_ >= 0.0)) {
+    return 1.0;
+  }
+  if (loss_ >= 0.15) {
+    return 0.50;
+  }
+  if (loss_ >= 0.08) {
+    return 0.75;
+  }
+  if (loss_ >= 0.03) {
+    return 0.90;
+  }
+  return 1.0;
+}
+
+void LinkBudget::on_rtt_sample(std::int64_t rtt_ns, std::int64_t now_ns) {
+  if (!configured_ || rtt_ns <= 0) {
+    return;
+  }
+  if (now_ns == last_input_now_ns_ && rtt_ns == last_input_rtt_ns_) {
+    return;  // UDP/TCP 两条路径都转发了同一个 PONG
+  }
+  last_input_now_ns_ = now_ns;
+  last_input_rtt_ns_ = rtt_ns;
+  const bool active = last_backlog_ns_ != 0 &&
+                      now_ns - last_backlog_ns_ <= cfg_.backlog_hold_ns;
+  probe_.on_rtt_sample(rtt_ns, now_ns, active);
+  last_rtt_ns_ = rtt_ns;
+  if (srtt_ns_ <= 0) {
+    srtt_ns_ = rtt_ns;
+    rttvar_ns_ = rtt_ns / 2;
+  } else {
+    const std::int64_t err =
+        rtt_ns > srtt_ns_ ? rtt_ns - srtt_ns_ : srtt_ns_ - rtt_ns;
+    rttvar_ns_ = (3 * rttvar_ns_ + err) / 4;
+    srtt_ns_ = (7 * srtt_ns_ + rtt_ns) / 8;
+  }
+  last_seen_ns_ = now_ns;
+}
+
+void LinkBudget::note_backlog(std::int64_t now_ns) {
+  last_backlog_ns_ = now_ns;
+  last_seen_ns_ = now_ns;
+}
+
+void LinkBudget::note_udp_stream_tx(std::size_t bytes, std::int64_t now_ns) {
+  udp_tx_pending_bytes_ += static_cast<double>(bytes);
+  last_seen_ns_ = now_ns;
+}
+
+void LinkBudget::note_frame_bytes(std::size_t bytes) {
+  probe_.note_frame_bytes(bytes);
+}
+
+void LinkBudget::tick(std::int64_t now_ns) {
+  if (!configured_ || now_ns < next_tick_ns_) {
+    return;
+  }
+  const std::int64_t dt_ns = last_tick_ns_ > 0 && now_ns > last_tick_ns_
+                                 ? now_ns - last_tick_ns_
+                                 : cfg_.tick_ns;
+  last_tick_ns_ = now_ns;
+  next_tick_ns_ = now_ns + cfg_.tick_ns;
+  const double dt_s = static_cast<double>(dt_ns) / 1e9;
+  if (dt_s > 0.0) {
+    const double inst_bps = udp_tx_pending_bytes_ * 8.0 / dt_s;
+    udp_tx_pending_bytes_ = 0.0;
+    const double tau_s = static_cast<double>(cfg_.udp_rate_tau_ns) / 1e9;
+    const double alpha = 1.0 - std::exp(-dt_s / std::max(tau_s, 1e-3));
+    udp_recent_bps_ += alpha * (inst_bps - udp_recent_bps_);
+    if (udp_recent_bps_ < 1.0) {
+      udp_recent_bps_ = 0.0;
+    }
+  }
+  const bool active = last_backlog_ns_ != 0 &&
+                      now_ns - last_backlog_ns_ <= cfg_.backlog_hold_ns;
+  probe_.on_feedback(now_ns, active, active, false, 0.0, 0, 0);
+  if (active) {
+    last_seen_ns_ = now_ns;
+  }
+}
+
+bool LinkBudget::paused(std::int64_t now_ns) const {
+  return configured_ && probe_.paused(now_ns);
+}
+
+std::int64_t LinkBudget::paused_until_ns() const {
+  return probe_.paused_until_ns();
+}
+
+bool LinkBudget::congested(std::int64_t now_ns) const {
+  return configured_ && probe_.congested(now_ns);
+}
+
+double LinkBudget::rate_bps() const {
+  return configured_ ? probe_.rate_bps() : 0.0;
+}
+
+double LinkBudget::udp_stream_bps() const {
+  return rate_bps() * cfg_.udp_stream_share;
+}
+
+double LinkBudget::udp_recent_bps() const { return udp_recent_bps_; }
+
+double LinkBudget::tcp_budget_bps() const {
+  if (!configured_) {
+    return 0.0;
+  }
+  const double usable = rate_bps() * cfg_.usable_share;
+  const double udp = std::min(usable, udp_recent_bps_);
+  const double raw = std::max(0.0, usable - udp);
+  return std::max(cfg_.tcp_min_bps, raw * loss_scale());
+}
+
+std::int64_t LinkBudget::next_deadline_ns() const {
+  return configured_ ? next_tick_ns_ : std::numeric_limits<std::int64_t>::max();
+}
+
+}  // namespace ga::wire

@@ -1,0 +1,145 @@
+#include <cstdint>
+#include <memory>
+
+#include "doctest.h"
+#include "wire/link_budget.h"
+
+using ga::wire::LinkBudget;
+using ga::wire::LinkBudgetConfig;
+
+namespace {
+constexpr std::int64_t kMs = 1'000'000;
+}
+
+TEST_CASE("LinkBudget: 默认从 4 Mbps 起步, 预算按 90% 与 UDP 70% 分配") {
+  LinkBudget b;
+  b.configure(LinkBudget::default_config(), 0);
+  CHECK(b.rate_bps() == doctest::Approx(4'000'000.0));
+  CHECK(b.udp_stream_bps() == doctest::Approx(4'000'000.0 * 0.70));
+  // UDP 空闲时 TCP 可用 0.90R.
+  CHECK(b.tcp_budget_bps() == doctest::Approx(3'600'000.0));
+  CHECK(b.next_deadline_ns() == 0);
+}
+
+TEST_CASE("LinkBudget: 有积压 + 干净 RTT 才抬速, 空闲不涨") {
+  LinkBudget b;
+  b.configure(LinkBudget::default_config(), 0);
+  // 没有 backlog: 跑多久都不涨.
+  for (int i = 1; i <= 10; ++i) {
+    const std::int64_t t = i * 100 * kMs;
+    b.on_rtt_sample(3 * kMs, t);
+    b.tick(t);
+  }
+  CHECK(b.rate_bps() == doctest::Approx(4'000'000.0));
+
+  b.note_backlog(1'100 * kMs);
+  b.on_rtt_sample(3 * kMs, 1'100 * kMs);
+  b.tick(1'100 * kMs);
+  CHECK(b.rate_bps() == doctest::Approx(4'000'000.0 * 1.25 + 100'000.0));
+
+  // 持续积压与 RTT 干净, 每一拍都涨.
+  for (int i = 1; i <= 5; ++i) {
+    const std::int64_t t = (1'100 + i * 100) * kMs;
+    b.note_backlog(t);
+    b.on_rtt_sample(3 * kMs, t);
+    b.tick(t);
+  }
+  CHECK(b.rate_bps() > 10'000'000.0);
+}
+
+TEST_CASE("LinkBudget: 同路径重连保留速率, 换对端重置") {
+  LinkBudget b;
+  b.configure(LinkBudget::default_config(), 0);
+  b.begin_session("192.0.2.10", 0);
+  const std::int64_t t0 = 1'000 * kMs;
+  b.note_backlog(t0);
+  b.on_rtt_sample(3 * kMs, t0);
+  b.tick(t0);
+  CHECK(b.rate_bps() == doctest::Approx(5'100'000.0));
+
+  b.begin_session("192.0.2.10", t0 + 100 * kMs);
+  CHECK(b.rate_bps() == doctest::Approx(5'100'000.0));
+  // 空闲超过 session_reset 再连, 从初始重新开始.
+  b.begin_session("192.0.2.10", t0 + 700'000 * kMs);
+  CHECK(b.rate_bps() == doctest::Approx(4'000'000.0));
+
+  // 不同对端立刻重置.
+  const std::int64_t t1 = 800'000 * kMs;
+  b.note_backlog(t1);
+  b.on_rtt_sample(3 * kMs, t1);
+  b.tick(t1);
+  CHECK(b.rate_bps() > 4'000'000.0);
+  b.begin_session("192.0.2.20", t1 + kMs);
+  CHECK(b.rate_bps() == doctest::Approx(4'000'000.0));
+}
+
+TEST_CASE("LinkBudget: UDP 实际用量扣减 TCP 预算, 丢包只做温和折扣") {
+  LinkBudget b;
+  b.configure(LinkBudget::default_config(), 0);
+  // 每 100ms 25KB -> 2 Mbps 的 EWMA 接近 2 Mbps; TCP = 0.9*4M - UDP.
+  for (int i = 0; i < 40; ++i) {
+    b.note_udp_stream_tx(25'000, i * 100 * kMs);
+    b.tick((i + 1) * 100 * kMs);
+  }
+  CHECK(b.udp_recent_bps() > 1'500'000.0);
+  CHECK(b.udp_recent_bps() < 2'500'000.0);
+  const double base = 4'000'000.0 * 0.90;
+  CHECK(b.tcp_budget_bps() <= base - 1'500'000.0 + 1.0);
+  CHECK(b.tcp_budget_bps() >= base - 2'500'000.0 - 1.0);
+
+  // 10% 丢包: 0.75 折扣, 不是打到 128 kbps 地板.
+  const double clean = b.tcp_budget_bps();
+  b.set_loss(0.10);
+  CHECK(b.loss_scale() == doctest::Approx(0.75));
+  CHECK(b.tcp_budget_bps() == doctest::Approx(clean * 0.75));
+  b.set_loss(0.20);
+  CHECK(b.loss_scale() == doctest::Approx(0.50));
+  CHECK(b.tcp_budget_bps() == doctest::Approx(clean * 0.50));
+  CHECK(b.tcp_budget_bps() > 64'000.0);
+}
+
+TEST_CASE("LinkBudget: 单次 RTT 尖刺只轻度削速, 连续两次才乘性退让") {
+  LinkBudget b;
+  LinkBudgetConfig c = LinkBudget::default_config();
+  c.probe.initial_bps = 20'000'000.0;
+  c.probe.min_bps = 1'000'000.0;
+  b.configure(c, 0);
+  // now=0 会被当成"没有积压", 所以从 1ms 起算.
+  b.note_backlog(kMs);
+  b.on_rtt_sample(3 * kMs, kMs);
+  b.tick(100 * kMs);
+  const double grown = b.rate_bps();
+  CHECK(grown > 20'000'000.0);
+
+  // 单次 60ms (> 3+35=38ms 阈值, 但 < 严重线 ~143ms): 只削 10%.
+  b.note_backlog(200 * kMs);
+  b.on_rtt_sample(60 * kMs, 200 * kMs);
+  CHECK(b.rate_bps() < grown);
+  CHECK(b.rate_bps() > grown * 0.85);
+  CHECK(b.probe_stats().backed_off == 0);
+
+  // 干净样本打断连击后再来一次尖刺, 仍不乘性退让.
+  b.note_backlog(300 * kMs);
+  b.on_rtt_sample(3 * kMs, 300 * kMs);
+  b.note_backlog(400 * kMs);
+  b.on_rtt_sample(60 * kMs, 400 * kMs);
+  CHECK(b.probe_stats().backed_off == 0);
+
+  // 连续两次越线: 乘性退让并暂停.
+  b.note_backlog(500 * kMs);
+  b.on_rtt_sample(60 * kMs, 500 * kMs);
+  CHECK(b.probe_stats().backed_off == 1);
+  CHECK(b.paused(500 * kMs));
+  CHECK(b.congested(500 * kMs));
+}
+
+TEST_CASE("LinkBudget: 同一 (now, rtt) 样本去重") {
+  LinkBudget b;
+  b.configure(LinkBudget::default_config(), 0);
+  b.note_backlog(100 * kMs);
+  b.on_rtt_sample(100 * kMs, 100 * kMs);
+  // 同一个样本喂两次 (UDP/TCP 两条调用链): 只应算一次越线, 不触发背靠背退让.
+  b.on_rtt_sample(100 * kMs, 100 * kMs);
+  CHECK(b.probe_stats().backed_off == 0);
+  CHECK_FALSE(b.paused(100 * kMs));
+}

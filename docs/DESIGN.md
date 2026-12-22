@@ -293,11 +293,12 @@ k=6/m=3 仍剩约 9.8% 失块, 这种链路加 m 无益, 正确动作是副本�
 
 ## 4. SOCKS5 与中继
 
-### 只做 UDP ASSOCIATE, 信封 = RFC 1928 的 UDP 头去掉 RSV/FRAG
-隧道只承载 UDP 语义, TCP 类 CMD 直接拒绝. 信封复用 `ATYP|ADDR|PORT`, **不再另造格式** —
+### UDP ASSOCIATE 为主, 信封 = RFC 1928 的 UDP 头去掉 RSV/FRAG
+UDP 数据面只承载 datagram 语义. 信封复用 `ATYP|ADDR|PORT`, **不再另造格式** —
 标准字段的含义已经够用, 自造一套只会让抓包的人多学一门方言.
 `RSV` 与 `FRAG` 三个字节去掉: 这两处在本协议里恒为 0, 带上就是纯开销.
-**代价**: 不兼容 `FRAG≠0` 的分片请求 (收到即拒), 也不做 TCP 代理.
+**代价**: 不兼容 `FRAG≠0` 的分片请求 (收到即拒).
+CONNECT 不是把 TCP 塞进这个 UDP 信封, 而是 `--tcp` 打开时的独立流帧路径 (见下节).
 
 ### 域名在出口侧解析, TTL 60s
 在本机解析会把 CDN 选到**用户附近**而不是出口附近, 那正好和加速相反. 所以 ATYP=3 原样带过隧道.
@@ -390,6 +391,109 @@ worker 本来就没有旧流), 恢复后的第一个包会分配新的流 ID.
   "还没握手"共用一个分支, 静默丢弃, 计数不动, 现在同样计入 `trunc`.
 
 **代价**: 超过记录层上限的包直接丢, 不做分片 (真要支持得在应用层加一层分片/重组, 那是另一个特性).
+
+### 可选 TCP CONNECT: fakeTCP 隧道上的最低限度可靠流
+
+目标是"TCP 能用, 不保证速度和延迟". 两端都开 `--tcp`, 服务端还需 `--relay`; 本地仍是
+同一个 SOCKS5 端口: UDP ASSOCIATE 走原信封路径, CONNECT 交给流表. 线上新增记录层帧
+类型 `kRecordStream`, 直接走 `Session::seal_as`, **不经过 FEC 块层** — TCP 自己有内核
+重传, 再套一层块恢复只会增加延迟和冗余. AAD 绑定帧类型, 流帧与 UDP 数据帧不能互换;
+旧端不认该类型会在外层头校验处拒绝, 两端同版本升级.
+
+协议刻意很土: 每条 TCP 流一个单调递增且不复用的 `stream_id`; 数据帧带字节偏移 `seq`,
+累计 ACK 只推进"已写进本地 socket 的连续字节", 接收端缓存有界乱序段并生成最多
+`kMaxSackRanges` 个合并后的 SACK 区间; 发送端据此做选择重传 (只补未 SACK 且不在队列
+里的段), 3 个重复 ACK 触发快速重传, RTO 到期只把最早几个未确认段入重传队列 (不整窗
+倒出, 否则一次假超时就能把队列打成重传风暴). FIN 占一个序号;
+重传必须重新 seal 拿新记录层 counter, 不能重发旧密文 (会被 8192 位重放窗口当重放丢掉).
+没有流迁移或断线续传. 打开流程是 `OPEN -> OPEN_OK/ERR`: 服务端目标 TCP 连接成功后才回
+OK, 客户端才回 SOCKS 成功; 服务端在收到客户端任一帧确认前不读目标数据, 并重发 OPEN_OK.
+
+**流表与回收**: 每会话并发默认 64 (`--tcp-max-streams`, 1..1024), 两端各自限制; 客户端
+表满且无空闲候选时回 SOCKS 失败, 服务端表满回 `OPEN_ERR`, 都不静默淘汰活跃连接.
+`--tcp-idle-ms` (默认 20 分钟, 0 关闭) 只按业务数据刷新: 超时流由任意一端发 RST 并释放
+fd; 表满时优先回收已超空闲阈值的流, 没有候选就拒绝新流. OPEN 失败保留短暂墓碑
+(重复 OPEN 重发错误); 已结束的流收到迟到的 DATA/FIN 回 RST, 避免对端重传到空闲超时.
+由于这是 TCP, 淘汰或回收的结果是应用看到连接断开 — 不像 UDP 流删掉后下个包会重建.
+
+**跟 UDP 共享资源但不互相挤占**: 流帧不经 FEC/块层, 但和 UDP 共用同一条线缆与会话.
+速率估计与发送预算收在 `wire/link_budget.*` 的 `LinkBudget`: 一条路径只有一份探测速率,
+客户端是进程级单例、服务端每个 worker 一份, 按对端 IP 在重连时保留估计 (换对端或空闲
+超过 10 分钟才重置); UDP stream 的 `SendPacer` 与 TCP 流表都从它取预算. 探测由
+`wire/rate_probe.*` 的 `RateProbe` 驱动, RTT 样本来自 10Hz 的 PING/PONG: 4 Mbps 起,
+地板 256 kbps, 探测上限默认 200 Mbps, 由 `--probe-max-kbps` 配置 (0 为不设上限); 有积压且 RTT 新鲜/干净时每 100ms 抬速 (x1.25 +
+100 kbps), 单次 RTT 越线先暂停新发 80ms 并轻削 10%, 连续两次或单个远超阈值乘性退让
+0.65 并保持 1s, 冷却 300ms 后才再探; RTT 余量 20ms, 两次退让最小间隔 250ms. 探测速率
+的 90% 是发送总预算, UDP stream 最多占 70% R, TCP 预算为 `max(64 kbps, 0.90R - 最近
+UDP stream 实际用量)` 再按丢包样本温和折扣 (>=3% / >=8% / >=15% 分别 x0.90 / 0.75 /
+0.50), 不再把速率按档位打到地板. 显式 `--tcp-rate-kbps N` 是 TCP 的硬上限,
+`--probe-max-kbps` 是探测速率本身的封顶 (两端共享的全局预算).
+
+**窗口、RTT 与重传**: TCP 每流窗口 = TCP 预算速率 x 2 x (srtt + min(4*rttvar, srtt)),
+夹在 `[16 KiB, 2 MiB]`, 会话内活跃流平分 `max_total_window_bytes` (8 MiB); 接收端按
+4 MiB 验收乱序段. srtt/rttvar 与 RTO 取 **ACK 实测的数据面 RTT** (从首次发出到被累计
+ACK/SACK 覆盖的时间, 重传过的段按 Karn 跳过), 不拿 PING/PONG 的低延迟样本代替 — 后者
+可能绕开数据队列, 会把窗口和 RTO 都算小. RTO = 2 x (srtt + min(4*rttvar, srtt)), 夹在
+`[200 ms, 4 s]`, 未采到样本前用 200 ms. 发送侧令牌桶突发 `rate x 2 ms` (8 KiB..256 KiB).
+读本地/出口 socket 的默认路径按整帧 `min(1387, 窗口余量, 本轮剩余配额)` 等令牌并直接
+`recv`, 不再每帧查 `FIONREAD`: 只有令牌不足一整帧时才查 `FIONREAD`, 看是不是只有一小段
+可读数据 (够发就走小帧, 不够则计 `thr` 并返回等下一拍). 每流缓存 `FIONREAD` 的下界
+`rx_pending_hint` (每次 recv 扣掉读走字节; 对端新到数据只会让它变大), 因此它 `>= 1387`
+时 `append_pollfds` / `next_deadline_ns` / `read_and_send` 都不必进 ioctl; 每流每轮最多
+读 128 KiB. 接收端延迟 ACK: 每 8 个按序 DATA 或 5ms 定时回一个, 乱序/重复/FIN 立即回. 这让单核上的 ACK 包数
+不再吞掉吞吐 (每 2 帧回 ACK 时高吞吐下 ACK 帧数可达 DATA 的一半, 实测把吞吐卡在
+~30 Mbps). 主循环在上一轮 `cable->recv` 读到包时不立刻再 `poll`, 连续从队列取下一发.
+每个会话的 TCP 活跃流也让 `--business-idle-ms` 看到业务帧, 不会在长连接活着时把会话断掉.
+
+**失效语义**: 会话中断 / rekey 失败 / 业务空闲到点时, 所有 TCP 流收 RST 并关闭本地与
+出口 fd; 本地 SOCKS 监听不动, 下一个 CONNECT 触发按需重连. `--fec` 与 `--tcp` 可以同时
+开但互不进入对方路径. **实测** (netns fakeTCP 双向 5% 丢包 + 20ms 延迟, `--tcp-rate-kbps
+8192`): 单流 4 KiB 回显与半关闭, 双子流并发, 目标拒绝映射 0x05, 满员拒绝后活跃流持续
+数据续命, 无数据超时回收并释放容量后新流成功; 同条件 `scripts/regress-tcp-proxy.sh` 全部通过.
+**压测** (`scripts/stress-tcp-proxy.sh`, netns fakeTCP + veth): 0 丢包 500 顺序建毁 + 160 并发
+建毁 + 64 流满载 (第 65 条被客户端拒绝, 释放后重建成功), 另有 60 次中止关闭/无数据关闭/
+目标拒绝/回显混合操作; 合计 774 个流成功建立, 32 次目标拒绝. 10% / 20% 双向丢包 + 20ms
+延迟下 52 / 10 个流成功建立并完成大块与并发小包/半关闭/立即关闭, 另有 16 / 8 次目标拒绝.
+各轮两端 `streams` 回到 0, `open/fail/full` 与压测端计数一致, timeout/bad/txsfail 为 0,
+fd 与 RSS 不增长. 默认自动探测 (0 档) 下干净 churn 轮两端面板 `rate` 抬到约 11.7 Mbps
+(为探测值 `g` 的 90%) 且 `bo=0`; 10% / 20% 丢包轮的生效 `rate` 分别为 `g` 的 67.5% /
+45% (温和折扣), 不再要求 `bo>=1` 或压到静态档位. 10% 丢包轮抓到过"流表卡 1 条、`bad`
+持续递增"的重复帧死锁, 修复见 `docs/PITFALLS.md` 的 TCP 流代理条; 速率探测/预算/窗口
+由 `tests/test_rate_probe.cpp`, `tests/test_link_budget.cpp` 与 `tests/test_tcp_stream.cpp`
+覆盖.
+
+**跨主机吞吐** (WSL 所在主机经 WiFi 到有线出口节点, 两端 fakeTCP, 2 条并发 TCP 回显流,
+持续 10-22 秒): 整帧化之前平均只有 ~20-30 Mbps, 面板 `thr` 每秒数万次、平均帧长数百字节,
+单核被每包主循环与 ACK 吃满; 改成按整帧 (1387 B) 等令牌、延迟 ACK 每 8 帧、主循环批收、
+ACK RTT 定窗口后, Debug 构建实测上行约 72-91 Mbps、下行约 72-83 Mbps (该组数字是无 `-O`
+的 Debug 构建, 只说明相对提升, 不用于判断绝对 CPU 开销). 同样的长流换 Release 构建后为
+上行 125.9 / 下行 122.0 Mbps; 再做热路径优化 (见上节 `FIONREAD` 下界缓存、批量随机与
+EVP ctx 复用) 后为上行 157.2 / 下行 153.9 Mbps, `txsfail`/`bad` 为 0, 探测速率 162-180
+Mbps, 窗口约 0.8-1.2 MiB. `perf` 采样 (cpu-clock, 9s) 同一时刻客户端约 4.5s CPU (50%
+单核)、服务端约 6.2s (69%), 其中内核网络栈占 57-69%、OpenSSL 占 7-15%、`ga` 自有代码
+约 10%; 同一条路径直连内核 TCP 约 385-425 Mbps (上行) / 566-649 Mbps (下行), 差距仍来自
+单线程用户态每包 syscall/网络栈成本 (raw socket 每包一次 sendto/recvfrom + netfilter).
+因此这是一条"能用"的尽力而为通道, 不是线速替代.
+
+**单机 1 Gbps 探测上限的 profiling 与热路径优化** (本机 netns fakeTCP 无丢包, 单条
+双向回显流, Release 构建, 压测端发送 1 MiB 块持续 9s): 把 `--probe-max-kbps` 设到
+1000000 后探测速率能爬到 300-500 Mbps, 但最初应用侧上下行只有约 95-108 Mbps, 重传率
+和帧丢率很高. `perf` 显示内核网络栈仍占约 78-82%, 用户态热点集中在重传队列/ACK 处理
+以及每包固定开销. 逐项修掉:
+- 主循环 timeout=0 取包路径原本每包还做一次 `poll` + 时钟读取; 改为直接非阻塞
+  `recvfrom`. 同时 `FakeTcpCable::recv` 合并两处收发缓冲清零与一次多余 payload 拷贝.
+- fakeTCP 数据段 1447 B 正好越过默认 1400 B ACK 阈值, 每帧都回一个纯 ACK; 会话选项
+  按 8 帧回一次, 握手完成后用 BPF 在用户态之前把对端纯 ACK 滤掉 (数据段仍带 ack 字段).
+- 收包缓冲从 1 MiB 提高到 4 MiB (内核对 skb 按 truesize 记账, 原缓冲只够几百个包).
+- 重传队列从存整帧载荷改为只存 (stream_id, seq), 发送时按 seq 二分取段; 未确认段
+  标记/SACK 覆盖/查段都从线性扫描改为二分. RTO 只重发最早 8 个缺口, RTO 下限提到
+  200 ms, SACK 区间上限 32 个 (避免漏报缺口导致已收到的段被重发).
+- `checksum_accum` 改为 64 位累加再折叠, `read_and_send`/`Frame` 复用编解码缓冲,
+  `mark_data_sent` 命中队尾走 O(1).
+同样条件修复后应用侧上下行稳定在 180-200 / 150-180 Mbps (单次峰值 199/176), 干净
+链路最终 `txsfail`/`bad` 为 0, 理想运行 retx 为 0, 有竞争时仍会有少量丢包重传.
+剩余瓶颈仍是单线程每包 raw socket/syscall 与内核网络栈, 1 Gbps 探测上限是安全顶
+而不是可达吞吐承诺.
 
 ## 5. 服务端多客户端
 
@@ -670,6 +774,13 @@ FINISH. 代价是任意 72 B 垃圾都会触发 2 次 HKDF; 现有 8 个 worker 
 随机值, 无法再隐藏; 控制帧的尾部 pad 仍是明文随机字节 (不认证). 代价是每包多 8 B
 (记录+8, 片+9) 和一次 ChaCha20 keystream; 控制帧平均多几十字节 pad. 线格式不兼容,
 两端必须同步升级, 不能灰度.
+
+**热路径两处固定开销**: 每记录取 8 B seed 与控制 pad 原来逐条调 `RAND_bytes`, 而 OpenSSL
+3 每次都要走 provider/DRBG 查找; 现在 `Session` 内一次取 1024 B 公开随机池分片使用 (seed
+仍逐条不同, `mask12` 的 nonce 绝不复用). `crypto/keys.*` 的 AEAD 与 ChaCha20 keystream
+原来每次 `EVP_CIPHER_CTX_new/free` 并重查 cipher; 现在按线程方向缓存 ctx, cipher 与
+ivlen 只配一次, 每条记录只换 key 与 nonce, 失败即 drop 下次重建 (跨会话/多代不会带着旧
+状态).
 
 ### 被否决的方案: 空闲触发 + 显式 RST 断开
 早期讨论过"业务空闲 5 分钟 + 会话年龄 10 分钟时, 用显式 RST 断开并重新握手". 它被无缝换代

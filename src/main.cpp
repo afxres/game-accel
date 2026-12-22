@@ -45,10 +45,12 @@
 #include "net/probe_gate.h"
 #include "net/udp_socket.h"
 #include "proxy/socks5.h"
+#include "proxy/tcp_stream.h"
 #include "tools/cli.h"
 #include "tools/fec_tools.h"
 #include "wire/block_link.h"
 #include "wire/fec_negotiation.h"
+#include "wire/link_budget.h"
 
 namespace {
 
@@ -87,6 +89,24 @@ double retry_jitter_ms(double lo, double hi) {
   static thread_local std::mt19937_64 rng{std::random_device{}()};
   std::uniform_real_distribution<double> dist(lo, hi);
   return dist(rng);
+}
+
+// 路径身份只取对端 IP (不含端口): 客户端重连换源端口, 服务端 worker 复用,
+// 但同一 IP 仍是同一条路径. 不同 IP 才重置容量估计.
+std::string peer_path_key(const sockaddr_storage& addr) {
+  char buf[INET6_ADDRSTRLEN] = {};
+  if (addr.ss_family == AF_INET) {
+    const auto* v4 = reinterpret_cast<const sockaddr_in*>(&addr);
+    if (::inet_ntop(AF_INET, &v4->sin_addr, buf, sizeof(buf)) != nullptr) {
+      return std::string(buf);
+    }
+  } else if (addr.ss_family == AF_INET6) {
+    const auto* v6 = reinterpret_cast<const sockaddr_in6*>(&addr);
+    if (::inet_ntop(AF_INET6, &v6->sin6_addr, buf, sizeof(buf)) != nullptr) {
+      return std::string(buf);
+    }
+  }
+  return ga::net::format_addr(addr);
 }
 
 int cmd_version() {
@@ -228,6 +248,7 @@ ga::wire::BlockConfig make_tunnel_block_config(const ga::wire::FecParams& p) {
 ga::wire::FecParams fec_params_from_args(const TunnelArgs& args) {
   ga::wire::FecParams p;
   p.enabled = args.fec;
+  p.tcp = args.tcp;
   if (args.relay_class == "stream") {
     p.cls = static_cast<std::uint8_t>(ga::fec::kClassStream);
   } else if (args.relay_class == "adaptive") {
@@ -324,6 +345,14 @@ double now_ms() {
 
 // 块层要纳秒. 用毫秒的 double 会引入浮点误差, 而这里的比较全是"差了几纳秒"
 // 这种量级 — 死线判断被舍入偏一点, 表现就是"偶发多等一个 poll 周期".
+ga::wire::LinkBudgetConfig budget_config(const TunnelArgs& args) {
+  auto cfg = ga::wire::LinkBudget::default_config();
+  cfg.probe.max_bps = args.probe_max_kbps > 0
+                          ? static_cast<double>(args.probe_max_kbps) * 1000.0
+                          : 0.0;
+  return cfg;
+}
+
 std::int64_t now_ns() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
              Clock::now().time_since_epoch())
@@ -1065,6 +1094,44 @@ void print_cable_panel(const char* who, const ga::net::Cable& cable,
   std::fflush(stdout);
 }
 
+void print_tcp_panel(const char* who,
+                     const ga::proxy::TcpStreamManager::Stats& s,
+                     std::size_t active, int max_streams, double rate_kbps,
+                     std::uint64_t backoffs, double global_kbps,
+                     std::size_t window_bytes) {
+  std::printf(
+      "[%s][tcp] streams %zu/%d  tx %llu  rx %llu  open %llu  fail %llu  "
+      "timeout %llu  connfail %llu  full %llu  idle %llu  retx %llu/%llu  "
+      "ack %llu  rst %llu/%llu  unk %llu  bad %llu  txsfail %llu  fderr %llu  "
+      "thr %llu  rate %dkbps  bo %llu  g %llukbps  win %zu  fast %llu  "
+      "wlim %llu\n",
+      who, active, max_streams,
+      static_cast<unsigned long long>(s.tx_data_bytes),
+      static_cast<unsigned long long>(s.rx_data_bytes),
+      static_cast<unsigned long long>(s.open_ok),
+      static_cast<unsigned long long>(s.open_fail),
+      static_cast<unsigned long long>(s.open_timeout),
+      static_cast<unsigned long long>(s.connect_fail),
+      static_cast<unsigned long long>(s.rejected_full),
+      static_cast<unsigned long long>(s.idle_close),
+      static_cast<unsigned long long>(s.retx_frames),
+      static_cast<unsigned long long>(s.retx_bytes),
+      static_cast<unsigned long long>(s.acks_sent),
+      static_cast<unsigned long long>(s.reset_sent),
+      static_cast<unsigned long long>(s.reset_recv),
+      static_cast<unsigned long long>(s.unknown_stream),
+      static_cast<unsigned long long>(s.bad_frames),
+      static_cast<unsigned long long>(s.send_fail),
+      static_cast<unsigned long long>(s.fd_errors),
+      static_cast<unsigned long long>(s.throttle_waits),
+      static_cast<int>(rate_kbps + 0.5),
+      static_cast<unsigned long long>(backoffs),
+      static_cast<unsigned long long>(global_kbps + 0.5), window_bytes,
+      static_cast<unsigned long long>(s.fast_retx),
+      static_cast<unsigned long long>(s.window_limited));
+  std::fflush(stdout);
+}
+
 int cmd_keygen(int argc, char** argv) {
   std::string out_path;
   for (int i = 0; i < argc; ++i) {
@@ -1354,8 +1421,9 @@ using ga::net::AcceptGate;
 enum class ServeResult { kDone, kFatal };
 
 // 一个 worker 服务一个客户端, 结束后回池子里等下一个 SYN.
-ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
-                             AcceptGate* gate, int wid) {
+ServeResult serve_one_client(
+    const TunnelArgs& args, const ga::crypto::Psk& psk, AcceptGate* gate,
+    int wid, const std::shared_ptr<ga::wire::LinkBudget>& link_budget) {
   // 多 worker 同时打面板, 标签必须带 worker 号, 否则四组计数搅在一起,
   // "哪一个客户端在丢包"这种最基本的问题都答不了.
   const std::string tag = "srv" + std::to_string(wid);
@@ -1450,6 +1518,8 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
   // 块层是否建立, k/m 上限, 片长全部来自客户端的请求 (经校验与夹住).
   ga::wire::FecParams fec_session;
   bool fec_known = false;
+  bool tcp_session = false;
+  std::uint64_t tcp_unexpected = 0;
 
   // 收一个 datagram: 块模式下是片 (≤ shard_max ≤ 1500), 直通模式下是记录
   // (记录头 12 + 明文上限 1400 + tag 16 = 1428). 两者都装得进 1500, 所以
@@ -1475,6 +1545,43 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
   sockaddr_storage last_from{};
   bool have_from = false;
 
+  // TCP 流代理管理器. 流帧走记录层直发, 不进 FEC 块层; 出口目标由本端解析
+  // 并建立非阻塞 TCP 连接. 会话结束时 link_down 会给所有流发 RST 并关闭 fd.
+  std::unique_ptr<ga::proxy::TcpStreamManager> tcp_mgr;
+  if (args.tcp && relay != nullptr) {
+    ga::proxy::TcpStreamManager::Config tcfg;
+    tcfg.server = true;
+    tcfg.max_streams = static_cast<std::size_t>(args.tcp_max_streams);
+    tcfg.idle_timeout_ns =
+        static_cast<std::int64_t>(args.tcp_idle_ms) * 1'000'000;
+    tcfg.rate_cap_bytes_per_sec =
+        args.tcp_rate_kbps > 0
+            ? static_cast<double>(args.tcp_rate_kbps) * 1000.0 / 8.0
+            : 0.0;
+    tcfg.link_budget = link_budget;
+    auto resolver = [&](std::span<const std::uint8_t> target,
+                        std::int64_t now_tns, sockaddr_storage* out) {
+      ga::proxy::Envelope target_env;
+      if (!ga::proxy::parse_envelope(target, &target_env)) {
+        return false;
+      }
+      return relay_target(relay.get(), target_env, now_tns, out);
+    };
+    tcp_mgr = std::make_unique<ga::proxy::TcpStreamManager>(
+        tcfg, ga::proxy::TcpStreamManager::FrameSender{}, resolver);
+    tcp_mgr->set_sender([&](std::span<const std::uint8_t> frame) {
+      if (session == nullptr || !have_from) {
+        return false;
+      }
+      sealed.clear();
+      if (!session->seal_as(ga::crypto::kRecordStream, frame, &sealed)) {
+        return false;
+      }
+      std::string send_err;
+      return cable->send(sealed, last_from, &send_err);
+    });
+  }
+
   LinkSim sim(args.sim_loss);
   // 面板只在统计真的动了才打. 空闲时每周期刷两行, 会把真正值得看的
   // 丢包那几行淹掉 — "时时观察"不等于一直刷屏.
@@ -1482,6 +1589,7 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
   std::uint64_t last_panel_rx_shards = 0;
   LinkWindow link_win;
   PeerFrameLoss frame_loss;
+  double last_tcp_loss = -1.0;
   link_win.configure(args.stats_ms);
   const std::int64_t t0_ns = now_ns();
   const std::int64_t fb_period_ns =
@@ -1590,6 +1698,7 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
     }
     return true;
   };
+  bool skip_poll = false;
 
   for (;;) {
     std::int64_t tns = now_ns();
@@ -1669,47 +1778,57 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
       }
     }
 
-    // 等事件. 线缆和中继流的出口 socket 都在这里: 出口回包必须"一有就醒",
-    // 以前这正是把 recv 超时压到 1ms 的唯一理由 (否则每个包白等一个粒度,
-    // 往返各一次).
-    poll_fds.clear();
-    poll_add(&poll_fds, cable->fd());
-    if (relay != nullptr && session != nullptr) {
-      for (const auto& entry : relay->flows) {
-        poll_add(&poll_fds, entry.second->sock.fd());
+    // 等事件. 上轮刚从一个满队列里取到包时不 poll, 直接再取一发: 满吞吐
+    // 时每包都 poll 一次, 重建一遍 fd 集会把单核先烧完.
+    if (skip_poll) {
+      skip_poll = false;
+      tns = now_ns();
+    } else {
+      poll_fds.clear();
+      poll_add(&poll_fds, cable->fd());
+      if (relay != nullptr && session != nullptr) {
+        for (const auto& entry : relay->flows) {
+          poll_add(&poll_fds, entry.second->sock.fd());
+        }
       }
-    }
-    // 超时取最近的死线. 少算一个都会让对应动作晚半拍, 而"配置写 12ms, 实际
-    // 却是 250ms"正是这个形态.
-    std::int64_t wait_until = earlier(next_stats_ns, next_ping_ns);
-    if (tx != nullptr) {
-      wait_until = earlier(wait_until, next_fb_ns);
-      wait_until = earlier(wait_until, tx->next_deadline_ns(tns));
-    }
-    if (rx != nullptr) {
-      wait_until = earlier(wait_until, rx->next_deadline_ns(tns));
-    }
-    wait_until = earlier(wait_until, cable->next_timer_ns());
-    // 判活本身也是个定时器: 睡过头会把 15s 的断线检测一起拖长. +1ms 是因为
-    // 判据是严格大于 (silent_ms > limit_ms).
-    wait_until = earlier(wait_until, last_rx_ns + (limit_ms + 1) * 1'000'000);
-    if (session != nullptr && args.business_idle_ms > 0) {
-      wait_until =
-          earlier(wait_until,
-                  last_business_ns +
-                      (static_cast<std::int64_t>(args.business_idle_ms) + 1) *
-                          1'000'000);
-    }
-    // rekey 握手过期 (INIT 已处理, 但对端再没动静) 也让主循环醒一次.
-    if (rekey_hs != nullptr) {
-      wait_until = earlier(wait_until, rekey_expire_ns);
-    }
-    wait_events(&poll_fds, wait_until, tns);
-    // 醒来的时间才算数: 上面的 tns 是睡前取的, 而 poll 可能一直睡到死线
-    // (空闲链路上就是下一个 PING). 拿它给 PING 打时间戳, 面板的 rtt 就会
-    // 稳定地比真实往返大 150~250ms, 看起来像线路抖动, 其实是把等待算进去了;
-    // 块层 flush 与反馈帧时间戳同样会晚一个周期.
-    tns = now_ns();
+      if (tcp_mgr != nullptr && tcp_session) {
+        tcp_mgr->append_pollfds(&poll_fds, tns);
+      }
+      // 超时取最近的死线. 少算一个都会让对应动作晚半拍, 而"配置写 12ms, 实际
+      // 却是 250ms"正是这个形态.
+      std::int64_t wait_until = earlier(next_stats_ns, next_ping_ns);
+      if (tx != nullptr) {
+        wait_until = earlier(wait_until, next_fb_ns);
+        wait_until = earlier(wait_until, tx->next_deadline_ns(tns));
+      }
+      if (rx != nullptr) {
+        wait_until = earlier(wait_until, rx->next_deadline_ns(tns));
+      }
+      if (tcp_mgr != nullptr && tcp_session) {
+        wait_until = earlier(wait_until, tcp_mgr->next_deadline_ns(tns));
+      }
+      wait_until = earlier(wait_until, cable->next_timer_ns());
+      // 判活本身也是个定时器: 睡过头会把 15s 的断线检测一起拖长. +1ms 是因为
+      // 判据是严格大于 (silent_ms > limit_ms).
+      wait_until = earlier(wait_until, last_rx_ns + (limit_ms + 1) * 1'000'000);
+      if (session != nullptr && args.business_idle_ms > 0) {
+        wait_until =
+            earlier(wait_until,
+                    last_business_ns +
+                        (static_cast<std::int64_t>(args.business_idle_ms) + 1) *
+                            1'000'000);
+      }
+      // rekey 握手过期 (INIT 已处理, 但对端再没动静) 也让主循环醒一次.
+      if (rekey_hs != nullptr) {
+        wait_until = earlier(wait_until, rekey_expire_ns);
+      }
+      wait_events(&poll_fds, wait_until, tns);
+      // 醒来的时间才算数: 上面的 tns 是睡前取的, 而 poll 可能一直睡到死线
+      // (空闲链路上就是下一个 PING). 拿它给 PING 打时间戳, 面板的 rtt 就会
+      // 稳定地比真实往返大 150~250ms, 看起来像线路抖动, 其实是把等待算进去了;
+      // 块层 flush 与反馈帧时间戳同样会晚一个周期.
+      tns = now_ns();
+    }  // !skip_poll
 
     // 目标 → 客户端. 必须先于 tx->poll: 排在它后面的话, 每个回复都要多等
     // 一整轮 (块模式 3ms, 直通模式 250ms), 而 250ms 在游戏里就是一条命.
@@ -1790,6 +1909,19 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
         send_feedback(*cable, last_from, session, rx.get(), tns, &fb_scratch,
                       &err);
       }
+    }
+    if (tcp_mgr != nullptr && tcp_session) {
+      // 最近一次 UDP 丢包样本持续沿用: 高丢包时心跳本身也可能丢, 样本暂时
+      // 失效时把限速恢复成 100% 正好会在最需要限速的时候放行全部 TCP.
+      double loss = 0.0;
+      if (frame_loss.loss(&loss)) {
+        last_tcp_loss = loss;
+      }
+      tcp_mgr->set_udp_loss(last_tcp_loss);
+      tcp_mgr->poll(tns);
+    }
+    if (link_budget != nullptr) {
+      link_budget->tick(tns);
     }
     // 探活与面板都不吃块层. 以前它们整段挂在 if (tx != nullptr) 里, 服务端在
     // 直通模式 (--relay 但不开 --fec) 下全程静默: 量不到 RTT, 也看不到 relay 的
@@ -1877,6 +2009,13 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
             static_cast<unsigned long long>(relay->expired));
         std::fflush(stdout);
       }
+      if (tcp_mgr != nullptr && tcp_session) {
+        print_tcp_panel(
+            tag.c_str(), tcp_mgr->stats(), tcp_mgr->active_streams(),
+            args.tcp_max_streams, tcp_mgr->effective_rate_bps() / 1000.0,
+            tcp_mgr->rate_backoffs(), tcp_mgr->probed_rate_bps() / 1000.0,
+            tcp_mgr->current_window_bytes());
+      }
     }
     if (rx != nullptr) {
       rx->poll(tns);  // 释放超时的半块, 否则缺片的槽位永远占着
@@ -1887,6 +2026,9 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
     // fakeTCP 的 recv 会在"读不到"时顺手推进延迟 ACK, 语义与之前一致
     // (见 cable.cpp 中那段关于 0 超时的注释).
     const ssize_t got = cable->recv(buf, &from, 0);
+    if (got > 0) {
+      skip_poll = true;
+    }
     if (got < 0) {
       if (errno == ECONNRESET) {
         std::printf("[%s] peer reset the carrier, exiting\n", tag.c_str());
@@ -1924,6 +2066,12 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
                 out.error = d.error;
                 return out;
               }
+              if (want.tcp && !args.tcp) {
+                out.ok = false;
+                out.error = "tcp: server must run with --tcp";
+                return out;
+              }
+              tcp_session = want.tcp;
               if (!d.note.empty()) {
                 std::printf("[%s] fec params clamped: %s\n", tag.c_str(),
                             d.note.c_str());
@@ -1971,6 +2119,21 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
         pending->wipe();
         pending.reset();
         session = sessions.current();
+        // 业务空闲从"会话真正建立"起算. worker 等 SYN/握手的时间不是业务
+        // 空载, 否则短 --business-idle-ms 下客户端刚连上就会被判空闲踢掉.
+        last_business_ns = tns;
+        if (link_budget != nullptr) {
+          link_budget->begin_session(peer_path_key(from), tns);
+        }
+        if (tcp_mgr != nullptr && tcp_session) {
+          // 速率探测和 UDP stream 的整形器一样需要 ~10Hz 的 RTT 样本; 否则
+          // 1s 一次的心跳会把 rtt_stale (400ms) 判成失联并反复退让.
+          if (ping_period_ns > 100'000'000) {
+            ping_period_ns = 100'000'000;
+            next_ping_ns = tns;
+          }
+          tcp_mgr->link_up(tns);
+        }
         if (fec_known && fec_session.enabled) {
           const ga::wire::BlockConfig stream_cfg =
               make_tunnel_block_config(fec_session);
@@ -1980,7 +2143,7 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
                   stream_cfg,
                   static_cast<std::int64_t>(fec_session.crit_gap_ms) *
                       1'000'000));
-          tx->enable_pacing(ga::wire::PaceConfig{}, tns);
+          tx->enable_pacing(ga::wire::PaceConfig{}, tns, link_budget);
           ping_period_ns = 100'000'000;
           next_ping_ns = tns;
           rx = std::make_unique<ga::wire::BlockReceiver>(session, stream_cfg);
@@ -2145,6 +2308,15 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
     if (type == ga::crypto::kRecordPad) {
       continue;
     }
+    if (type == ga::crypto::kRecordStream) {
+      last_business_ns = tns;
+      if (tcp_session && tcp_mgr != nullptr) {
+        tcp_mgr->on_frame(plain, tns);
+      } else {
+        ++tcp_unexpected;
+      }
+      continue;
+    }
     Probe probe;
     if (handle_ping(plain, type, &probe)) {
       if (probe.seq != 0) {
@@ -2164,6 +2336,9 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
         last_pong_ns = tns;
         if (tx != nullptr) {
           tx->on_rtt_sample(ping_rtt_ns, tns);
+        }
+        if (tcp_mgr != nullptr && tcp_session) {
+          tcp_mgr->on_rtt_sample(ping_rtt_ns, tns);
         }
       }
       // 只有周期探测 (seq != 0) 才进丢包对账; rekey 确认 PING 的 PONG
@@ -2242,6 +2417,15 @@ ServeResult serve_one_client(const TunnelArgs& args, const ga::crypto::Psk& psk,
     cable->send(sealed, from, &err);
   }
 
+  if (tcp_mgr != nullptr) {
+    tcp_mgr->link_down(now_ns());
+  }
+  if (tcp_unexpected != 0) {
+    std::printf("[%s] tcp: %llu unexpected stream frame(s) dropped\n",
+                tag.c_str(), static_cast<unsigned long long>(tcp_unexpected));
+    std::fflush(stdout);
+  }
+
   char srv_rtt[32];
   if (rtt_is_fresh(now_ns(), last_pong_ns)) {
     std::snprintf(srv_rtt, sizeof(srv_rtt), "%.2f ms",
@@ -2286,6 +2470,10 @@ int cmd_tunnel_server(int argc, char** argv) {
   if (!validate_tunnel_args(args)) {
     return 2;
   }
+  if (args.tcp && !args.relay) {
+    std::fprintf(stderr, "--tcp on the server requires --relay\n");
+    return 2;
+  }
   ga::crypto::Psk psk{};
   if (!load_psk(args, &psk)) {
     return 2;
@@ -2327,12 +2515,21 @@ int cmd_tunnel_server(int argc, char** argv) {
     std::printf("  exit relay: %s  per-flow sockets  class=negotiated\n",
                 args.relay_bind.c_str());
   }
+  if (args.tcp) {
+    std::printf(
+        "  tcp proxy: max %d streams/session  idle %dms  rate %dkbps%s\n",
+        args.tcp_max_streams, args.tcp_idle_ms, args.tcp_rate_kbps,
+        args.tcp_rate_kbps > 0 ? "" : " (auto probe)");
+  }
   std::fflush(stdout);
 
   for (int i = 0; i < args.workers; ++i) {
     workers.emplace_back([&, i] {
+      auto link_budget = std::make_shared<ga::wire::LinkBudget>();
+      link_budget->configure(budget_config(args), now_ns());
       while (!fatal.load(std::memory_order_relaxed)) {
-        const ServeResult rc = serve_one_client(args, psk, &gate, i);
+        const ServeResult rc =
+            serve_one_client(args, psk, &gate, i, link_budget);
         gate.release(i);
         if (rc == ServeResult::kFatal) {
           fatal.store(true, std::memory_order_relaxed);
@@ -2454,6 +2651,10 @@ int cmd_tunnel_client(int argc, char** argv) {
   if (!validate_tunnel_args(args)) {
     return 2;
   }
+  if (args.tcp && args.socks5_port == 0) {
+    std::fprintf(stderr, "--tcp requires --socks5 on the client\n");
+    return 2;
+  }
   ga::crypto::Psk psk{};
   if (!load_psk(args, &psk)) {
     return 2;
@@ -2491,6 +2692,8 @@ int cmd_tunnel_client(int argc, char** argv) {
   // 传输层. 这正是本阶段不必先给线缆层加五元组分流的原因 — 控制连接是本机
   // TCP, 从不进隧道.
   std::unique_ptr<ga::proxy::Socks5Server> socks5;
+  std::unique_ptr<ga::proxy::TcpStreamManager> tcp_mgr;
+  std::uint64_t tcp_unexpected = 0;
   ga::net::UdpSocket relay_sock;
   std::uint8_t relay_cls = ga::fec::kClassCritical;
   if (args.relay_class == "stream") {
@@ -2602,6 +2805,26 @@ int cmd_tunnel_client(int argc, char** argv) {
     return id;
   };
 
+  // 一条路径共享的速率预算: 客户端只有 --peer 一个对端, 进程级单例, 会话
+  // 重连时保留上次估计; UDP stream 整形器和 TCP 管理器共用这一份.
+  auto link_budget = std::make_shared<ga::wire::LinkBudget>();
+  link_budget->configure(budget_config(args), now_ns());
+
+  if (args.tcp && args.socks5_port != 0) {
+    ga::proxy::TcpStreamManager::Config tcfg;
+    tcfg.server = false;
+    tcfg.max_streams = static_cast<std::size_t>(args.tcp_max_streams);
+    tcfg.idle_timeout_ns =
+        static_cast<std::int64_t>(args.tcp_idle_ms) * 1'000'000;
+    tcfg.rate_cap_bytes_per_sec =
+        args.tcp_rate_kbps > 0
+            ? static_cast<double>(args.tcp_rate_kbps) * 1000.0 / 8.0
+            : 0.0;
+    tcfg.link_budget = link_budget;
+    tcp_mgr = std::make_unique<ga::proxy::TcpStreamManager>(
+        tcfg, ga::proxy::TcpStreamManager::FrameSender{});
+  }
+
   if (args.socks5_port != 0) {
     // TCP 和 UDP 端口空间独立, UDP relay 固定绑与 SOCKS5 控制监听同号的端口:
     // 端口可预测, 防火墙只需按同一个端口号同时放行 TCP 与 UDP.
@@ -2623,10 +2846,22 @@ int cmd_tunnel_client(int argc, char** argv) {
       return 1;
     }
     socks5->set_relay_endpoint(ep);
-    std::printf("  socks5: %s:%u   udp relay %s:%u   class=%s\n",
+    if (tcp_mgr != nullptr) {
+      socks5->set_connect_handler(
+          [&](ga::proxy::Socks5Server::ConnectRequest&& req) {
+            tcp_mgr->on_local_connect(req.fd, req.target, now_ns());
+          });
+    }
+    std::printf("  socks5: %s:%u   udp relay %s:%u   class=%s",
                 args.socks5_bind.c_str(), socks5->port(),
                 args.socks5_bind.c_str(), relay_sock.local_port(),
                 args.relay_class.c_str());
+    if (tcp_mgr != nullptr) {
+      std::printf("   tcp: max %d streams  idle %dms  rate %dkbps%s",
+                  args.tcp_max_streams, args.tcp_idle_ms, args.tcp_rate_kbps,
+                  args.tcp_rate_kbps > 0 ? "" : " (auto probe)");
+    }
+    std::printf("\n");
     std::fflush(stdout);
   }
 
@@ -2683,6 +2918,11 @@ int cmd_tunnel_client(int argc, char** argv) {
       }
       if (socks5 != nullptr) {
         socks5->poll(now_ns());
+      }
+      if (tcp_mgr != nullptr && tcp_mgr->has_pending_open()) {
+        std::printf("local TCP CONNECT; reconnecting\n");
+        std::fflush(stdout);
+        return;
       }
       for (std::size_t i = 0; i < udp_count; ++i) {
         if ((fds[i].revents & POLLIN) != 0) {
@@ -2865,6 +3105,7 @@ int cmd_tunnel_client(int argc, char** argv) {
     std::uint64_t last_panel_rx_shards = 0;
     LinkWindow link_win;
     PeerFrameLoss frame_loss;
+    double last_tcp_loss = -1.0;
     link_win.configure(args.stats_ms);
     const std::int64_t t0_ns = now_ns();
     const std::int64_t fb_period_ns =
@@ -2890,6 +3131,20 @@ int cmd_tunnel_client(int argc, char** argv) {
     std::int64_t last_business_ns = t0_ns;
     const std::uint8_t cls =
         args.critical ? ga::fec::kClassCritical : ga::fec::kClassStream;
+
+    if (tcp_mgr != nullptr) {
+      tcp_mgr->set_sender([&](std::span<const std::uint8_t> frame) {
+        if (session == nullptr || !forwarding_ready) {
+          return false;
+        }
+        sealed.clear();
+        if (!session->seal_as(ga::crypto::kRecordStream, frame, &sealed)) {
+          return false;
+        }
+        std::string send_err;
+        return cable->send(sealed, dst, &send_err);
+      });
+    }
 
     // 一个回显帧对回它的 seq. 直通模式下帧就是整个记录层载荷; 块模式下帧是
     // 从整块重组结果里按长度前缀切出来的一段 — 两种形状走同一个判定.
@@ -3074,6 +3329,7 @@ int cmd_tunnel_client(int argc, char** argv) {
       }
       return true;
     };
+    bool skip_poll = false;
 
     for (;;) {
       const double now = now_ms();
@@ -3149,94 +3405,106 @@ int cmd_tunnel_client(int argc, char** argv) {
       // 等事件: 线缆 + 本地入口 (SOCKS5 的 BND socket, 各静态映射)+ SOCKS5
       // 控制连接. 以前本地入口靠 1ms 的 recv 超时保证"本地包尽快被看见",
       // 代价是空闲时 1000 次/秒空转; 现在有包就醒, 没包就睡.
-      poll_fds.clear();
-      poll_add(&poll_fds, cable->fd());
-      // 本地 UDP 入口只在会话已建立时进 poll: 未建立时我们不读它们 (见下面的
-      // gate), 若仍放进来, poll 会因"一直可读"立刻返回, 主循环空转.
-      if (established) {
-        poll_add(&poll_fds, relay_sock.fd());
-        for (const auto& f : forwards) {
-          poll_add(&poll_fds, f.sock.fd());
-        }
-      }
-      if (socks5 != nullptr) {
-        socks5->append_pollfds(&poll_fds);
-      }
-      std::int64_t wait_until = earlier(next_ping_ns, next_stats_ns);
-      if (tx != nullptr) {
-        wait_until = earlier(wait_until, next_fb_ns);
-        wait_until = earlier(wait_until, tx->next_deadline_ns(tns));
-      }
-      if (rx != nullptr) {
-        wait_until = earlier(wait_until, rx->next_deadline_ns(tns));
-      }
-      // rekey 的两个死线: 重传时刻 (INIT / FINISH+PING) 与确认超时. 不参与
-      // 取最早的话, 它们只能等下一个 ping / 面板周期才被推进, 而那个粒度是秒.
-      if (session != nullptr && args.rekey_ms > 0) {
-        if (rekey_hs != nullptr || sessions.has_staged()) {
-          wait_until =
-              earlier(wait_until, ms_to_deadline(rekey_next_send - now, tns));
-        }
-        if (sessions.has_staged()) {
-          wait_until = earlier(
-              wait_until, ms_to_deadline(rekey_confirm_deadline - now, tns));
-        } else if (established && rekey_hs == nullptr) {
-          wait_until = earlier(wait_until, next_rekey_ns);
-        }
-      }
-      wait_until = earlier(wait_until, cable->next_timer_ns());
-      // 到期动作必须在这次 poll 里就做掉, 不能被线缆的延迟 ACK 定时器拖住:
-      // 它最长 100ms, 而"会话刚建好, 立刻 PING"是握手确认的唯一触发点 —
-      // 睡到 ACK 到点再发 PING, 握手就白多 100ms.
-      if (ping_due && session != nullptr) {
-        wait_until = tns;
-      }
-      if (session == nullptr) {
-        // 握手重传与整体超时. 它们还是 double 毫秒 (重传要带抖动), 换算成
-        // 绝对纳秒才能和别的死线取最早 — 负数由 wait_ms_until 夹到 0.
-        wait_until = earlier(wait_until, ms_to_deadline(next_init - now, tns));
-      }
-      if (!established) {
-        wait_until = earlier(wait_until, ms_to_deadline(deadline - now, tns));
-        if (session != nullptr) {
-          wait_until =
-              earlier(wait_until, ms_to_deadline(next_finish - now, tns));
-          wait_until =
-              earlier(wait_until, ms_to_deadline(confirm_deadline - now, tns));
-        }
-      } else if (!local_ingress) {
-        // 探测模式: 收不齐就到点收工; 下一次发送也是一个死线 (发完以后
-        // next_send 停在过去, 所以只有"还有包要发"时它才参与).
-        wait_until = earlier(wait_until, ms_to_deadline(deadline - now, tns));
-        if (seq < args.count) {
-          wait_until =
-              earlier(wait_until, ms_to_deadline(next_send - now, tns));
-        }
+      if (skip_poll) {
+        skip_poll = false;
+        tns = now_ns();
       } else {
-        // 代理/映射模式: --timeout-ms 没有意义, 唯一的退出条件是链路静默
-        // 超过 --idle-ms (判据与服务端同一套). 这里必须显式转成 int64 —
-        // `(args.idle_ms + 1) * 1'000'000` 是两个 int 相乘, 30s 就溢出了,
-        // 死线会落到过去, 于是 poll 恒 0 超时 (空转), 症状和这次要修的
-        // CPU 问题一模一样.
-        wait_until =
-            earlier(wait_until,
-                    last_rx_ns + (static_cast<std::int64_t>(args.idle_ms) + 1) *
-                                     1'000'000);
-        // 业务闲时同样要参与取最早死线: 否则它只能等下一个 PING 周期才被看见,
-        // 而那个粒度是一秒 (这里只是省一次空转, 判据本身在循环顶部).
-        if (args.business_idle_ms > 0) {
+        poll_fds.clear();
+        poll_add(&poll_fds, cable->fd());
+        // 本地 UDP 入口只在会话已建立时进 poll: 未建立时我们不读它们 (见下面的
+        // gate), 若仍放进来, poll 会因"一直可读"立刻返回, 主循环空转.
+        if (established) {
+          poll_add(&poll_fds, relay_sock.fd());
+          for (const auto& f : forwards) {
+            poll_add(&poll_fds, f.sock.fd());
+          }
+        }
+        if (socks5 != nullptr) {
+          socks5->append_pollfds(&poll_fds);
+        }
+        if (tcp_mgr != nullptr) {
+          tcp_mgr->append_pollfds(&poll_fds, tns);
+        }
+        std::int64_t wait_until = earlier(next_ping_ns, next_stats_ns);
+        if (tx != nullptr) {
+          wait_until = earlier(wait_until, next_fb_ns);
+          wait_until = earlier(wait_until, tx->next_deadline_ns(tns));
+        }
+        if (rx != nullptr) {
+          wait_until = earlier(wait_until, rx->next_deadline_ns(tns));
+        }
+        if (tcp_mgr != nullptr) {
+          wait_until = earlier(wait_until, tcp_mgr->next_deadline_ns(tns));
+        }
+        // rekey 的两个死线: 重传时刻 (INIT / FINISH+PING) 与确认超时. 不参与
+        // 取最早的话, 它们只能等下一个 ping / 面板周期才被推进, 而那个粒度是秒.
+        if (session != nullptr && args.rekey_ms > 0) {
+          if (rekey_hs != nullptr || sessions.has_staged()) {
+            wait_until =
+                earlier(wait_until, ms_to_deadline(rekey_next_send - now, tns));
+          }
+          if (sessions.has_staged()) {
+            wait_until = earlier(
+                wait_until, ms_to_deadline(rekey_confirm_deadline - now, tns));
+          } else if (established && rekey_hs == nullptr) {
+            wait_until = earlier(wait_until, next_rekey_ns);
+          }
+        }
+        wait_until = earlier(wait_until, cable->next_timer_ns());
+        // 到期动作必须在这次 poll 里就做掉, 不能被线缆的延迟 ACK 定时器拖住:
+        // 它最长 100ms, 而"会话刚建好, 立刻 PING"是握手确认的唯一触发点 —
+        // 睡到 ACK 到点再发 PING, 握手就白多 100ms.
+        if (ping_due && session != nullptr) {
+          wait_until = tns;
+        }
+        if (session == nullptr) {
+          // 握手重传与整体超时. 它们还是 double 毫秒 (重传要带抖动), 换算成
+          // 绝对纳秒才能和别的死线取最早 — 负数由 wait_ms_until 夹到 0.
+          wait_until =
+              earlier(wait_until, ms_to_deadline(next_init - now, tns));
+        }
+        if (!established) {
+          wait_until = earlier(wait_until, ms_to_deadline(deadline - now, tns));
+          if (session != nullptr) {
+            wait_until =
+                earlier(wait_until, ms_to_deadline(next_finish - now, tns));
+            wait_until = earlier(wait_until,
+                                 ms_to_deadline(confirm_deadline - now, tns));
+          }
+        } else if (!local_ingress) {
+          // 探测模式: 收不齐就到点收工; 下一次发送也是一个死线 (发完以后
+          // next_send 停在过去, 所以只有"还有包要发"时它才参与).
+          wait_until = earlier(wait_until, ms_to_deadline(deadline - now, tns));
+          if (seq < args.count) {
+            wait_until =
+                earlier(wait_until, ms_to_deadline(next_send - now, tns));
+          }
+        } else {
+          // 代理/映射模式: --timeout-ms 没有意义, 唯一的退出条件是链路静默
+          // 超过 --idle-ms (判据与服务端同一套). 这里必须显式转成 int64 —
+          // `(args.idle_ms + 1) * 1'000'000` 是两个 int 相乘, 30s 就溢出了,
+          // 死线会落到过去, 于是 poll 恒 0 超时 (空转), 症状和这次要修的
+          // CPU 问题一模一样.
           wait_until = earlier(
               wait_until,
-              last_business_ns +
-                  (static_cast<std::int64_t>(args.business_idle_ms) + 1) *
-                      1'000'000);
+              last_rx_ns +
+                  (static_cast<std::int64_t>(args.idle_ms) + 1) * 1'000'000);
+          // 业务闲时同样要参与取最早死线: 否则它只能等下一个 PING 周期才被看见,
+          // 而那个粒度是一秒 (这里只是省一次空转, 判据本身在循环顶部).
+          if (args.business_idle_ms > 0) {
+            wait_until = earlier(
+                wait_until,
+                last_business_ns +
+                    (static_cast<std::int64_t>(args.business_idle_ms) + 1) *
+                        1'000'000);
+          }
         }
-      }
-      wait_events(&poll_fds, wait_until, tns);
-      // 和服务端主循环同一个理由: 睡前取的 tns 不能用来给 PING 打时间戳, 也不能
-      // 用来判块层 flush. 直通模式下 poll 会睡到下一个 PING, 用它算出来的 rtt
-      // 稳定地比 ICMP 多出 150~250ms, 看起来像"线路问题".
-      tns = now_ns();
+        wait_events(&poll_fds, wait_until, tns);
+        // 和服务端主循环同一个理由: 睡前取的 tns 不能用来给 PING 打时间戳,
+        // 也不能 用来判块层 flush. 直通模式下 poll 会睡到下一个 PING,
+        // 用它算出来的 rtt 稳定地比 ICMP 多出 150~250ms, 看起来像"线路问题".
+        tns = now_ns();
+      }  // !skip_poll
 
       // ── SOCKS5: 控制连接 + 游戏 datagram
       // ─────────────────────────────────────
@@ -3367,6 +3635,17 @@ int cmd_tunnel_client(int argc, char** argv) {
           send_feedback(*cable, dst, session, rx.get(), tns, &fb_scratch, &err);
         }
       }
+      if (tcp_mgr != nullptr) {
+        double loss = 0.0;
+        if (frame_loss.loss(&loss)) {
+          last_tcp_loss = loss;
+        }
+        tcp_mgr->set_udp_loss(last_tcp_loss);
+        tcp_mgr->poll(tns);
+      }
+      if (link_budget != nullptr) {
+        link_budget->tick(tns);
+      }
       // 面板与块层解耦. 以前整段挂在 if (tx != nullptr) 里, 直通模式 (不开
       // --fec) 一句话都不打 — 那和"进程卡住"在 journal
       // 里长得一模一样. 现在块统计仍只在
@@ -3455,6 +3734,13 @@ int cmd_tunnel_client(int argc, char** argv) {
               static_cast<unsigned long long>(relay_unknown),
               static_cast<unsigned long long>(flow_expired));
           std::fflush(stdout);
+        }
+        if (tcp_mgr != nullptr) {
+          print_tcp_panel(
+              "client", tcp_mgr->stats(), tcp_mgr->active_streams(),
+              args.tcp_max_streams, tcp_mgr->effective_rate_bps() / 1000.0,
+              tcp_mgr->rate_backoffs(), tcp_mgr->probed_rate_bps() / 1000.0,
+              tcp_mgr->current_window_bytes());
         }
         next_stats_ns = tns + stats_period_ns;
       }
@@ -3566,6 +3852,9 @@ int cmd_tunnel_client(int argc, char** argv) {
       // 0 超时 = 这一轮已经 poll 过, 只做一次非阻塞读 (fakeTCP 仍会在读不到时
       // 推进延迟 ACK, 理由是 recv(0) 必须至少读一次).
       const ssize_t got = cable->recv(buf, &from, 0);
+      if (got > 0) {
+        skip_poll = true;
+      }
       if (got < 0) {
         if (errno == ECONNRESET && established) {
           std::printf("peer reset the carrier -- link down\n");
@@ -3637,7 +3926,7 @@ int cmd_tunnel_client(int argc, char** argv) {
                 make_adaptive_critical_config(
                     stream_cfg, static_cast<std::int64_t>(fec_eff.crit_gap_ms) *
                                     1'000'000));
-            tx->enable_pacing(ga::wire::PaceConfig{}, tns);
+            tx->enable_pacing(ga::wire::PaceConfig{}, tns, link_budget);
             ping_period_ns = 100'000'000;
             rx = std::make_unique<ga::wire::BlockReceiver>(session, stream_cfg);
           }
@@ -3646,6 +3935,17 @@ int cmd_tunnel_client(int argc, char** argv) {
           // 从这一刻起本地入口可以开始送包: 服务端收到 FINISH 就装会话, 而
           // 线缆保序, 之后的业务包一定排在 FINISH 后面.
           forwarding_ready = true;
+          last_business_ns = tns;  // 握手等待不算业务空载
+          if (link_budget != nullptr) {
+            link_budget->begin_session(peer_path_key(dst), tns);
+          }
+          if (tcp_mgr != nullptr) {
+            if (ping_period_ns > 100'000'000) {
+              ping_period_ns = 100'000'000;
+              next_ping_ns = tns;
+            }
+            tcp_mgr->link_up(tns);
+          }
           // 先别庆祝: FINISH 是"发出即算完成"的, 对端可能根本没收到. 留一份
           // 原始字节重发, 收到第一帧认证过的对端帧才算真的通了.
           finish_msg = reply;
@@ -3754,6 +4054,15 @@ int cmd_tunnel_client(int argc, char** argv) {
       if (type == ga::crypto::kRecordPad) {
         continue;
       }
+      if (type == ga::crypto::kRecordStream) {
+        last_business_ns = tns;
+        if (tcp_mgr != nullptr) {
+          tcp_mgr->on_frame(plain, tns);
+        } else {
+          ++tcp_unexpected;
+        }
+        continue;
+      }
       Probe probe;
       if (handle_ping(plain, type, &probe)) {
         if (probe.seq != 0) {
@@ -3768,6 +4077,9 @@ int cmd_tunnel_client(int argc, char** argv) {
           last_pong_ns = tns;
           if (tx != nullptr) {
             tx->on_rtt_sample(tns - probe.tns, tns);
+          }
+          if (tcp_mgr != nullptr) {
+            tcp_mgr->on_rtt_sample(tns - probe.tns, tns);
           }
         }
         // seq = 0 是 rekey 确认 PING 的回音, 不算一次周期采样.
@@ -3784,6 +4096,17 @@ int cmd_tunnel_client(int argc, char** argv) {
       // 走到这里的都是业务帧 (PING/PONG/反馈在上面的分支里已经 continue).
       last_business_ns = tns;
       deliver(plain, now_ms());
+    }
+
+    if (tcp_mgr != nullptr) {
+      tcp_mgr->link_down(now_ns());
+      tcp_mgr->set_sender({});
+    }
+    if (tcp_unexpected != 0) {
+      std::printf("tcp: %llu unexpected stream frame(s) dropped\n",
+                  static_cast<unsigned long long>(tcp_unexpected));
+      std::fflush(stdout);
+      tcp_unexpected = 0;
     }
 
     // 收尾: 把还扣在手里的一块放出去. 不做这一步的话, 超时退出时"最后一块

@@ -82,7 +82,10 @@ struct CableConfig {
   // worker.
   int tcp_ack_timeout_ms = 0;
 
-  int rcvbuf = 1 << 20;
+  // 内核按 skb truesize 记账, 1.5KB 的包占 ~3-4KB. 1 MiB 申请 (内核翻倍)
+  // 实际只能排几百个包; 高吞吐时主循环一次批量收发就能把队列塞满, 表现为
+  // 干净链路上也有 5-10% 帧丢失与重传风暴. 4 MiB 到内核上限, 排队余量够.
+  int rcvbuf = 4 << 20;
 
   // 服务端多连接: 每个 worker 持一根线缆, 同时等 SYN. 收到 SYN 后先问这一关,
   // 返回 false 表示已被别的 worker 认领, 当前 SYN 必须忽略 — 否则两个 worker

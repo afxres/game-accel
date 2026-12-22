@@ -1,6 +1,8 @@
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <memory>
+#include <set>
 #include <span>
 #include <vector>
 
@@ -134,5 +136,26 @@ TEST_SUITE("session") {
     std::vector<std::uint8_t> plain;
     CHECK_FALSE(f.rx->open(dg, &plain));
     CHECK(f.rx->stats().rx_auth_fail == 1);
+  }
+
+  TEST_CASE("many records roundtrip and outer seeds stay distinct") {
+    Fixture f;
+    REQUIRE(f.ready);
+    const std::array<std::uint8_t, 64> payload{};
+    std::set<std::uint64_t> seeds;
+    std::vector<std::uint8_t> dg;
+    std::vector<std::uint8_t> plain;
+    // 300 条 > 随机池 (1024B / 8B = 128 条), 覆盖多次补池与 EVP ctx 复用;
+    // 外层 seed 决定 mask12 的 nonce, 任何重复都意味着掩码流复用.
+    for (int i = 0; i < 300; ++i) {
+      REQUIRE(f.tx->seal(payload, &dg));
+      std::uint64_t seed = 0;
+      std::memcpy(&seed, dg.data(), sizeof(seed));
+      seeds.insert(seed);
+      std::uint8_t type = 0;
+      REQUIRE(f.rx->open(dg, &plain, &type));
+      CHECK(plain.size() == payload.size());
+    }
+    CHECK(seeds.size() == 300);
   }
 }

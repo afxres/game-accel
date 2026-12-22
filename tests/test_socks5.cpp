@@ -186,6 +186,51 @@ TEST_CASE("socks5: CONNECT 被明确拒绝(rep=0x07)") {
   ::close(c);
 }
 
+TEST_CASE("socks5: CONNECT 移交给回调, fd 与目标原样交出") {
+  Socks5Server srv;
+  std::string err;
+  REQUIRE(srv.listen(0, "127.0.0.1", &err));
+  int got_fd = -1;
+  std::vector<std::uint8_t> got_target;
+  srv.set_connect_handler(
+      [&](Socks5Server::ConnectRequest&& req) {
+        got_fd = req.fd;
+        got_target = std::move(req.target);
+      });
+  const int c = tcp_connect(srv.port());
+  REQUIRE(c >= 0);
+  REQUIRE(greet(&srv, c));
+
+  const std::uint8_t req[10] = {ga::proxy::kSocksVersion,
+                                ga::proxy::kCmdConnect, 0x00,
+                                ga::proxy::kAtypIpv4, 127, 0, 0, 1, 0x1F, 0x90};
+  REQUIRE(::send(c, req, sizeof(req), MSG_NOSIGNAL) ==
+          static_cast<ssize_t>(sizeof(req)));
+  for (int i = 0; i < 100 && got_fd < 0; ++i) {
+    srv.poll(0);
+    ::usleep(1000);
+  }
+  REQUIRE(got_fd >= 0);
+  CHECK(got_target ==
+        std::vector<std::uint8_t>{ga::proxy::kAtypIpv4, 127, 0, 0, 1, 0x1F,
+                                  0x90});
+  // 回调接管 fd 后主状态机不能再关闭它; 连接仍可收发.
+  const std::uint8_t byte = 0x5a;
+  REQUIRE(::send(c, &byte, 1, MSG_NOSIGNAL) == 1);
+  pollfd p{got_fd, POLLIN, 0};
+  REQUIRE(::poll(&p, 1, 1000) > 0);
+  std::uint8_t back = 0;
+  REQUIRE(::recv(got_fd, &back, 1, 0) == 1);
+  CHECK(back == byte);
+  CHECK(::send(got_fd, &byte, 1, MSG_NOSIGNAL) == 1);
+  REQUIRE(::recv(c, &back, 1, 0) == 1);
+  CHECK(back == byte);
+  ::close(got_fd);
+  ::close(c);
+  srv.poll(0);
+  CHECK(srv.associations() == 0);
+}
+
 TEST_CASE("socks5: 未知 ATYP 回 0x08") {
   Socks5Server srv;
   std::string err;

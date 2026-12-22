@@ -345,6 +345,10 @@ class FakeTcpCable final : public Cable {
       ga::carrier::TcpMinConfig tc;
       tc.ep = ep;
       tc.mss = kMtuPayload;
+      // 每个数据片都带满 MTU, 默认 1400 字节阈值下每一帧都触发一个纯 ACK 包,
+      // 单向 1 Gbps 时一半 syscall 和内核收包路径都花在这些 ACK 上. 8 帧回
+      // 一次仍落在主流通告延迟 ACK/大接收卸载的可观察形状内.
+      tc.ack_every_bytes = 8 * kMtuPayload;
       sm_ = std::make_unique<ga::carrier::TcpMinState>(
           false, tc, ga::carrier::generate_isn(ep, secret, mono_ns()),
           mono_ns());
@@ -374,6 +378,7 @@ class FakeTcpCable final : public Cable {
       ga::carrier::TcpMinConfig tc;
       tc.ep = ep;
       tc.mss = kMtuPayload;
+      tc.ack_every_bytes = 8 * kMtuPayload;
       sm_ = std::make_unique<ga::carrier::TcpMinState>(
           true, tc, ga::carrier::generate_isn(ep, secret, mono_ns()),
           mono_ns());
@@ -461,6 +466,13 @@ class FakeTcpCable final : public Cable {
       // 对端没走完握手 (掉线/被 RST/路径不通). 回池子, 别带走整池.
       return OpenStatus::kNoPeer;
     }
+    // 握手完成后再把纯 ACK 在内核滤掉. 状态机仍然照常发纯 ACK (线上形状
+    // 不变), 但本端不再为每个对端 ACK 付一次 recvfrom; ack 更新改由对端的
+    // 数据段/流 ACK 帧携带. 必须在握手之后, 否则被动端收不到第三次 ACK.
+    rc.filter_drop_pure_ack = true;
+    if (!sock_.set_filter(rc, err)) {
+      return OpenStatus::kEnvBroken;
+    }
     peer_ = make_addr(peer_addr_, peer_port_);
     return OpenStatus::kOk;
   }
@@ -490,7 +502,7 @@ class FakeTcpCable final : public Cable {
       *err = "frame larger than fakeTCP payload cap";
       return false;
     }
-    std::array<uint8_t, 2048> out{};
+    std::array<uint8_t, 2048> out;
     const size_t n = sm_->emit_data(out, data);
     if (n == 0) {
       *err =
@@ -521,15 +533,33 @@ class FakeTcpCable final : public Cable {
     // 全堆在内核收包队列里: /proc/net/raw 的 rx_queue 一路上涨而 drops 为 0,
     // 面板上"收包/交付"两个计数彻底冻住. 这一条曾经让整条链路在爆发结束后
     // 静默死掉 5 秒, 却没有任何一处报错.
-    const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    const bool timed = timeout_ms > 0;
+    std::chrono::steady_clock::time_point deadline;
+    if (timed) {
+      deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    }
     bool attempted = false;
     for (;;) {
-      const auto remain_us =
-          std::chrono::duration_cast<std::chrono::microseconds>(deadline -
-                                                                Clock::now())
-              .count();
-      if (attempted && remain_us <= 0) {
-        // 收不到包也要推进延迟 ACK: 1pps 心跳下对端的 ack 字段会冻住几分钟.
+      int wait = 0;
+      if (timed) {
+        const auto remain_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(deadline -
+                                                                  Clock::now())
+                .count();
+        if (attempted && remain_us <= 0) {
+          // 收不到包也要推进延迟 ACK: 1pps 心跳下对端的 ack 字段会冻住几分钟.
+          const auto step = sm_->poll(mono_ns());
+          if (step != ga::carrier::TcpStep::kNone) {
+            std::string err;
+            send_pending(sock_, *sm_, &err);
+          }
+          errno = EAGAIN;
+          return -1;
+        }
+        // 向上取整到毫秒. 截断会把"还剩 0.9ms"算成 0, 而 0 超时的 poll 只是
+        // 一次探测, 并不等待, 循环就会空转.
+        wait = remain_us <= 0 ? 0 : static_cast<int>((remain_us + 999) / 1000);
+      } else if (attempted) {
         const auto step = sm_->poll(mono_ns());
         if (step != ga::carrier::TcpStep::kNone) {
           std::string err;
@@ -538,14 +568,19 @@ class FakeTcpCable final : public Cable {
         errno = EAGAIN;
         return -1;
       }
-      // 向上取整到毫秒. 截断会把"还剩 0.9ms"算成 0, 而 0 超时的 poll 只是一次
-      // 探测, 并不等待, 循环就会空转.
-      const int wait =
-          remain_us <= 0 ? 0 : static_cast<int>((remain_us + 999) / 1000);
       ga::carrier::ParsedSegment seg;
       const bool got_one = sock_.recv(&seg, wait);
       attempted = true;
       if (!got_one) {
+        if (!timed) {
+          const auto step = sm_->poll(mono_ns());
+          if (step != ga::carrier::TcpStep::kNone) {
+            std::string err;
+            send_pending(sock_, *sm_, &err);
+          }
+          errno = EAGAIN;
+          return -1;
+        }
         continue;  // 时间没用完就再看一眼; 用完了下一轮走上面的 poll + EAGAIN
       }
       // 认领后 BPF 已经把匹配集合钉死在本会话的四元组上, 这里再比一次是
@@ -582,17 +617,8 @@ class FakeTcpCable final : public Cable {
       // · payload 由 Cable 层直接交给上层, 重排与去重都由 FEC 负责.
       // TCP 的 seq 在这里正好是天然的帧号 (emit_data 每次按 payload
       // 长度推进), 不需要再加一层序号头, 零额外开销.
-      std::array<uint8_t, kMtuPayload> payload_copy{};
       const bool has_payload =
-          !seg.payload.empty() && seg.payload.size() <= payload_copy.size();
-      // 必须记下**实际拷入的长度**. 用 payload_copy.size() (数组容量 1448)
-      // 会把没写的零字节一起交给上层 — 记录层看到的就是一帧 1448 字节的
-      // 垃圾, 握手直接超时, 而诊断里"seq 每次 +56, len 却是 1448"这种
-      // 自相矛盾正是它的指纹.
-      const size_t payload_len = has_payload ? seg.payload.size() : 0;
-      if (has_payload) {
-        std::memcpy(payload_copy.data(), seg.payload.data(), payload_len);
-      }
+          !seg.payload.empty() && seg.payload.size() <= kMtuPayload;
       const uint32_t seg_seq = seg.seq;
 
       const auto step = sm_->on_inbound(seg, mono_ns());
@@ -608,8 +634,10 @@ class FakeTcpCable final : public Cable {
       // 反而可能在跨连接的 ISN 回绕, 或重传 seq 复用时误杀合法帧. 让重复
       // 交给真正懂它的那一层.
       (void)seg_seq;
-      const size_t n = std::min(buf.size(), payload_len);
-      std::memcpy(buf.data(), payload_copy.data(), n);
+      // seg.payload 指向 RawTcpSocket 的接收缓冲, 在本函数返回前不会被下一次
+      // recv 覆盖; 状态机只读它, 所以直接拷进调用方 buf, 不再先中转一份.
+      const size_t n = std::min(buf.size(), seg.payload.size());
+      std::memcpy(buf.data(), seg.payload.data(), n);
       if (peer != nullptr) {
         *peer = peer_;
       }

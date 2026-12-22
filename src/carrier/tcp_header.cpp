@@ -42,20 +42,20 @@ uint32_t pseudo_accum(const Endpoints& ep, size_t tcp_len) {
 }  // namespace
 
 uint32_t checksum_accum(const uint8_t* data, size_t len, uint32_t sum) {
+  // 64 位累加器把进位折叠加到循环外: 每个包最多几十 KB, 不会溢出; 原来的
+  // 每两字节一次分支折叠在 1 Gbps 压测里是用户态最热的函数之一.
+  uint64_t acc = sum;
   size_t i = 0;
   for (; i + 1 < len; i += 2) {
-    sum += get16(data + i);
-    if (sum > 0xFFFF) {
-      sum = (sum & 0xFFFF) + (sum >> 16);
-    }
+    acc += get16(data + i);
   }
   if (i < len) {
-    sum += static_cast<uint32_t>(data[i]) << 8;
-    if (sum > 0xFFFF) {
-      sum = (sum & 0xFFFF) + (sum >> 16);
-    }
+    acc += static_cast<uint64_t>(data[i]) << 8;
   }
-  return sum;
+  while ((acc >> 16) != 0) {
+    acc = (acc & 0xFFFF) + (acc >> 16);
+  }
+  return static_cast<uint32_t>(acc);
 }
 
 uint16_t checksum_finish(uint32_t sum) {
