@@ -412,13 +412,13 @@ PY
   fi
 
   # 面板检查: 空载/低流量期间整形器不该误退让, 也不该丢包或积压.
-  PACES=$(grep -oE 'pace [0-9.]+Mbps q [0-9]+ drop [0-9]+/[0-9]+ bko [0-9]+' "$dir/client.log")
+  PACES=$(grep -oE 'pace [0-9.]+[KkMm]bps q [0-9]+ drop [0-9]+/[0-9]+ bko [0-9]+' "$dir/client.log")
   if [ -z "$PACES" ]; then
     echo "FAIL: 客户端日志里没有 pace 面板行" >&2
     CASE_FAIL=1
   else
     max_bko=$(awk '{for(i=1;i<=NF;i++) if($i=="bko"){v=$(i+1)+0; if(v>mx) mx=v}} END{print mx+0}' <<<"$PACES")
-    min_rate=$(awk '{v=$2+0; if(mn==""||v<mn) mn=v} END{print mn+0}' <<<"$PACES")
+    min_rate=$(awk '{v=$2+0; if ($2 ~ /Kbps/) v/=1000; if(mn==""||v<mn) mn=v} END{printf "%.3f", mn+0}' <<<"$PACES")
     max_q=$(awk '{for(i=1;i<=NF;i++) if($i=="q"){v=$(i+1)+0; if(v>mx) mx=v}} END{print mx+0}' <<<"$PACES")
     last_pace=$(tail -n 1 <<<"$PACES")
     drop_stream=$(awk '{for(i=1;i<=NF;i++) if($i=="drop"){split($(i+1),a,"/"); print a[1]+0}}' <<<"$last_pace")

@@ -65,8 +65,14 @@ ctest --test-dir build --output-on-failure
 
 ## 日志字段
 
-运行时日志全英文 + 缩写: 面板要在一行里放下, 中文双宽字符反而更难对齐. 下面按面板分组;
-丢包与延迟单独一张表, 因为四个 loss 的口径最容易看混.
+所有终端输出 (运行时日志, 离线工具, `selftest`, `--help`) 全英文 + 缩写: 面板要在一行里放下,
+中文双宽字符反而更难对齐. README 是这些缩写的唯一出处; 运行时面板按下面分组, 离线工具与
+自检的缩写单列在最后一节.
+
+所有打印出来的速率字段统一自动选单位: 小于 1 Mbps 写 `Kbps`, 否则写 `Mbps` (1 Mbps =
+1000 Kbps). 覆盖 `up`/`down`, `[FEC]` 的 `pace`, `[link]` 的 `rate`/`udp_cap`/`udp_tx`/`tcp`,
+`[tcp]` 的 `rate`/`g`, 启动日志里的 TCP 速率配置与 `stats-sim`/`fec-sim` 的链路速率;
+只有两个单位, 不会在 Gbps 之间跳.
 
 ### 丢包与延迟
 
@@ -119,7 +125,7 @@ IP 包字节 (重启清零).
 | `rxm` | 对端在本方向实际发的校验片数 (下行 m) | `rxblk` | 回向收到块 |
 | `lost` | 丢块 | `auth` | 认证失败 |
 | `simdrop` | 模拟丢片 | `hold` | 流攒批 (生效上限) |
-| `gap` | 流间隔 | `pace` | 发送整形当前速率估算 (Mbps, stream 实际只用其 70%) |
+| `gap` | 流间隔 | `pace` | 发送整形当前速率估算 (自动 Kbps/Mbps, stream 实际只用其 70%) |
 | `q` | 整形队列积压字节 | `drop` | 整形队列丢弃 (stream/critical) |
 | `bko` | 乘性退让次数 (RTT 越线, 反馈交付不足或 RTT 样本过期) | | |
 
@@ -134,15 +140,16 @@ IP 包字节 (重启清零).
 
 | 字段 | 含义 | 字段 | 含义 |
 |---|---|---|---|
-| `rate` | 全局探测速率 R (kbps) | `bo` | 探测环乘性退让次数 |
-| `rtt` | RTT 基线/最近样本 (ms, `-` 为尚无样本) | `thr` | 当前 RTT 越线阈值 (ms) |
-| `udp_cap` | UDP stream 速率上限 0.70R (kbps) | `udp_tx` | 最近 UDP stream 发送速率 EWMA (kbps) |
-| `tcp` | TCP 当前预算 (kbps, 含共享分配与丢包折扣) | `loss` | 最近丢包样本 (无则 `-`) |
+| `rate` | 全局探测速率 R (自动 Kbps/Mbps) | `bo` | 探测环乘性退让次数 |
+| `rtt_base` | RTT 基线 (最近 16 个样本最小值, ms; `-` 为尚无样本) | `thr` | 当前 RTT 越线阈值 (ms) |
+| `udp_cap` | UDP stream 速率上限 0.70R (自动) | `udp_tx` | 最近 UDP stream 发送速率 EWMA (自动) |
+| `tcp` | TCP 当前预算 (自动, 含共享分配与丢包折扣) | `loss` | 最近丢包样本 (无则 `-`) |
 | `paused` | 距解除暂停剩余 (ms) | `cong` | 距拥塞保持结束剩余 (ms) |
 
-`[tcp]` 的 `g` 与这里 `rate` 是同一份探测速率, `[FEC]` 的 `pace` 是它的 Mbps 显示.
+`[tcp]` 的 `g` 与这里 `rate` 是同一份探测速率, `[FEC]` 的 `pace` 是同一值 (同样自动选单位).
 `[tcp]` 的 `rate` 是 TCP 实际预算, `[link]` 的 `tcp` 是同一口径, 加上 `udp_cap`/`udp_tx`
-就能看出预算为什么是这个数.
+就能看出预算为什么是这个数. RTT 原始样本只在 `[CABLE]` 的 `rtt` (瞬时/10 秒平均) 展示;
+`[link]` 只保留阈值计算用的 16 样本最小基线 `rtt_base`, 不再重复最新样本.
 
 ### 本地入口 `[socks5]` / `[forward]` / `[tcp-forward]`
 
@@ -172,14 +179,55 @@ IP 包字节 (重启清零).
 | `rst` | 发出/收到的 RST 数 | `unk` | 未知流帧 (已结束/旧 ID) |
 | `bad` | 畸形/非法状态流帧 | `txsfail` | 发送回调失败 |
 | `fderr` | 本地/出口 socket 读写失败 | `thr` | 有可读数据但令牌不足的等待次数 |
-| `rate` | 当前生效的 TCP 速率预算 (kbps, 含共享分配与丢包折扣) | `bo` | 探测环乘性退让次数 |
-| `g` | 全局探测速率 (kbps, 与 `[link]` 的 `rate` 同源) | `win` | 当前每流发送窗口 (字节) |
+| `rate` | 当前生效的 TCP 速率预算 (自动 Kbps/Mbps, 含共享分配与丢包折扣) | `bo` | 探测环乘性退让次数 |
+| `g` | 全局探测速率 (自动 Kbps/Mbps, 与 `[link]` 的 `rate` 同源) | `win` | 当前每流发送窗口 (字节) |
 | `fast` | 快速重传次数 | `wlim` | 窗口满/排队导致的限流次数 |
 
 `idle` 只算"连续没有业务数据"的流: 显式关闭, ACK, 控制帧不刷新计时; 超过
 `--tcp-idle-ms` 后发 RST 并释放两端 fd. 表满时优先回收这些超时流; 没有可回收的
 流就拒绝新 CONNECT (SOCKS 失败码 0x01), 不静默挤掉已有连接. 流帧直接走记录层帧
 (`kRecordStream`), 不进入 FEC 块层; 两端 `--tcp` 不一致时握手显式拒绝.
+
+### 离线工具与自检 `stats-sim` / `fec-sim` / `selftest`
+
+离线核算与自检的表格和说明同样是英文 + 缩写; 面板已收录的字段 (`amp`, `blk`, `shd`,
+`ovh` 等) 含义不变, 这里补全离线工具特有的缩写与符号:
+
+| 缩写 / 字段 | 含义 | 缩写 / 字段 | 含义 |
+|---|---|---|---|
+| `link` / `line` | 线路速率 (自动 Kbps/Mbps) | `rate` / `app` | 应用速率 (自动 Kbps/Mbps) |
+| `shard` | 分片字节数 (B) | `shard_max` | 单片上限 (B) |
+| `shd` | 分片 (shard); `shd/s` 片/秒 | `pkt` | 应用包长 (B) |
+| `loss` | 片擦除/丢包概率 | `burst` | 平均突发长度 (片) |
+| `mean burst` | 平均突发长度 (片) | `block fill` | 单块攒批/填充目标时间 (ms) |
+| `k` / `n` | 每块数据片 / 总片数 | `m` | 校验片数 |
+| `ovh` | 冗余开销 m/k (百分比或小数) | `blk` | 块; `blk_ms` 块填充延迟 (ms) |
+| `blkmiss` | 块失效率 | `obs_blkmiss` / `pred_blkmiss` | 实测 / 二项模型预测块失效率 |
+| `obs_erase` / `line_erase` | 实测 / 线路片擦除率 | `pre_FEC` / `post_FEC` | 编码前 / 交付后失块率 |
+| `slow` | 慢 EWMA 片擦除率 | `tx_est` | 发送侧由反馈学到的擦除率估计 |
+| `clump` | 聚集度 (平均游程 / 期望游程) | `clustered` | 成簇 (超过阈值, 二项模型失真) |
+| `fill50` / `fill95` | 块内填充延迟 p50 / p95 (ms) | `fill_p50` / `fill p50` | 同上 p50 (ms) |
+| `amp` | 实测倍率 (上线字节/载荷字节) | `dlv` | 交付率 |
+| `dec` | 控制环决策原因 (见下) | `total` | 汇总 |
+| `rec` / `lost` | 恢复 / 不可解块数 | `exp` / `rx` | 期望 / 到达片数 |
+| `erase` | 擦除片数 | `mean loss run` | 平均丢失游程 (片) |
+| `blk_tx/rx` | 发出 / 收到块数 | `blkmiss_sum` | 交付领先结算时的累计失块率 |
+| `ilv` | 交织深度 | `ilv_table` | 交织对比表模式 |
+| `d` | 交织深度 (表列) | `hold_mean` / `hold_max` | 交织暂存均值 / 最坏 (ms) |
+| `owd` | 单向时延 (ms) | `fb` | 反馈帧 / 反馈周期 |
+| `m0` | 初始校验片数 | `fixed` | 固定参数 (不参与自适应) |
+| `single` | 单份对照 (关键包只发 1 份的片级丢失率) | `crit` | 关键类 (k=1 + 副本) |
+| `crit_loss` / `crit_amp` | 关键类丢失率 / 带宽倍率 | `st_blkmiss` / `st_amp` | 连续流块失效率 / 带宽倍率 |
+| `gap` | 入包间隔 (ms) | `deadline` / `eff` | 配置攒批死线 / 自适应生效上限 (ms) |
+| `hold` | 攒批; 后缀说明是否生效 | `q` / `lag` | 线缆队列包数 / 发送时钟滞后 (ms) |
+| `settled` | 接收已结算块 / 发送封块数 | `ok` / `to` | 成功交付块 / 超时块 |
+| `late` | 晚到片数 | `arr` | 每块到达片数 / 期望片数 |
+| `sent_sh` / `drop_sh` | 发出 / 丢掉片数 | `note` | 表尾备注 (`ok` / `high` / `over 50% cap`) |
+
+`dec` / 推理理由里的词根: `guard` (擦除持续 >25% 停码), `warmup` (样本不足),
+`adapt` (按 p 与目标解 m), `clustered` (成簇时冗余 x1.5), `hold` (迟滞不减),
+`cap` (触到 50% 冗余上限). 自检每行 `ok` / `FAIL` 是结果; 末行
+`selftest: N failure(s)` 是整机验收口径.
 
 ## netns 测试台
 
@@ -386,6 +434,7 @@ src/wire/send_pacer.*        发送侧整形: 有界优先级队列 + stream 令
 src/wire/fec_negotiation.*   会话选项: 客户端的 FEC 请求 / 服务端的校验与夹住 / 定长编解码
 src/tools/fec_tools.*        FEC 自检 + `ga fec-sim` 离线验证台
 src/tools/cli.*              隧道两端的参数表: 解析、角色过滤 (client/server) 与 `--help` 同源
+src/tools/format.h           速率文本自动单位 (Kbps/Mbps), 日志与离线工具共用
 src/proxy/socks5.*           SOCKS5 控制状态机 (UDP ASSOCIATE + CONNECT 移交) + 隧道载荷信封
 src/proxy/tcp_protocol.*     TCP 流代理帧编解码与收发窗口/乱序/FIN 纯状态机
 src/proxy/tcp_stream.*       TCP 流表: SOCKS CONNECT / 静态 TCP 映射 / 出口目标桥接, 流上限/空闲回收/令牌桶

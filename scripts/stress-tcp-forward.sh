@@ -566,8 +566,8 @@ pat = re.compile(r"\[tcp\] streams (\d+)/(\d+)\s+tx (\d+)\s+rx (\d+)\s+"
                  r"open (\d+)\s+fail (\d+)\s+timeout (\d+)\s+connfail (\d+)\s+"
                  r"full (\d+)\s+idle (\d+)\s+retx (\d+)/(\d+)\s+ack (\d+)\s+"
                  r"rst (\d+)/(\d+)\s+unk (\d+)\s+bad (\d+)\s+txsfail (\d+)\s+"
-                 r"fderr (\d+)\s+thr (\d+)\s+rate (\d+)\s*kbps\s+bo (\d+)\s+"
-                 r"g (\d+)\s*kbps\s+win (\d+)\s+fast (\d+)\s+wlim (\d+)")
+                 r"fderr (\d+)\s+thr (\d+)\s+rate ([0-9.]+[KkMm]bps)\s+bo (\d+)\s+"
+                 r"g ([0-9.]+[KkMm]bps)\s+win (\d+)\s+fast (\d+)\s+wlim (\d+)")
 fwd_pat = re.compile(
     r"\[tcp-forward\] maps (\d+)\s+accepted (\d+)\s+acceptfail (\d+)")
 
@@ -583,11 +583,23 @@ def read_panel(path):
     m = pat.search(lines[-1])
     if not m:
         raise SystemExit("bad [tcp] panel in %s: %s" % (path, lines[-1].strip()))
-    keys = ["streams", "max", "tx", "rx", "open", "fail", "timeout",
-            "connfail", "full", "idle", "retx_f", "retx_b", "ack", "rst_s",
-            "rst_r", "unk", "bad", "txsfail", "fderr", "thr", "rate", "bo",
-            "g", "win", "fast", "wlim"]
-    return {k: int(v) for k, v in zip(keys, m.groups())}, lines[-1].strip()
+    def kbps(text):
+        v = float(text[:-4])
+        return v * 1000.0 if text[-4] in "Mm" else v
+
+    groups = iter(m.groups())
+    p = {}
+    for k in ("streams", "max", "tx", "rx", "open", "fail", "timeout",
+              "connfail", "full", "idle", "retx_f", "retx_b", "ack", "rst_s",
+              "rst_r", "unk", "bad", "txsfail", "fderr", "thr"):
+        p[k] = int(next(groups))
+    p["rate"] = kbps(next(groups))
+    p["bo"] = int(next(groups))
+    p["g"] = kbps(next(groups))
+    p["win"] = int(next(groups))
+    p["fast"] = int(next(groups))
+    p["wlim"] = int(next(groups))
+    return p, lines[-1].strip()
 
 
 def read_fwd(path):
@@ -618,8 +630,8 @@ for who, path in (("client", cli_log), ("server", srv_log)):
         errs.append("%s bad=%d" % (who, p["bad"]))
     if p["txsfail"] != 0:
         errs.append("%s txsfail=%d" % (who, p["txsfail"]))
-    if p["rate"] < 64:
-        errs.append("%s rate=%dkbps below floor" % (who, p["rate"]))
+    if p["rate"] < 64.0:
+        errs.append("%s rate=%.0fkbps below floor" % (who, p["rate"]))
     if exp_open >= 0 and p["open"] != exp_open:
         errs.append("%s open=%d want %d" % (who, p["open"], exp_open))
     if exp_fail >= 0 and p["fail"] != exp_fail:
@@ -636,16 +648,16 @@ for who, path in (("client", cli_log), ("server", srv_log)):
         if p["bo"] != 0:
             errs.append("%s bo=%d on clean link" % (who, p["bo"]))
         if p["rate"] <= p["g"] * 0.9 - 100:
-            errs.append("%s rate=%dkbps below clean budget of g=%d" %
+            errs.append("%s rate=%.0fkbps below clean budget of g=%.0fkbps" %
                         (who, p["rate"], p["g"]))
     elif name == "abuse":
         if p["bo"] != 0:
             errs.append("%s bo=%d on clean link" % (who, p["bo"]))
     elif name in ("loss10", "loss20"):
-        if p["g"] <= 0:
-            errs.append("%s g=%d missing probe rate" % (who, p["g"]))
+        if p["g"] <= 0.0:
+            errs.append("%s g=%.0fkbps missing probe rate" % (who, p["g"]))
         if p["rate"] > p["g"] * 0.82:
-            errs.append("%s rate=%dkbps not discounted on loss (g=%d)" %
+            errs.append("%s rate=%.0fkbps not discounted on loss (g=%.0fkbps)" %
                         (who, p["rate"], p["g"]))
     if who == "client":
         fwd, fline = read_fwd(path)

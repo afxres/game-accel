@@ -111,13 +111,13 @@ TEST_CASE("tunnel cli: help is rendered from the same table") {
     CHECK(help.find(name) != std::string::npos);
   }
   // 帮助里每个默认值都必须来自结构体: 改默认值而忘了帮助, 这里就会红.
-  CHECK(help.find("(默认 faketcp)") != std::string::npos);
-  CHECK(help.find("(默认 15000)") != std::string::npos);
-  CHECK(help.find("(默认 600000)") != std::string::npos);
-  CHECK(help.find("(默认 adaptive)") != std::string::npos);
-  CHECK(help.find("(默认 64)") != std::string::npos);
-  CHECK(help.find("(默认 1200000)") != std::string::npos);
-  CHECK(help.find("(默认 0)") != std::string::npos);
+  CHECK(help.find("(default faketcp)") != std::string::npos);
+  CHECK(help.find("(default 15000)") != std::string::npos);
+  CHECK(help.find("(default 600000)") != std::string::npos);
+  CHECK(help.find("(default adaptive)") != std::string::npos);
+  CHECK(help.find("(default 64)") != std::string::npos);
+  CHECK(help.find("(default 1200000)") != std::string::npos);
+  CHECK(help.find("(default 0)") != std::string::npos);
 }
 
 TEST_CASE("tunnel cli: flags turn on switches") {

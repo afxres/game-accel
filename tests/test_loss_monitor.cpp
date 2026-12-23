@@ -105,7 +105,7 @@ TEST_SUITE("loss_monitor") {
     feed(&mon, 0.05, /*blocks=*/100, /*mean_run=*/6.0);
     mon.tick(kSec);
     CHECK(mon.decision().parity == 3);
-    CHECK(reason_has(mon.decision().reason, "成簇"));
+    CHECK(reason_has(mon.decision().reason, "clustered"));
   }
 
   TEST_CASE("冗余上限: k=6 时 parity 封顶 3(50%), 成簇补偿也压不过") {

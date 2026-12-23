@@ -29,8 +29,9 @@ struct LinkBudgetStats {
   double loss = -1.0;
   std::uint64_t backed_off = 0;
   bool have_rtt = false;
+  // 最近 16 个 PING/PONG 样本的最小值, 用作越线阈值的基线; 原始最新样本
+  // 只在 CABLE 面板的 rtt 瞬时值里展示, 这里不再重复.
   double rtt_base_ms = 0.0;
-  double rtt_last_ms = 0.0;
   double rtt_threshold_ms = 0.0;
   std::int64_t paused_remaining_ns = 0;
   std::int64_t congested_remaining_ns = 0;

@@ -467,7 +467,7 @@ fd; 表满时优先回收已超空闲阈值的流, 没有候选就拒绝新流. 
 UDP stream 实际用量)` 再按丢包样本温和折扣 (>=3% / >=8% / >=15% 分别 x0.90 / 0.75 /
 0.50), 不再把速率按档位打到地板. 显式 `--tcp-rate-kbps N` 是 TCP 的硬上限,
 `--probe-max-kbps` 是探测速率本身的封顶 (两端共享的全局预算). 探测与预算状态归自己的
-面板行: 有整形器或 TCP 消费方时每周期打 `[link]` (`rate`/`bo`/`rtt`/`thr`/`udp_cap`/
+面板行: 有整形器或 TCP 消费方时每周期打 `[link]` (`rate`/`bo`/`rtt_base`/`thr`/`udp_cap`/
 `udp_tx`/`tcp`/`loss`/`paused`/`cong`), 快照由 `LinkBudget::stats()` 统一产出, 不在
 `CABLE` 行里混入估计值, 也不让 `[tcp]`/`[FEC]` 两处各自猜一份.
 

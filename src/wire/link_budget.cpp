@@ -219,7 +219,6 @@ LinkBudgetStats LinkBudget::stats(std::int64_t now_ns) const {
   s.backed_off = ps.backed_off;
   s.have_rtt = ps.have_rtt;
   s.rtt_base_ms = ps.rtt_base_ms;
-  s.rtt_last_ms = ps.rtt_last_ms;
   s.rtt_threshold_ms =
       static_cast<double>(probe_.rtt_threshold_ns()) / 1'000'000.0;
   s.paused_remaining_ns =

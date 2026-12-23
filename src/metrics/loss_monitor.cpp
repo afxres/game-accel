@@ -392,7 +392,7 @@ void LossMonitor::tick(std::int64_t now_ns) {
     decision_.k = cfg_.k;
     decision_.predicted_fail = 1.0;
     decision_.paused = true;
-    decision_.reason = "guard: 擦除>25% 持续, 停码";
+    decision_.reason = "guard: erase>25% sustained, paused";
     return;
   }
   if (!ema_fast_init_ || cfg_.k == 0) {
@@ -406,11 +406,11 @@ void LossMonitor::tick(std::int64_t now_ns) {
   const int k = static_cast<int>(cfg_.k);
   int m = static_cast<int>(required_parity(cfg_.k, p, cfg_.target_fail));
   const bool burst = snap_.burst_ratio > cfg_.burst_ratio_limit;
-  const char* reason = "adapt: 由 p 与目标失效率解出";
+  const char* reason = "adapt: solve p+target";
   if (burst) {
     // 擦除成簇时二项模型低估失效率, 按 boost 补偿, 但仍然受上限约束.
     m = static_cast<int>(std::ceil(static_cast<double>(m) * cfg_.burst_boost));
-    reason = "adapt: 擦除成簇, 冗余 x1.5";
+    reason = "adapt: clustered, ovh x1.5";
   }
 
   // m 是整数, k=6 时相邻档就是 17%, 死区按 overhead 做没有意义 — 会在两个
@@ -420,7 +420,7 @@ void LossMonitor::tick(std::int64_t now_ns) {
         cfg_.k, p * (1.0 + cfg_.decrease_margin), cfg_.target_fail));
     if (hold >= static_cast<int>(prev_parity_)) {
       m = prev_parity_;
-      reason = "hold: 迟滞, 减冗余需再悲观 20%";
+      reason = "hold: hysteresis, cut needs p+20%";
     }
   }
 
@@ -428,7 +428,7 @@ void LossMonitor::tick(std::int64_t now_ns) {
       static_cast<int>(std::floor(cfg_.max_overhead * static_cast<double>(k)));
   if (m > m_cap) {
     m = m_cap;
-    reason = burst ? "cap: 成簇但已到冗余上限 50%" : "cap: 已到冗余上限 50%";
+    reason = burst ? "cap: clustered at 50% ovh" : "cap: 50% ovh limit";
   }
   if (m < 0) {
     m = 0;

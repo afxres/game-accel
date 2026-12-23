@@ -153,7 +153,6 @@ TEST_CASE("LinkBudget: stats snapshot reports shares, threshold and remaining pa
   s = b.stats(kMs);
   CHECK(s.have_rtt);
   CHECK(s.rtt_base_ms == doctest::Approx(3.0));
-  CHECK(s.rtt_last_ms == doctest::Approx(3.0));
   CHECK(s.rtt_threshold_ms == doctest::Approx(23.0));
 
   // 连续两个高 RTT 样本触发退让: 80ms 暂停与 1s 拥塞保持都应反映在快照里.

@@ -50,6 +50,7 @@
 #include "proxy/tcp_stream.h"
 #include "tools/cli.h"
 #include "tools/fec_tools.h"
+#include "tools/format.h"
 #include "wire/block_link.h"
 #include "wire/fec_negotiation.h"
 #include "wire/link_budget.h"
@@ -628,10 +629,12 @@ void print_block_panel(const char* who, double elapsed_s,
   // 第二行的 mchg 是"流/关键"两个控制环各自改了几次; rxm 是**对端**在本方向
   // 实际发的校验片数 (从片头读), 也就是面板上的下行 m.
   const auto& ps = tx->pace_stats();
+  char pace_buf[24];
+  ga::fmt::bitrate(ps.rate_bps / 1e6, pace_buf, sizeof(pace_buf));
   std::printf(
       "%s blk %llu / %llu shard  fb %llu (mchg %llu+%llu)  rxm %u/%u  "
       "rxblk %llu (lost %llu)  auth %llu  simdrop %llu/%llu (%.1f%%)  "
-      "pace %.1fMbps q %llu drop %llu/%llu bko %llu\n",
+      "pace %s q %llu drop %llu/%llu bko %llu\n",
       head2, static_cast<unsigned long long>(st.blocks + cr.blocks),
       static_cast<unsigned long long>(st.shards + cr.shards),
       static_cast<unsigned long long>(st.fb_received),
@@ -647,7 +650,7 @@ void print_block_panel(const char* who, double elapsed_s,
       sim.offered > 0 ? 100.0 * static_cast<double>(sim.dropped) /
                             static_cast<double>(sim.offered)
                       : 0.0,
-      ps.rate_bps / 1e6, static_cast<unsigned long long>(ps.queued_bytes),
+      pace_buf, static_cast<unsigned long long>(ps.queued_bytes),
       static_cast<unsigned long long>(ps.dropped_stream),
       static_cast<unsigned long long>(ps.dropped_critical),
       static_cast<unsigned long long>(ps.backed_off));
@@ -974,19 +977,6 @@ void format_rtt_ms(double instant, double avg, char* out, std::size_t size) {
   std::snprintf(out, size, "%s/%s", a, b);
 }
 
-// 线速单位自适应: < 1 Mbps 用 Kbps, 否则用 Mbps. 只保留两个单位, 避免面板
-// 在 B/s, Kbps, Mbps, Gbps 之间来回跳.
-void format_bitrate(double mbps, char* out, std::size_t size) {
-  if (mbps < 0.0) {
-    mbps = 0.0;
-  }
-  if (mbps < 1.0) {
-    std::snprintf(out, size, "%.1fKbps", mbps * 1000.0);
-  } else {
-    std::snprintf(out, size, "%.2fMbps", mbps);
-  }
-}
-
 // 累计流量格式化: 1024 进制, 只保留 B/KB/MB/GB/TB 五档.
 void format_bytes(std::uint64_t bytes, char* out, std::size_t size) {
   constexpr double kKb = 1024.0;
@@ -1054,8 +1044,8 @@ void print_cable_panel(const char* who, const ga::net::Cable& cable,
   const double down_mbps = client_side ? m.rx_mbps : m.tx_mbps;
   char up_rate[24];
   char down_rate[24];
-  format_bitrate(up_mbps, up_rate, sizeof(up_rate));
-  format_bitrate(down_mbps, down_rate, sizeof(down_rate));
+  ga::fmt::bitrate(up_mbps, up_rate, sizeof(up_rate));
+  ga::fmt::bitrate(down_mbps, down_rate, sizeof(down_rate));
   std::printf("  up %s  down %s", up_rate, down_rate);
   char up_vol[24];
   char down_vol[24];
@@ -1104,11 +1094,10 @@ void print_cable_panel(const char* who, const ga::net::Cable& cable,
 void print_link_panel(const char* who, const ga::wire::LinkBudget& budget,
                       std::int64_t now_ns) {
   const ga::wire::LinkBudgetStats s = budget.stats(now_ns);
-  char rtt[48] = "-";
+  char rtt_base[32] = "-";
   char thr[32] = "-";
   if (s.have_rtt) {
-    std::snprintf(rtt, sizeof(rtt), "%.2f/%.2fms", s.rtt_base_ms,
-                  s.rtt_last_ms);
+    std::snprintf(rtt_base, sizeof(rtt_base), "%.2fms", s.rtt_base_ms);
     std::snprintf(thr, sizeof(thr), "%.2fms", s.rtt_threshold_ms);
   }
   char loss[24] = "-";
@@ -1117,14 +1106,19 @@ void print_link_panel(const char* who, const ga::wire::LinkBudget& budget,
   }
   const std::int64_t paused_ms = (s.paused_remaining_ns + 999'999) / 1'000'000;
   const std::int64_t cong_ms = (s.congested_remaining_ns + 999'999) / 1'000'000;
+  char rate_buf[24];
+  char udp_cap_buf[24];
+  char udp_tx_buf[24];
+  char tcp_buf[24];
+  ga::fmt::bitrate(s.rate_bps / 1e6, rate_buf, sizeof(rate_buf));
+  ga::fmt::bitrate(s.udp_cap_bps / 1e6, udp_cap_buf, sizeof(udp_cap_buf));
+  ga::fmt::bitrate(s.udp_recent_bps / 1e6, udp_tx_buf, sizeof(udp_tx_buf));
+  ga::fmt::bitrate(s.tcp_budget_bps / 1e6, tcp_buf, sizeof(tcp_buf));
   std::printf(
-      "[%s][link] rate %dkbps  bo %llu  rtt %s  thr %s  udp_cap %dkbps  "
-      "udp_tx %dkbps  tcp %dkbps  loss %s  paused %lldms  cong %lldms\n",
-      who, static_cast<int>(s.rate_bps / 1000.0 + 0.5),
-      static_cast<unsigned long long>(s.backed_off), rtt, thr,
-      static_cast<int>(s.udp_cap_bps / 1000.0 + 0.5),
-      static_cast<int>(s.udp_recent_bps / 1000.0 + 0.5),
-      static_cast<int>(s.tcp_budget_bps / 1000.0 + 0.5), loss,
+      "[%s][link] rate %s  bo %llu  rtt_base %s  thr %s  udp_cap %s  "
+      "udp_tx %s  tcp %s  loss %s  paused %lldms  cong %lldms\n",
+      who, rate_buf, static_cast<unsigned long long>(s.backed_off), rtt_base,
+      thr, udp_cap_buf, udp_tx_buf, tcp_buf, loss,
       static_cast<long long>(paused_ms), static_cast<long long>(cong_ms));
   std::fflush(stdout);
 }
@@ -1134,11 +1128,15 @@ void print_tcp_panel(const char* who,
                      std::size_t active, int max_streams, double rate_kbps,
                      std::uint64_t backoffs, double global_kbps,
                      std::size_t window_bytes) {
+  char rate_buf[24];
+  char global_buf[24];
+  ga::fmt::bitrate(rate_kbps / 1000.0, rate_buf, sizeof(rate_buf));
+  ga::fmt::bitrate(global_kbps / 1000.0, global_buf, sizeof(global_buf));
   std::printf(
       "[%s][tcp] streams %zu/%d  tx %llu  rx %llu  open %llu  fail %llu  "
       "timeout %llu  connfail %llu  full %llu  idle %llu  retx %llu/%llu  "
       "ack %llu  rst %llu/%llu  unk %llu  bad %llu  txsfail %llu  fderr %llu  "
-      "thr %llu  rate %dkbps  bo %llu  g %llukbps  win %zu  fast %llu  "
+      "thr %llu  rate %s  bo %llu  g %s  win %zu  fast %llu  "
       "wlim %llu\n",
       who, active, max_streams,
       static_cast<unsigned long long>(s.tx_data_bytes),
@@ -1158,10 +1156,8 @@ void print_tcp_panel(const char* who,
       static_cast<unsigned long long>(s.bad_frames),
       static_cast<unsigned long long>(s.send_fail),
       static_cast<unsigned long long>(s.fd_errors),
-      static_cast<unsigned long long>(s.throttle_waits),
-      static_cast<int>(rate_kbps + 0.5),
-      static_cast<unsigned long long>(backoffs),
-      static_cast<unsigned long long>(global_kbps + 0.5), window_bytes,
+      static_cast<unsigned long long>(s.throttle_waits), rate_buf,
+      static_cast<unsigned long long>(backoffs), global_buf, window_bytes,
       static_cast<unsigned long long>(s.fast_retx),
       static_cast<unsigned long long>(s.window_limited));
   std::fflush(stdout);
@@ -1456,9 +1452,12 @@ using ga::net::AcceptGate;
 enum class ServeResult { kDone, kFatal };
 
 // 一个 worker 服务一个客户端, 结束后回池子里等下一个 SYN.
+// announce_wait 由 worker 线程跨轮持有: 启动时打印一次 opening; 空闲超时
+// (kNoPeer) 不再重复刷屏, 只有真的建过链, 会话结束回到等待池后才再打一次.
 ServeResult serve_one_client(
     const TunnelArgs& args, const ga::crypto::Psk& psk, AcceptGate* gate,
-    int wid, const std::shared_ptr<ga::wire::LinkBudget>& link_budget) {
+    int wid, const std::shared_ptr<ga::wire::LinkBudget>& link_budget,
+    bool* announce_wait) {
   // 多 worker 同时打面板, 标签必须带 worker 号, 否则四组计数搅在一起,
   // "哪一个客户端在丢包"这种最基本的问题都答不了.
   const std::string tag = "srv" + std::to_string(wid);
@@ -1480,11 +1479,14 @@ ServeResult serve_one_client(
   };
   ccfg.should_abort = [gate, wid]() { return gate->is_aborted(wid); };
   auto cable = ga::net::make_cable(kind);
-  std::printf(
-      "[srv%d] tunnel server: opening %s (waits for the peer's %s)...\n", wid,
-      ga::net::cable_name(kind),
-      kind == ga::net::CableKind::kFakeTcp ? "SYN" : "first packet");
-  std::fflush(stdout);
+  if (announce_wait != nullptr && *announce_wait) {
+    std::printf(
+        "[srv%d] tunnel server: opening %s (waits for the peer's %s)...\n", wid,
+        ga::net::cable_name(kind),
+        kind == ga::net::CableKind::kFakeTcp ? "SYN" : "first packet");
+    std::fflush(stdout);
+    *announce_wait = false;
+  }
   // 分类由 cable 层给 (OpenStatus), 不再匹配错误文本:
   // kNoPeer — 没有对端 / 握手被 RST / 握手超时: 空闲 worker 的常态.
   // 回池子继续等, 且**不打日志** — 八个 worker 每 idle-ms
@@ -1525,6 +1527,10 @@ ServeResult serve_one_client(
   // 所有"有没有会话"的判断仍然是一个指针比较, 而换代由 SessionSet 负责.
   ga::crypto::SessionSet sessions;
   ga::crypto::Session* session = nullptr;
+  // 这一轮是否真的完成过认证握手. open() 成功不等于有会话: UDP 的 open()
+  // 只是 bind, 没对端也会返回成功; 只有走到 pending->done() 才是会话开始,
+  // 也只有它结束回池后才需要再打一次 opening.
+  bool authenticated = false;
   // INIT 重放门: 首次握手与之后每轮 rekey 共用同一个. 高水位只活在这条连线
   // (serve_one_client 的一次生命周期) 里, 新连接重新开始 — 重放旧 INIT 在
   // 任何曲线运算和 staged 替换之前就被挡下 (见 crypto/handshake.h).
@@ -2158,6 +2164,7 @@ ServeResult serve_one_client(
         pending->wipe();
         pending.reset();
         session = sessions.current();
+        authenticated = true;
         // 业务空闲从"会话真正建立"起算. worker 等 SYN/握手的时间不是业务
         // 空载, 否则短 --business-idle-ms 下客户端刚连上就会被判空闲踢掉.
         last_business_ns = tns;
@@ -2492,6 +2499,10 @@ ServeResult serve_one_client(
         static_cast<unsigned long long>(relay->unresolved),
         static_cast<unsigned long long>(relay->send_failed));
   }
+  if (announce_wait != nullptr && authenticated) {
+    // 认证过的会话结束, 下一轮回池等新 SYN 时再说一次.
+    *announce_wait = true;
+  }
   return ServeResult::kDone;
 }
 
@@ -2555,10 +2566,11 @@ int cmd_tunnel_server(int argc, char** argv) {
                 args.relay_bind.c_str());
   }
   if (args.tcp) {
-    std::printf(
-        "  tcp proxy: max %d streams/session  idle %dms  rate %dkbps%s\n",
-        args.tcp_max_streams, args.tcp_idle_ms, args.tcp_rate_kbps,
-        args.tcp_rate_kbps > 0 ? "" : " (auto probe)");
+    char rate_buf[24];
+    ga::fmt::bitrate(args.tcp_rate_kbps / 1000.0, rate_buf, sizeof(rate_buf));
+    std::printf("  tcp proxy: max %d streams/session  idle %dms  rate %s%s\n",
+                args.tcp_max_streams, args.tcp_idle_ms, rate_buf,
+                args.tcp_rate_kbps > 0 ? "" : " (auto probe)");
   }
   std::fflush(stdout);
 
@@ -2566,9 +2578,10 @@ int cmd_tunnel_server(int argc, char** argv) {
     workers.emplace_back([&, i] {
       auto link_budget = std::make_shared<ga::wire::LinkBudget>();
       link_budget->configure(budget_config(args), now_ns());
+      bool announce_wait = true;
       while (!fatal.load(std::memory_order_relaxed)) {
         const ServeResult rc =
-            serve_one_client(args, psk, &gate, i, link_budget);
+            serve_one_client(args, psk, &gate, i, link_budget, &announce_wait);
         gate.release(i);
         if (rc == ServeResult::kFatal) {
           fatal.store(true, std::memory_order_relaxed);
@@ -2909,8 +2922,11 @@ int cmd_tunnel_client(int argc, char** argv) {
                 args.socks5_bind.c_str(), relay_sock.local_port(),
                 args.relay_class.c_str());
     if (tcp_mgr != nullptr) {
-      std::printf("   tcp: max %d streams  idle %dms  rate %dkbps%s",
-                  args.tcp_max_streams, args.tcp_idle_ms, args.tcp_rate_kbps,
+      char tcp_rate_buf[24];
+      ga::fmt::bitrate(args.tcp_rate_kbps / 1000.0, tcp_rate_buf,
+                       sizeof(tcp_rate_buf));
+      std::printf("   tcp: max %d streams  idle %dms  rate %s%s",
+                  args.tcp_max_streams, args.tcp_idle_ms, tcp_rate_buf,
                   args.tcp_rate_kbps > 0 ? "" : " (auto probe)");
     }
     std::printf("\n");
@@ -5698,7 +5714,7 @@ int selftest_crypto() {
           !a.agree(std::span<const uint8_t>(zero.data(), 16), &dead));
   }
 
-  std::printf("\n[crypto: PSK 编码]\n");
+  std::printf("\n[crypto: PSK encoding]\n");
   {
     ga::crypto::Psk psk{};
     ga::crypto::Psk back{};
@@ -5717,7 +5733,7 @@ int selftest_crypto() {
           !ga::crypto::parse_psk(std::string(64, 'z'), &back));
   }
 
-  std::printf("\n[crypto: 重放窗口]\n");
+  std::printf("\n[crypto: replay window]\n");
   {
     ga::crypto::ReplayWindow w;
     check("first counter allowed", w.allows(0));
@@ -5738,7 +5754,7 @@ int selftest_crypto() {
     check("reset forgets history", w.allows(0));
   }
 
-  std::printf("\n[crypto: 握手]\n");
+  std::printf("\n[crypto: handshake]\n");
   {
     ga::crypto::Psk psk{};
     ga::crypto::random_bytes(psk.data(), psk.size());
@@ -5814,7 +5830,7 @@ int selftest_crypto() {
     check("INIT length is random within range", in_range && distinct >= 20);
   }
 
-  std::printf("\n[crypto: 握手负例]\n");
+  std::printf("\n[crypto: handshake negatives]\n");
   {
     ga::crypto::Psk good{};
     ga::crypto::Psk bad{};
@@ -5955,7 +5971,7 @@ int selftest_crypto() {
     }
   }
 
-  std::printf("\n[crypto: 记录层]\n");
+  std::printf("\n[crypto: record layer]\n");
   {
     ga::crypto::Psk psk{};
     ga::crypto::random_bytes(psk.data(), psk.size());
@@ -6081,7 +6097,7 @@ int selftest_crypto() {
   // 一致"的约定. 它的错误形态全部是静默的 (地址错一字节 → 包发去一个不
   // 存在的地方, 谁都不报错), 所以用**往返**验证而不是逐字段断言: 往返过
   // 不了就说明有一侧的编码是错的, 而单看某一侧永远是对的.
-  std::printf("\n[SOCKS5: 地址信封]\n");
+  std::printf("\n[SOCKS5: address envelope]\n");
   {
     sockaddr_storage s4{};
     check("parse 127.0.0.1:1080", ga::net::parse_addr("127.0.0.1", 1080, &s4));
@@ -6377,11 +6393,11 @@ int cmd_selftest() {
         ip_mbps(1'000'000, 1'000'000'000) == 8.0);
   check("bitrate zero interval", ip_mbps(100, 0) == 0.0);
   char rate_buf[24];
-  format_bitrate(2.5, rate_buf, sizeof(rate_buf));
+  ga::fmt::bitrate(2.5, rate_buf, sizeof(rate_buf));
   check("bitrate format Mbps", std::string(rate_buf) == "2.50Mbps");
-  format_bitrate(0.0123, rate_buf, sizeof(rate_buf));
+  ga::fmt::bitrate(0.0123, rate_buf, sizeof(rate_buf));
   check("bitrate format Kbps", std::string(rate_buf) == "12.3Kbps");
-  format_bitrate(0.0, rate_buf, sizeof(rate_buf));
+  ga::fmt::bitrate(0.0, rate_buf, sizeof(rate_buf));
   check("bitrate format zero", std::string(rate_buf) == "0.0Kbps");
   char vol_buf[24];
   format_bytes(0, vol_buf, sizeof(vol_buf));
@@ -6855,34 +6871,35 @@ int cmd_selftest() {
   // 严格全量外层包丢失率: 接收侧看不见"一片都没到"的块, 必须由发送侧补回 n 片.
   {
     const auto none = strict_packet_loss(10, 10, 40, 0, 4);
-    check("ploss: 无丢包 = 0%", none.known && none.value == 0.0);
+    check("ploss: no loss = 0%", none.known && none.value == 0.0);
     const auto shards = strict_packet_loss(10, 10, 40, 5, 4);
-    check("ploss: 只丢片 5/40 = 12.5%",
+    check("ploss: shard loss only 5/40 = 12.5%",
           shards.known && std::fabs(shards.value - 0.125) < 1e-9);
     const auto whole = strict_packet_loss(10, 9, 36, 2, 4);
-    check("ploss: 整块全丢补 4 片 = 15%",
+    check("ploss: whole-block loss adds 4 shards = 15%",
           whole.known && std::fabs(whole.value - 0.15) < 1e-9);
     const auto clamped = strict_packet_loss(5, 7, 20, 1, 4);
-    check("ploss: delivered > sealed 时夹住 = 5%",
+    check("ploss: delivered > sealed clamps = 5%",
           clamped.known && std::fabs(clamped.value - 0.05) < 1e-9);
     const auto empty = strict_packet_loss(0, 0, 0, 0, 4);
-    check("ploss: 没有样本 = 未知", !empty.known);
+    check("ploss: no samples = unknown", !empty.known);
   }
 
   // 心跳丢包: 最近一发可能还在路上, 不能算丢; 全丢要能算到 100%.
   {
     const auto inflight = probe_loss(1, 0);
-    check("hbloss: 只有一发在途 = 未知", !inflight.known);
+    check("hbloss: only 1 probe in flight = unknown", !inflight.known);
     const auto all_ok = probe_loss(10, 10);
-    check("hbloss: 全回 (含在途) = 0%", all_ok.known && all_ok.value == 0.0);
+    check("hbloss: all back (incl. in-flight) = 0%",
+          all_ok.known && all_ok.value == 0.0);
     const auto one_lost = probe_loss(10, 8);
-    check("hbloss: 9 发回 8 = 11.11%",
+    check("hbloss: 9 sent 8 back = 11.11%",
           one_lost.known && std::fabs(one_lost.value - 1.0 / 9.0) < 1e-9);
     const auto all_lost = probe_loss(10, 0);
-    check("hbloss: 9 发全丢 = 100%",
+    check("hbloss: 9 sent all lost = 100%",
           all_lost.known && std::fabs(all_lost.value - 1.0) < 1e-9);
     const auto late = probe_loss(10, 99);
-    check("hbloss: PONG 多于 PING 时夹住 = 0%",
+    check("hbloss: more PONG than PING clamps = 0%",
           late.known && late.value == 0.0);
   }
 
@@ -6890,22 +6907,22 @@ int cmd_selftest() {
   {
     char buf[48];
     format_pct(false, 0.0, buf, sizeof(buf));
-    check("pct: 没有样本 = -", std::strcmp(buf, "-") == 0);
+    check("pct: no samples = -", std::strcmp(buf, "-") == 0);
     format_pct(true, 12.5, buf, sizeof(buf));
     check("pct: 12.50%", std::strcmp(buf, "12.50%") == 0);
     format_rtt_ms(-1.0, -1.0, buf, sizeof(buf));
-    check("rtt: 两边都没有样本 = -", std::strcmp(buf, "-") == 0);
+    check("rtt: no samples on either side = -", std::strcmp(buf, "-") == 0);
     format_rtt_ms(96.8, -1.0, buf, sizeof(buf));
-    check("rtt: 只有瞬时 = 96.8ms/-", std::strcmp(buf, "96.8ms/-") == 0);
+    check("rtt: instant only = 96.8ms/-", std::strcmp(buf, "96.8ms/-") == 0);
     format_rtt_ms(96.8, 107.6, buf, sizeof(buf));
-    check("rtt: 两段都在 = 96.8ms/107.6ms",
+    check("rtt: both filled = 96.8ms/107.6ms",
           std::strcmp(buf, "96.8ms/107.6ms") == 0);
     format_rtt_ms(-1.0, 107.6, buf, sizeof(buf));
-    check("rtt: 瞬时过期时整个字段写 -", std::strcmp(buf, "-") == 0);
-    check("rtt: 4.9s 内新鲜", rtt_is_fresh(4'900'000'000, 0));
-    check("rtt: 5s 边界仍新鲜", rtt_is_fresh(5'000'000'000, 0));
-    check("rtt: 5.1s 过期", !rtt_is_fresh(5'100'000'000, 0));
-    check("rtt: 从未收到 PONG", !rtt_is_fresh(1'000'000'000, -1));
+    check("rtt: stale instant writes -", std::strcmp(buf, "-") == 0);
+    check("rtt: fresh within 4.9s", rtt_is_fresh(4'900'000'000, 0));
+    check("rtt: fresh at 5s edge", rtt_is_fresh(5'000'000'000, 0));
+    check("rtt: stale at 5.1s", !rtt_is_fresh(5'100'000'000, 0));
+    check("rtt: never got PONG", !rtt_is_fresh(1'000'000'000, -1));
   }
 
   failures += selftest_crypto();
@@ -6929,10 +6946,10 @@ void usage() {
       "  ga udp-echo --peer <ip:port> [--count n]\n"
       "    # loopback client\n"
       "  ga keygen [--out <path>]\n"
-      "    # 生成 32 字节 PSK\n"
+      "    # generate a 32-byte PSK\n"
       "  ga tunnel-server --listen <port> --psk-file <path> [options]\n"
       "  ga tunnel-client --peer <ip:port> --psk-file <path> [options]\n"
-      "    # 选项见下面的 tunnel options\n"
+      "    # see tunnel options below\n"
       "  ga raw-listen --port <n> [--peer-port n] [--count n] [--timeout-ms "
       "n]\n"
       "  ga raw-probe --peer <ip:port> [--count n] [--payload s] "
@@ -6945,24 +6962,24 @@ void usage() {
       "    # active handshake + echo test\n"
       "  ga socks-probe probe --proxy <ip:port> --target <ip:port> "
       "[--count n] [--interval s] [--payload n]\n"
-      "    # 走完整 SOCKS5 UDP ASSOCIATE, 校验回程地址\n"
+      "    # full SOCKS5 UDP ASSOCIATE, checks return address\n"
       "  ga socks-probe echo --port <n> [--bind 127.0.0.1] [--seconds n]\n"
-      "    # 对端临时回显 (udp-echo 空闲 5s 就退)\n"
+      "    # temporary peer echo (udp-echo exits after 5s idle)\n"
       "  ga stats-sim --table [--rate-kbps n] [--loss p] [--shard-bytes n]\n"
-      "    # k -> 冗余 -> 延迟 -> 失块率 算表\n"
+      "    # table: k -> ovh -> latency -> blkmiss\n"
       "  ga stats-sim --trace [--seconds n] [--loss p] [--burst n] [--k n]\n"
-      "    # 合成丢包轨迹上跑控制环\n"
+      "    # control loop on synthetic loss trace\n"
       "  ga fec-sim [--k n] [--m hi] [--loss p] [--burst n] [--seconds n]\n"
-      "    # 编码->丢包->重组->解密, 量真实失块率\n"
+      "    # encode -> loss -> rebuild -> decrypt, measures blkmiss\n"
       "  ga fec-sim --ilv-table [--k n] [--loss p] [--burst n] [--interleave "
       "n]\n"
-      "    # 固定 m, 固定种子, 只改交织深度\n"
+      "    # fixed m and seed, vary interleave depth only\n"
       "  ga fec-sim --feedback [--m0 n] [--fb-ms n] [--one-way-ms n] "
       "[--line-kbps n]\n"
-      "    # 闭环: 反馈真走一遍线缆, 控制器自己找 m\n"
+      "    # closed loop: feedback over wire, controller finds m\n"
       "  ga fec-sim --layered [--k n] [--m m] [--loss p] [--crit-hz n] "
       "[--seconds n]\n"
-      "    # 分层: 关键包 4 副本 vs 连续流块编码, 同一坏线\n"
+      "    # layered: 4 copies for crit vs stream block code, same loss\n"
       "\n"
       "raw-*, tcp-* need CAP_NET_RAW (root, or setcap cap_net_raw+ep).\n"
       "\ntunnel options (tunnel-server / tunnel-client):\n");
@@ -7024,11 +7041,13 @@ int cmd_stats_sim(int argc, char** argv) {
   }
 
   if (table) {
-    std::printf("链路 %.0f kbps, 分片 %.0fB -> %.1f 片/s\n", rate_kbps,
-                shard_bytes, shards_per_s);
-    std::printf("擦除率 %.2f%%, 目标块失效率 1e-2\n\n", loss * 100.0);
-    std::printf("%3s %3s %8s %9s %9s %9s\n", "k", "n", "冗余", "块延迟ms",
-                "失块率", "备注");
+    char rate_buf[24];
+    ga::fmt::bitrate(rate_kbps / 1000.0, rate_buf, sizeof(rate_buf));
+    std::printf("link %s, shard %.0fB -> %.1f shd/s\n", rate_buf, shard_bytes,
+                shards_per_s);
+    std::printf("loss %.2f%%, target blkmiss 1e-2\n\n", loss * 100.0);
+    std::printf("%3s %3s %8s %9s %9s %9s\n", "k", "n", "ovh", "blk_ms",
+                "blkmiss", "note");
     for (int k = 2; k <= 16; ++k) {
       const std::uint8_t m = LossMonitor::required_parity(
           static_cast<std::uint8_t>(k), loss, 1e-2);
@@ -7038,14 +7057,15 @@ int cmd_stats_sim(int argc, char** argv) {
       const double latency_ms = static_cast<double>(k) / shards_per_s * 1000.0;
       const double overhead = static_cast<double>(m) / static_cast<double>(k);
       const char* note =
-          overhead > 0.5 ? "超 50% 上限" : (overhead > 0.4 ? "偏高" : "");
+          overhead > 0.5 ? "over 50% cap" : (overhead > 0.4 ? "high" : "ok");
       std::printf("%3d %3d %7.0f%% %9.1f %9.4f %9s\n", k, n, overhead * 100.0,
                   latency_ms, pf, note);
     }
     std::printf(
-        "\n读法: 块越短延迟越低但冗余越高, 这是数学约束不是参数偏好.\n"
-        "      2.5Mbps 下想压到 12ms 就只能取 k=3, 而要 1e-2 就得 60%% "
-        "以上冗余.\n");
+        "\nread: shorter blocks cut fill latency but raise ovh; this is a "
+        "math\n"
+        "      constraint, not a preference. At 2.5Mbps, 12ms forces k=3, and\n"
+        "      reaching blkmiss 1e-2 then needs >=60%% ovh.\n");
     return 0;
   }
 
@@ -7072,11 +7092,13 @@ int cmd_stats_sim(int argc, char** argv) {
   const std::int64_t dt_ns = static_cast<std::int64_t>(1e9 / shards_per_s);
   std::uint32_t next_block = 0;
 
-  std::printf("链路 %.0f kbps, 分片 %.0fB, 擦除 %.2f%%, 突发 %.1f 片, k=%d\n",
-              rate_kbps, shard_bytes, loss * 100.0, burst, k_fixed);
-  std::printf("%4s %8s %8s %7s %9s %9s %7s %9s %7s %7s %7s %s\n", "t",
-              "pre_FEC", "slow", "冗余", "失块实测", "失块预测", "聚集度",
-              "post_FEC", "填充50", "填充95", "倍率", "决策");
+  char trace_rate_buf[24];
+  ga::fmt::bitrate(rate_kbps / 1000.0, trace_rate_buf, sizeof(trace_rate_buf));
+  std::printf("link %s, shard %.0fB, loss %.2f%%, burst %.1f shd, k=%d\n",
+              trace_rate_buf, shard_bytes, loss * 100.0, burst, k_fixed);
+  std::printf("%4s %8s %8s %7s %11s %11s %7s %9s %7s %7s %7s %s\n", "t",
+              "pre_FEC", "slow", "ovh", "obs_blkmiss", "pred_blkmiss", "clump",
+              "post_FEC", "fill50", "fill95", "amp", "dec");
 
   const std::int64_t total_ns = static_cast<std::int64_t>(seconds * 1e9);
   std::int64_t next_report = 1'000'000'000;
@@ -7125,7 +7147,8 @@ int cmd_stats_sim(int argc, char** argv) {
     if (now_ns >= next_report) {
       const Snapshot& s = mon.snapshot(now_ns);
       std::printf(
-          "%3ds %8.4f %8.4f %6.0f%% %9.4f %9.4f %7.1f %9.4f %7.1f %7.1f %7.2f "
+          "%3ds %8.4f %8.4f %6.0f%% %11.4f %11.4f %7.1f %9.4f %7.1f %7.1f "
+          "%7.2f "
           "%s\n",
           sec, s.pre_fec_loss, s.pre_fec_loss_slow,
           mon.decision().overhead * 100.0, s.observed_fail, s.predicted_fail,
@@ -7138,7 +7161,7 @@ int cmd_stats_sim(int argc, char** argv) {
 
   const Snapshot& f = mon.snapshot(now_ns);
   const Counters& c = f.counters;
-  std::printf("\n总计 %llu 块: 恢复 %llu, 不可解 %llu(%.2f%%)\n",
+  std::printf("\ntotal %llu blk: rec %llu, lost %llu (%.2f%%)\n",
               static_cast<unsigned long long>(c.blocks),
               static_cast<unsigned long long>(c.blocks_recovered),
               static_cast<unsigned long long>(c.blocks_lost),
@@ -7146,7 +7169,7 @@ int cmd_stats_sim(int argc, char** argv) {
                                  static_cast<double>(c.blocks)
                            : 0.0);
   std::printf(
-      "片级: 期望 %llu 到达 %llu 擦除 %llu(%.2f%%)-> 交付侧仍缺 %.2f%%\n",
+      "shard: exp %llu rx %llu erase %llu (%.2f%%) -> post-FEC miss %.2f%%\n",
       static_cast<unsigned long long>(c.shards_expected),
       static_cast<unsigned long long>(c.shards_arrived),
       static_cast<unsigned long long>(c.shards_erased),
@@ -7155,8 +7178,8 @@ int cmd_stats_sim(int argc, char** argv) {
                             : 0.0,
       f.post_fec_loss * 100.0);
   std::printf(
-      "实测倍率 %.2fx; 平均丢失游程 %.2f 片, 聚集度 %.1f(>%.1f "
-      "即成簇, 二项模型失真)\n",
+      "amp %.2fx; mean loss run %.2f shd, clump %.1f (>%.1f = clustered, "
+      "binomial model off)\n",
       f.amplification, f.mean_loss_run, f.burst_ratio, cfg.burst_ratio_limit);
   return 0;
 }

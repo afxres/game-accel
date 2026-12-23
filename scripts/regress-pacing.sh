@@ -269,9 +269,9 @@ awk -v v="$LOAD_P95" 'BEGIN{exit !(v <= 100.0)}' || {
   echo "FAIL: bulk 灌流期间 game p95 过高 (${LOAD_P95}ms)" >&2
   FAIL=1
 }
-LAST_PACE=$(grep -oE 'pace [0-9.]+Mbps q [0-9]+ drop [0-9]+/[0-9]+ bko [0-9]+' "$RUNDIR/client.log" | tail -n 1)
+LAST_PACE=$(grep -oE 'pace [0-9.]+[KkMm]bps q [0-9]+ drop [0-9]+/[0-9]+ bko [0-9]+' "$RUNDIR/client.log" | tail -n 1)
 DROP_STREAM=$(awk '{for (i = 1; i <= NF; i++) if ($i == "drop") {split($(i + 1), a, "/"); print a[1] + 0}}' <<<"$LAST_PACE")
-PACE_MBPS=$(awk '{print $2 + 0}' <<<"$LAST_PACE")
+PACE_MBPS=$(awk '{v=$2+0; if ($2 ~ /Kbps/) v/=1000; printf "%.3f", v}' <<<"$LAST_PACE")
 if [ "${DROP_STREAM:-0}" -lt 1 ]; then
   echo "FAIL: 客户端整形器没有丢弃过 stream 批次 (${LAST_PACE:-no pace line})" >&2
   FAIL=1
