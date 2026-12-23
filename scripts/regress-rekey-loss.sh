@@ -80,14 +80,14 @@ ip netns exec "$NS_SRV" "$BIN" socks-probe echo --bind "$IP_SRV" \
 ECHO_PID=$!
 ip netns exec "$NS_SRV" "$BIN" tunnel-server --listen "$PORT" --bind 0.0.0.0 \
   --relay --relay-bind 127.0.0.1 --psk-file "$RUNDIR/psk" \
-  --rekey-ms "$REKEY_MS" --stats-ms 500 --idle-ms 20000 \
+  --rekey-ms "$REKEY_MS" --stats-ms 500 --log-ms 500 --idle-ms 20000 \
   >"$RUNDIR/server.log" 2>&1 &
 SRV=$!
 sleep 0.5
 
 ip netns exec "$NS_CLI" "$BIN" tunnel-client --peer "$IP_SRV:$PORT" \
   --fec --psk-file "$RUNDIR/psk" --timeout-ms 15000 --idle-ms 20000 \
-  --rekey-ms "$REKEY_MS" --stats-ms 500 \
+  --rekey-ms "$REKEY_MS" --stats-ms 500 --log-ms 500 \
   --udp-forward "127.0.0.1:$FWD_PORT=$IP_SRV:$ECHO_PORT" \
   >"$RUNDIR/client.log" 2>&1 &
 CLI=$!

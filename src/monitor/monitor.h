@@ -1,0 +1,162 @@
+#pragma once
+
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+// Local monitor snapshots shared by tunnel processes and `ga watch`.
+//
+// 这是同版本内部协议: 线上只在本机 Unix socket 上传输, 两端必须来自同一个
+// 二进制. 因此结构体按本机 ABI 直接编码, 但带 magic, 协议版本, 构建 hash
+// 校验; 任何一项不一致都明确拒绝, 不留"同形不同字段"的静默错位.
+namespace ga::monitor {
+
+constexpr std::uint32_t kMagic = 0x47415731u;  // "GAW1"
+constexpr std::uint32_t kProtoVersion = 3;
+constexpr std::size_t kMaxWorkers = 64;
+constexpr std::size_t kBuildMax = 32;
+
+enum class Role : std::uint32_t {
+  kClient = 0,
+  kServer = 1,
+};
+
+struct SnapshotHeader {
+  std::uint32_t magic = kMagic;
+  std::uint32_t proto = kProtoVersion;
+  std::uint32_t role = 0;     // Role
+  std::uint32_t workers = 1;  // number of slots that follow
+  std::uint32_t epoch = 0;    // bumps on every publish/clear
+  std::uint32_t reserved = 0;
+  std::int32_t pid = 0;
+  std::uint32_t reserved2 = 0;
+  std::int64_t start_ns = 0;    // monotonic process start
+  std::int64_t sampled_ns = 0;  // monotonic last publish
+  char build[kBuildMax] = {};   // GA_GIT_REV
+};
+
+struct SlotSnapshot {
+  std::uint64_t seq = 0;
+  std::uint32_t active = 0;
+  std::uint32_t reserved = 0;
+  std::int64_t sampled_ns = 0;
+
+  // Cable / link-health panel.
+  std::uint32_t cable_kind = 0;  // 0 = udp, 1 = faketcp
+  std::uint32_t reserved2 = 0;
+  std::uint64_t rx_packets = 0;
+  std::uint64_t rx_frames = 0;
+  std::uint64_t tx_frames = 0;
+  std::uint64_t tx_failed = 0;
+  std::uint64_t rx_malformed = 0;
+  std::uint64_t rx_gro_split = 0;
+  std::uint64_t rx_truncated = 0;
+  std::uint64_t tx_ip_bytes = 0;
+  std::uint64_t rx_ip_bytes = 0;
+  double tx_mbps = 0.0;
+  double rx_mbps = 0.0;
+  double rtt_ms = -1.0;
+  double rtt_10s_ms = -1.0;
+  double closs_pct = -1.0;
+  double rloss_pct = -1.0;
+  double ploss_pct = -1.0;
+  double hbloss_pct = -1.0;
+
+  // Exit relay / local forward / socks5.
+  std::uint32_t relay_flows = 0;
+  std::uint32_t relay_pinned = 0;
+  std::uint32_t relay_max = 0;
+  std::uint32_t relay_pinned_max = 0;
+  std::uint64_t relay_up = 0;
+  std::uint64_t relay_down = 0;
+  std::uint64_t relay_bad = 0;
+  std::uint64_t relay_trunc = 0;
+  std::uint64_t relay_unresolved = 0;
+  std::uint64_t relay_sendfail = 0;
+  std::uint64_t relay_bindfail = 0;
+  std::uint64_t relay_expired = 0;
+  std::uint64_t relay_over = 0;
+  std::uint64_t relay_maps = 0;
+  std::uint64_t socks_assoc = 0;
+
+  // TCP stream proxy.
+  std::uint32_t tcp_active = 0;
+  std::uint32_t tcp_max = 0;
+  std::uint32_t tcp_win = 0;
+  std::uint32_t reserved3 = 0;
+  double tcp_rate_kbps = 0.0;
+  double tcp_g_kbps = 0.0;
+  std::uint64_t tcp_bo = 0;
+  std::uint64_t tcp_accepted = 0;
+  std::uint64_t tcp_open = 0;
+  std::uint64_t tcp_fail = 0;
+  std::uint64_t tcp_timeout = 0;
+  std::uint64_t tcp_connfail = 0;
+  std::uint64_t tcp_full = 0;
+  std::uint64_t tcp_idle = 0;
+  std::uint64_t tcp_tx = 0;
+  std::uint64_t tcp_rx = 0;
+  std::uint64_t tcp_retx_frames = 0;
+  std::uint64_t tcp_retx_bytes = 0;
+  std::uint64_t tcp_ack = 0;
+  std::uint64_t tcp_rst_sent = 0;
+  std::uint64_t tcp_rst_recv = 0;
+  std::uint64_t tcp_unk = 0;
+  std::uint64_t tcp_bad = 0;
+  std::uint64_t tcp_send_fail = 0;
+  std::uint64_t tcp_fd_err = 0;
+  std::uint64_t tcp_thr = 0;
+  std::uint64_t tcp_fast = 0;
+  std::uint64_t tcp_wlim = 0;
+
+  // Shared LinkBudget snapshot.
+  double link_rate_bps = 0.0;
+  double udp_cap_bps = 0.0;
+  double tcp_budget_bps = 0.0;
+  double rtt_base_ms = -1.0;
+  double rtt_thr_ms = -1.0;
+  double loss_pct = -1.0;
+  std::uint64_t link_bo = 0;
+  std::int64_t paused_ms = 0;
+  std::int64_t cong_ms = 0;
+
+  // 分协议本地线速 (Mbps): tx = 本端→隧道 (同 tx_mbps 方向), rx = 隧道→本端
+  // (同 rx_mbps 方向). 主循环按采样周期对累计字节差分得到.
+  double tcp_tx_mbps = 0.0;
+  double tcp_rx_mbps = 0.0;
+  double udp_tx_mbps = 0.0;
+  double udp_rx_mbps = 0.0;
+
+  // Rekey / block layer (zero when disabled).
+  std::uint64_t rekey_a = 0;
+  std::uint64_t rekey_b = 0;
+  std::uint64_t rekey_c = 0;
+  std::uint32_t fec_enabled = 0;
+  std::uint32_t reserved4 = 0;
+  std::uint64_t blk_tx = 0;
+  std::uint64_t blk_rx = 0;
+  double pace_mbps = 0.0;
+  std::uint64_t blk_queued = 0;
+  std::uint64_t blk_dropped = 0;
+};
+
+struct Snapshot {
+  SnapshotHeader header{};
+  std::vector<SlotSnapshot> slots;
+};
+
+// Wire frame: [u32 payload_len][SnapshotHeader][SlotSnapshot * workers].
+// 返回空 vector 表示 header.workers 非法 (0 或超过 kMaxWorkers).
+std::vector<std::uint8_t> encode_snapshot(const Snapshot& snapshot);
+
+// 解析一个完整的 wire frame (含 4 字节长度前缀). 任何结构/版本错误都写 err
+// 并返回 false; 不修改 out.
+bool decode_snapshot(std::span<const std::uint8_t> wire, Snapshot* out,
+                     std::string* err);
+
+// 从流式缓冲区头部取出单条消息的长度; 返回 0 表示还没有完整 4 字节前缀,
+// 返回 -1 表示长度非法.
+std::int32_t peek_frame_total(std::span<const std::uint8_t> buf);
+
+}  // namespace ga::monitor

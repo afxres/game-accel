@@ -701,7 +701,7 @@ run_phase() {
   ip netns exec "$NS_SRV" "$BIN" tunnel-server --listen "$PORT" \
     --bind "$IP_SRV" --cable faketcp --psk-file "$PSK" --relay --tcp \
     --tcp-max-streams 64 --tcp-idle-ms "$LONG_IDLE_MS" \
-    "${extra_srv[@]}" --stats-ms 500 >"$srv_log" 2>&1 &
+    "${extra_srv[@]}" --stats-ms 500 --log-ms 500 >"$srv_log" 2>&1 &
   SRV_PID=$!
   sleep 0.8
 
@@ -710,7 +710,7 @@ run_phase() {
     --tcp-forward "127.0.0.1:$FWD_PORT=127.0.0.1:$TGT_PORT" \
     --tcp-forward "127.0.0.1:$REFUSE_FWD_PORT=127.0.0.1:$REFUSE_TGT_PORT" \
     --tcp-max-streams 64 --tcp-idle-ms "$LONG_IDLE_MS" \
-    "${extra_cli[@]}" --stats-ms 500 >"$cli_log" 2>&1 &
+    "${extra_cli[@]}" --stats-ms 500 --log-ms 500 >"$cli_log" 2>&1 &
   CLI_PID=$!
 
   wait_log "$cli_log" "handshake complete" 15 || {

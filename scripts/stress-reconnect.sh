@@ -76,7 +76,7 @@ PIDS+=($!)
 ip netns exec "$NS_SRV" "$BIN" tunnel-server --listen "$PORT" --bind 0.0.0.0 \
   --relay --relay-bind 127.0.0.1 --psk-file "$RUNDIR/psk" --workers 8 \
   --cable faketcp --business-idle-ms "$BIDLE" --idle-ms 20000 \
-  --stats-ms 60000 >"$RUNDIR/server.log" 2>&1 &
+  --stats-ms 60000 --log-ms 60000 >"$RUNDIR/server.log" 2>&1 &
 SRV_PID=$!
 PIDS+=("$SRV_PID")
 sleep 0.5
@@ -87,7 +87,7 @@ for i in $(seq 0 $((N - 1))); do
     --local-port "$((5140 + i))" --cable faketcp \
     --udp-forward "127.0.0.1:$((27500 + i))=$IP_SRV:$ECHO_PORT" \
     --psk-file "$RUNDIR/psk" --business-idle-ms "$BIDLE" --idle-ms 20000 \
-    --timeout-ms 5000 --stats-ms 60000 >"$RUNDIR/client$i.log" 2>&1 &
+    --timeout-ms 5000 --stats-ms 60000 --log-ms 60000 >"$RUNDIR/client$i.log" 2>&1 &
   PIDS+=($!)
 done
 

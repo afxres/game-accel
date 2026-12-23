@@ -102,14 +102,22 @@ sleep 1
 FAIL=0
 
 # ── 阶段 A: RST 路径必须走通, 而且不能报成环境错误 ───────────────────────
+# opening 只在启动与"认证过的会话结束"时打印一次; 握手期 RST 属于 kNoPeer,
+# 按设计不再重复刷屏, 所以不能靠 opening 行数判断场景是否触发. 改为看 RST
+# 之后, 远早于 idle_ms 超时前进程是否仍存活: 若 RST 仍被当致命错误, 发送后
+# 立刻就会退出; 走 kNoPeer 则进程活着回池子.
 OPENED=$(grep -c "opening faketcp" "$RUNDIR/log")
 if grep -q "cable open failed" "$RUNDIR/log"; then
   echo "FAIL[A]: 出现了环境错误日志: "
   grep "cable open failed" "$RUNDIR/log"
   FAIL=1
 fi
-if [ "$OPENED" -le "$WORKERS" ]; then
-  echo "FAIL[A]: 'opening faketcp' 只有 $OPENED 行 (worker=$WORKERS), 场景没触发"
+if [ "$OPENED" -ne "$WORKERS" ]; then
+  echo "FAIL[A]: 启动期 'opening faketcp' 有 $OPENED 行 (worker=$WORKERS)"
+  FAIL=1
+fi
+if ! kill -0 "$SRV" 2>/dev/null; then
+  echo "FAIL[A]: 握手期 RST 后, 服务端在 idle 超时前已经退出"
   FAIL=1
 fi
 
@@ -121,7 +129,7 @@ if ! kill -0 "$SRV" 2>/dev/null; then
 fi
 
 if [ "$FAIL" -eq 0 ]; then
-  echo "PASS: 进程存活; $OPENED 行 opening(worker=$WORKERS); 无环境错误"
+  echo "PASS: 进程存活; 启动期 $OPENED 行 opening(worker=$WORKERS); 无环境错误"
 fi
 
 echo "--- server log (tail) ---"

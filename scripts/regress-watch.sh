@@ -1,0 +1,248 @@
+#!/bin/bash
+#
+# Rootless watch regression: local monitor socket + `ga watch`.
+#
+# 1. UDP tunnel over loopback with --watch-socket on both ends;
+# 2. `ga watch --once` renders both instances, the table header, link line and
+#    selected-instance detail;
+# 3. a missing socket exits non-zero;
+# 4. interactive TUI in a pty: dashboard renders at 110x34, keys c/C/p/Tab/
+#    Shift-Tab switch chart/pause/instance, a resize below 64x18 shows the
+#    "terminal too small" hint and restoring it redraws, q exits cleanly;
+# 5. --ascii + NO_COLOR renders pure ASCII without ANSI escapes.
+#
+# bash scripts/regress-watch.sh [path/to/ga]
+
+set -uo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
+
+BIN=${GA_BIN:-${1:-./build/ga}}
+[ -x "$BIN" ] || {
+  echo "regress-watch: $BIN missing, build first" >&2
+  exit 2
+}
+command -v python3 >/dev/null || {
+  echo "regress-watch: python3 required for the pty smoke" >&2
+  exit 2
+}
+
+PSK=$(openssl rand -hex 32)
+TMP=$(mktemp -d)
+SOCK_S="$TMP/srv.sock"
+SOCK_C="$TMP/cli.sock"
+PORT_SRV=${GA_W_SRV:-40741}
+PORT_SOCKS=${GA_W_SOCKS:-15341}
+
+fail=0
+cleanup() {
+  kill ${SRV_PID:-} ${CLI_PID:-} 2>/dev/null
+  wait 2>/dev/null
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+stdbuf -oL "$BIN" tunnel-server --listen "$PORT_SRV" --bind 127.0.0.1 \
+  --cable udp --psk-hex "$PSK" --workers 1 --stats-ms 300 \
+  --relay --relay-bind 127.0.0.1 --tcp \
+  --watch-socket "$SOCK_S" >"$TMP/srv.log" 2>&1 &
+SRV_PID=$!
+sleep 0.4
+
+stdbuf -oL "$BIN" tunnel-client --peer "127.0.0.1:$PORT_SRV" --cable udp \
+  --psk-hex "$PSK" --tcp --socks5 "127.0.0.1:$PORT_SOCKS" --stats-ms 300 \
+  --watch-socket "$SOCK_C" >"$TMP/cli.log" 2>&1 &
+CLI_PID=$!
+sleep 1.6
+
+OUT=$("$BIN" watch --socket "$SOCK_S" --socket "$SOCK_C" --once 2>"$TMP/once.err")
+if [ $? -ne 0 ]; then
+  cat "$TMP/once.err" >&2
+  echo "regress-watch: --once failed" >&2
+  fail=1
+fi
+for pat in "GA WATCH once" "server" "client" "link rate" "relay flows" \
+  "pin 0/16" "tcp open" "active 0/64"; do
+  case "$OUT" in
+    *"$pat"*) ;;
+    *)
+      echo "regress-watch: --once output missing '$pat'" >&2
+      fail=1
+      ;;
+  esac
+done
+
+if "$BIN" watch --socket "$TMP/missing.sock" --once >/dev/null 2>&1; then
+  echo "regress-watch: missing socket should fail" >&2
+  fail=1
+fi
+
+python3 - "$BIN" "$SOCK_S" "$SOCK_C" >"$TMP/pty.log" 2>&1 <<'PY'
+import fcntl
+import os
+import pty
+import re
+import select
+import struct
+import sys
+import termios
+import time
+
+binp, s1, s2 = sys.argv[1:4]
+CSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+class Session:
+    def __init__(self, args=(), env=None):
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            argv = [binp, "watch", "--socket", s1, "--socket", s2,
+                    "--refresh-ms", "200"] + list(args)
+            if env is not None:
+                os.execve(binp, argv, env)
+            os.execv(binp, argv)
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ,
+                    struct.pack("HHHH", 34, 110, 0, 0))
+        self.raw = b""
+
+    def pump(self, seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            ready, _, _ = select.select([self.fd], [], [], 0.05)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(self.fd, 65536)
+            except OSError:
+                return
+            if not chunk:
+                return
+            self.raw += chunk
+
+    def latest(self):
+        text = self.raw.decode("utf-8", "replace")
+        idx = text.rfind("\x1b[H")
+        if idx >= 0:
+            text = text[idx + 3:]
+        return text, CSI.sub("", text)
+
+    def wait_plain(self, pred, what, seconds=3.0):
+        end = time.time() + seconds
+        while time.time() < end:
+            self.pump(0.05)
+            raw_frame, plain = self.latest()
+            if pred(plain):
+                return raw_frame, plain
+        raise SystemExit("wait timeout: " + what)
+
+    def wait(self, needle, seconds=3.0):
+        return self.wait_plain(lambda p: needle in p, needle, seconds)
+
+    def send(self, data):
+        self.raw = b""
+        os.write(self.fd, data)
+
+    def resize(self, rows, cols):
+        self.raw = b""
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ,
+                    struct.pack("HHHH", rows, cols, 0, 0))
+        try:
+            os.kill(self.pid, 28)  # SIGWINCH
+        except ProcessLookupError:
+            pass
+
+    def close(self):
+        self.raw = b""
+        os.write(self.fd, b"q")
+        end = time.time() + 2.0
+        while time.time() < end:
+            self.pump(0.05)
+            got, status = os.waitpid(self.pid, os.WNOHANG)
+            if got == self.pid:
+                if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
+                    raise SystemExit(f"tui bad exit status {status}")
+                return
+        try:
+            os.kill(self.pid, 9)
+        except ProcessLookupError:
+            pass
+        raise SystemExit("tui did not exit after q")
+
+
+def focus_has(role):
+    return lambda p: any(
+        "FOCUS" in line and role in line for line in p.splitlines())
+
+
+s = Session()
+try:
+    _, plain = s.wait("link + TX/RX (Mbps)")
+    for needle in ("GA WATCH", "OVERVIEW", "FOCUS", "TRAFFIC", "LINK BUDGET",
+                   "CHART", "DETAIL", "TCP", "UDP", "PIN", "server", "client"):
+        if needle not in plain:
+            raise SystemExit("tui missing " + needle)
+    s.wait_plain(focus_has("server"), "focus server worker 1/1")
+
+    s.send(b"c")
+    s.wait("TCP budget (Mbps)")
+    s.send(b"C")
+    s.wait("link + TX/RX (Mbps)")
+
+    s.send(b"p")
+    s.wait("PAUSED")
+    s.send(b"p")
+    s.wait("LIVE")
+
+    s.send(b"\t")
+    s.wait_plain(focus_has("client"), "focus client after Tab")
+    s.send(b"\x1b[Z")
+    s.wait_plain(focus_has("server"), "focus server after Shift-Tab")
+
+    s.resize(17, 63)
+    s.wait("terminal too small")
+    s.resize(34, 110)
+    s.wait("OVERVIEW")
+    s.wait("DETAIL")
+    s.close()
+finally:
+    try:
+        os.kill(s.pid, 9)
+    except OSError:
+        pass
+
+# --ascii + NO_COLOR: ASCII glyphs, no ANSI escapes.
+env = dict(os.environ, NO_COLOR="1", GA_WATCH_ASCII="1")
+a = Session(args=("--ascii",), env=env)
+try:
+    raw_frame, plain = a.wait("OVERVIEW")
+    if "\x1b" in raw_frame:
+        raise SystemExit("ascii/NO_COLOR frame still has escapes")
+    for ch in raw_frame:
+        if not (0x20 <= ord(ch) <= 0x7e or ch in "\r\n"):
+            raise SystemExit(f"ascii mode leaked non-ascii {ch!r}")
+    if "+" not in plain or "|" not in plain:
+        raise SystemExit("ascii borders missing")
+    a.close()
+finally:
+    try:
+        os.kill(a.pid, 9)
+    except OSError:
+        pass
+
+print("tui ok")
+PY
+if [ $? -ne 0 ]; then
+  cat "$TMP/pty.log" >&2
+  echo "regress-watch: tui smoke failed" >&2
+  fail=1
+fi
+
+if [ "$fail" -ne 0 ]; then
+  echo "regress-watch: FAIL" >&2
+  echo "--- server log ---" >&2
+  tail -10 "$TMP/srv.log" >&2
+  echo "--- client log ---" >&2
+  tail -10 "$TMP/cli.log" >&2
+  exit 1
+fi
+echo "regress-watch: PASS"

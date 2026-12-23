@@ -100,6 +100,7 @@ EPID=$!
 ip netns exec ga-srv "$BIN" tunnel-server --listen "$PORT" --bind 10.99.0.1 \
   --cable faketcp --psk-file "$PSK" --relay --tcp \
   --tcp-max-streams 3 --tcp-idle-ms "$IDLE_MS" --tcp-rate-kbps 8192 \
+  --log-ms 200 \
   >"$TMP/server.log" 2>&1 &
 SPID=$!
 sleep 1
@@ -110,6 +111,7 @@ ip netns exec ga-cli "$BIN" tunnel-client --peer "10.99.0.1:$PORT" \
   --tcp-forward "127.0.0.1:$FWD_PORT=127.0.0.1:$TGT_PORT" \
   --tcp-forward "127.0.0.1:$FWD_REFUSE_PORT=127.0.0.1:$REFUSE_PORT" \
   --tcp-max-streams 4 --tcp-idle-ms "$IDLE_MS" --tcp-rate-kbps 8192 \
+  --log-ms 200 \
   >"$TMP/client.log" 2>&1 &
 CPID=$!
 sleep 1
@@ -250,10 +252,8 @@ sleep 0.5
 
 kill -0 "$SPID" 2>/dev/null || fail "server exited"
 kill -0 "$CPID" 2>/dev/null || fail "client exited"
-grep -q '\[tcp-forward\] maps 2  accepted ' "$TMP/client.log" ||
-  fail "missing [tcp-forward] panel"
-grep -q '\[tcp-forward\] maps 2  accepted 0  acceptfail 0' "$TMP/client.log" &&
-  fail "no accepted connection counted in [tcp-forward]"
+grep -q '\[tcp-forward\] maps 2  accepted [1-9][0-9]*  acceptfail 0' \
+  "$TMP/client.log" || fail "missing [tcp-forward] panel or no accepted counted"
 SERVER_LAST=$(grep -E '\[tcp\] streams ' "$TMP/server.log" | tail -1)
 CLIENT_LAST=$(grep -E '\[tcp\] streams ' "$TMP/client.log" | tail -1)
 [[ "$SERVER_LAST" == *" bad 0 "* && "$SERVER_LAST" == *" txsfail 0 "* ]] ||
@@ -276,14 +276,14 @@ RC_TGT_PORT="$TGT_PORT"
 ip netns exec ga-srv "$BIN" tunnel-server --listen "$PORT" --bind 10.99.0.1 \
   --cable faketcp --psk-file "$PSK" --relay --tcp \
   --tcp-max-streams 8 --tcp-idle-ms 20000 --business-idle-ms "$RC_BIDLE_MS" \
-  --stats-ms 200 >"$TMP/server-rc.log" 2>&1 &
+  --stats-ms 200 --log-ms 200 >"$TMP/server-rc.log" 2>&1 &
 SPID=$!
 sleep 0.8
 ip netns exec ga-cli "$BIN" tunnel-client --peer "10.99.0.1:$PORT" \
   --cable faketcp --psk-file "$PSK" \
   --tcp-forward "127.0.0.1:$FWD_RC_PORT=127.0.0.1:$RC_TGT_PORT" \
   --tcp-max-streams 8 --tcp-idle-ms 20000 \
-  --business-idle-ms "$RC_BIDLE_MS" --stats-ms 200 \
+  --business-idle-ms "$RC_BIDLE_MS" --stats-ms 200 --log-ms 200 \
   >"$TMP/client-rc.log" 2>&1 &
 CPID=$!
 

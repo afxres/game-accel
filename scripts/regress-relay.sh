@@ -75,13 +75,13 @@ TGT_PID=$!
 
 stdbuf -oL "$BIN" tunnel-server --listen "$PORT_SRV" --bind 127.0.0.1 \
   --cable udp --psk-hex "$PSK" --relay --relay-bind 127.0.0.1 \
-  --stats-ms 500 --idle-ms 20000 >"$SRV_LOG" 2>&1 &
+  --stats-ms 500 --log-ms 500 --idle-ms 20000 >"$SRV_LOG" 2>&1 &
 SRV_PID=$!
 sleep 0.6
 
 stdbuf -oL "$BIN" tunnel-client --peer "127.0.0.1:$PORT_SRV" --cable udp \
   --psk-hex "$PSK" --fec --socks5 "127.0.0.1:$PORT_SOCKS" \
-  --stats-ms 500 --idle-ms 20000 >"$CLI_LOG" 2>&1 &
+  --stats-ms 500 --log-ms 500 --idle-ms 20000 >"$CLI_LOG" 2>&1 &
 CLI_PID=$!
 
 # Handshake + relay port. The banner is printed before the first handshake

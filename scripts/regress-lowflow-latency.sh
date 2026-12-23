@@ -127,14 +127,14 @@ run_case() {
   SINK_PID=$!
   ip netns exec "$NS_SRV" "$BIN" tunnel-server --listen "$PORT" --bind 0.0.0.0 \
     --relay --relay-bind 127.0.0.1 --psk-file "$RUNDIR/psk" \
-    --stats-ms 500 --idle-ms 30000 >"$dir/server.log" 2>&1 &
+    --stats-ms 500 --log-ms 500 --idle-ms 30000 >"$dir/server.log" 2>&1 &
   SRV=$!
   sleep 0.5
 
   ip netns exec "$NS_CLI" "$BIN" tunnel-client --peer "$IP_SRV:$PORT" \
     --fec --relay-class adaptive --psk-file "$RUNDIR/psk" \
     --socks5 "127.0.0.1:$SOCKS_PORT" --timeout-ms 15000 --idle-ms 30000 \
-    --stats-ms 500 >"$dir/client.log" 2>&1 &
+    --stats-ms 500 --log-ms 500 >"$dir/client.log" 2>&1 &
   CLI=$!
 
   for _ in $(seq 1 150); do

@@ -89,14 +89,14 @@ PY
   stdbuf -oL "$BIN" tunnel-server --listen "$srv_port" --bind 127.0.0.1 \
     --cable udp --psk-hex "$PSK" --relay --relay-bind 127.0.0.1 \
     --rekey-ms "$REKEY_MS" --sim-loss "$loss" \
-    --stats-ms 500 --idle-ms 20000 >"$srv_log" 2>&1 &
+    --stats-ms 500 --log-ms 500 --idle-ms 20000 >"$srv_log" 2>&1 &
   SRV_PID=$!
   sleep 0.6
 
   stdbuf -oL "$BIN" tunnel-client --peer "127.0.0.1:$srv_port" --cable udp \
     --psk-hex "$PSK" --fec --socks5 "127.0.0.1:$socks_port" \
     --rekey-ms "$REKEY_MS" --sim-loss "$loss" \
-    --stats-ms 500 --idle-ms 20000 >"$cli_log" 2>&1 &
+    --stats-ms 500 --log-ms 500 --idle-ms 20000 >"$cli_log" 2>&1 &
   CLI_PID=$!
 
   local relay_port=""

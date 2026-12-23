@@ -32,6 +32,10 @@ ctest --test-dir build --output-on-failure
 文件这一层点一遍子命令 (含本机 UDP 回环). 需要 root 或 netns 的检查不在这三条里, 见
 `AGENTS.md` §1 与 `docs/OPERATIONS.md`.
 
+`ga watch` 的纯渲染逻辑在 `tools/watch_render.*`, `tests/test_watch_render.cpp` 直接构造
+`monitor::Snapshot` 覆盖布局与尺寸断点 (列/区块降级, 两位小数与小数点对齐, 多 worker,
+`--ascii`/`NO_COLOR`); 真实终端交互与缩放仍在 `scripts/regress-watch.sh` 的 pty 段.
+
 ## 命令
 
 | 命令 | 需要 root | 说明 |
@@ -52,6 +56,7 @@ ctest --test-dir build --output-on-failure
 | `ga tcp-connect --peer <ip:port> [--count n] [--payload s]` | ✅ | 主动方: 三次握手 + 发载荷等回显 |
 | `ga socks-probe probe --proxy <ip:port> --target <ip:port> [--count n] [--interval s] [--payload n]` | | 真走一遍 SOCKS5 UDP ASSOCIATE, 逐个校验回程地址与载荷, 末行 `RESULT OK\|FAIL` |
 | `ga socks-probe echo --port <n> [--bind 127.0.0.1] [--seconds n]` | | 对端临时回显: `udp-echo` 空闲 5 秒就退, 当不了跨机验证的对端 |
+| `ga watch [--socket <path>]... [--once] [--refresh-ms n] [--ascii]` | | 连接本机运行中的 `ga` 监控 socket, 仪表盘式 TUI 实时刷新 (实例总览 / 聚焦指标条 / 趋势图 / 明细面板); `--once` 打一次纯文本快照后退出; `--ascii` 强制 ASCII 字符 |
 | `ga stats-sim --table [--rate-kbps n] [--loss p]` | | 算 k → 冗余 → 块延迟 → 失块率的表 |
 | `ga stats-sim --trace [--seconds n] [--loss p] [--burst n] [--k n]` | | 在合成丢包轨迹 (Gilbert-Elliott) 上跑倍率控制环 |
 | `ga fec-sim [--k n] [--m hi] [--loss p] [--burst n] [--seconds n] [--interleave d]` | | 真编码→真丢包→真重组→真解密, 量出实测失块率与倍率 |
@@ -70,9 +75,9 @@ ctest --test-dir build --output-on-failure
 自检的缩写单列在最后一节.
 
 所有打印出来的速率字段统一自动选单位: 小于 1 Mbps 写 `Kbps`, 否则写 `Mbps` (1 Mbps =
-1000 Kbps). 覆盖 `up`/`down`, `[FEC]` 的 `pace`, `[link]` 的 `rate`/`udp_cap`/`udp_tx`/`tcp`,
-`[tcp]` 的 `rate`/`g`, 启动日志里的 TCP 速率配置与 `stats-sim`/`fec-sim` 的链路速率;
-只有两个单位, 不会在 Gbps 之间跳.
+1000 Kbps), 两种单位都保留两位小数, 方便终端里逐行对齐小数点. 覆盖 `up`/`down`, `[FEC]` 的
+`pace`, `[link]` 的 `rate`/`udp_cap`/`udp_tx`/`tcp`, `[tcp]` 的 `rate`/`g`, 启动日志里的 TCP
+速率配置与 `stats-sim`/`fec-sim` 的链路速率; 只有两个单位, 不会在 Gbps 之间跳.
 
 ### 丢包与延迟
 
@@ -82,19 +87,21 @@ ctest --test-dir build --output-on-failure
 | `ploss` | 所有外层包的丢失率, 含整块全丢 | pre-FEC | 本端封块数 + 对端反馈对账 | `-` |
 | `closs` | 4 份副本之后仍未交付的关键块 | post-FEC | 对端交付块 / 本端封块数 | `-` |
 | `hbloss` | PING/PONG 回收失败率 | 不经过块层 | 本端发 PING, 收 PONG 对账 | 有值 |
-| `rtt` | 隧道往返 (`瞬时/约 10 秒平均`) | — | PING/PONG | 有值 |
+| `rtt` | 隧道往返 (日志窗口平均, 默认 10s) | — | PING/PONG | 有值 |
 
 恒有 `ploss ≥ rloss`: `rloss` 看不见"整块一片都没到"的块, `ploss` 用发送侧封块数把它
 补回分子和分母. `closs` 是 post-FEC 的残余丢包, 才是用户感知的那个数; FEC 正常时它远
 小于 `rloss` / `ploss`. `hbloss` 是**往返**口径 (PING 去程或 PONG 回程丢都算一次), 单程
 20% 丢包时它接近 36%, 不能和单向的 `rloss` 直接比.
 
-`rtt` 斜杠前后是瞬时/约 10 秒平均, 5 秒没有 PONG 视为过期写 `-`. 四个丢包字段都只
-显示最近 10 秒窗口; 没有样本写 `-`.
+`rtt` 日志只输出 `--log-ms` 窗口 (默认 10s) 的平均值, 5 秒没有 PONG 视为过期写 `-`;
+瞬时 rtt 与实时曲线在 `ga watch`. 四个丢包字段同样只在 `--log-ms` 窗口内统计, 没有样本写 `-`.
+周期面板默认每 `--log-ms` (10s) 打一行, 采样与 watch 快照仍按 `--stats-ms` (2s) 刷新;
+连接建立/断开, rekey, 抢占, 空闲退出等事件日志不聚合, 仍然实时输出.
 
 `closs` / `rloss` / `ploss` 都来自块层 (封块计数 + 对端反馈), 不开 `--fec` 的直通链路
 上没有口径, 只能写 `-`. `hbloss` 不吃块层: PING 带序号, 按 PONG 回收率对账, 两种模式
-都有值; 最近一发 PING 可能还在路上, 算的时候从分母里扣掉. 1Hz 采样意味着 10 秒窗口只有
+都有值; 最近一发 PING 可能还在路上, 算的时候从分母里扣掉. 1Hz 采样意味着默认 10 秒窗口只有
 约 10 个样本, 分辨率是 10% 量级, 它回答"链路在不在丢", 不回答精确丢包率.
 
 ### 线缆 `[CABLE]`
@@ -106,12 +113,12 @@ ctest --test-dir build --output-on-failure
 | `bad` | 畸形 | `gso` | GRO 拆包 |
 | `trunc` | 超长丢弃 (datagram 或记录 > 缓冲) | `retx` | 模拟重传帧 |
 | `retxB` | 模拟重传字节 | `dup` | 对端重复帧 |
-| `up` | 上行线速 (自动 Mbps/Kbps) | `down` | 下行线速 (自动 Mbps/Kbps) |
+| `up` | 上行线速 (日志窗口平均, 自动 Mbps/Kbps) | `down` | 下行线速 (日志窗口平均, 自动 Mbps/Kbps) |
 
-`up`/`down` 按底层 IP 包计: 含 IP 与传输层头, 含 FEC 副本, ACK 和模拟重传,
-不是应用载荷速率; 低于 1 Mbps 自动换成 Kbps. 上行 = 客户端→服务端, 下行相反;
-客户端与服务端面板看到的方向一致. `vol` 是自进程启动以来上行/下行的累计底层
-IP 包字节 (重启清零).
+`up`/`down` 是最近一个 `--log-ms` 窗口 (默认 10s) 的平均线速, 按底层 IP 包计: 含 IP 与
+传输层头, 含 FEC 副本, ACK 和模拟重传, 不是应用载荷速率; 低于 1 Mbps 自动换成 Kbps.
+上行 = 客户端→服务端, 下行相反; 客户端与服务端面板看到的方向一致. `vol` 是自进程启动
+以来上行/下行的累计底层 IP 包字节 (重启清零).
 
 ### 块层 `[FEC]`
 
@@ -135,7 +142,7 @@ IP 包字节 (重启清零).
 
 ### 共享预算 `[link]`
 
-开了 FEC 整形或 `--tcp` 时, `stats-ms` 周期额外打一行, 报告这条路径的共享 `LinkBudget` 快照.
+开了 FEC 整形或 `--tcp` 时, `log-ms` 周期 (默认 10s) 额外打一行, 报告这条路径的共享 `LinkBudget` 快照.
 直通模式 (没有整形器与 TCP 消费方) 不打.
 
 | 字段 | 含义 | 字段 | 含义 |
@@ -148,7 +155,7 @@ IP 包字节 (重启清零).
 
 `[tcp]` 的 `g` 与这里 `rate` 是同一份探测速率, `[FEC]` 的 `pace` 是同一值 (同样自动选单位).
 `[tcp]` 的 `rate` 是 TCP 实际预算, `[link]` 的 `tcp` 是同一口径, 加上 `udp_cap`/`udp_tx`
-就能看出预算为什么是这个数. RTT 原始样本只在 `[CABLE]` 的 `rtt` (瞬时/10 秒平均) 展示;
+就能看出预算为什么是这个数. RTT 原始样本只在 `[CABLE]` 的 `rtt` (日志窗口平均) 展示;
 `[link]` 只保留阈值计算用的 16 样本最小基线 `rtt_base`, 不再重复最新样本.
 
 ### 本地入口 `[socks5]` / `[forward]` / `[tcp-forward]`
@@ -228,6 +235,60 @@ IP 包字节 (重启清零).
 `adapt` (按 p 与目标解 m), `clustered` (成簇时冗余 x1.5), `hold` (迟滞不减),
 `cap` (触到 50% 冗余上限). 自检每行 `ok` / `FAIL` 是结果; 末行
 `selftest: N failure(s)` 是整机验收口径.
+
+## 实时面板 `ga watch`
+
+`tunnel-server` / `tunnel-client` 只有显式给 `--watch-socket <path>` 才开启本地只读监控
+socket; 部署脚本 `deploy/run.sh` 默认按实例传入 `/run/ga-<role>[-<profile>]/monitor.sock`
+(systemd `RuntimeDirectory` 建目录, socket 权限 `0660`, 配置写 `WATCH_SOCKET=off` 可关).
+它只接受本机 Unix socket 连接, 不监听网络端口; 用 `sudo ga watch` (或 `ga` 用户) 查看.
+
+```bash
+ga watch                               # 自动发现 /run/ga-*/monitor.sock
+ga watch --socket /tmp/ga.sock         # 手动/开发机
+ga watch --once --socket /tmp/ga.sock  # 一次纯文本快照, 适合脚本
+ga watch --refresh-ms 1000             # 刷新周期 100..5000, 默认 500
+```
+
+`ga watch` 连上后会立刻收到完整快照, 之后每次守护进程采样周期 (默认 `--stats-ms 2000`)
+推送一帧; 周期日志的 `--log-ms` 默认 10000, 两者解耦, 实时面板不会因此变慢. 界面是四区仪表盘, 窄终端/矮终端自动收列或隐藏 `DETAIL`:
+
+- **顶栏**: 所有监控实例的标签页 (高亮当前实例, 后缀状态点), 右侧 `LIVE`/`PAUSED` 与本地时钟.
+- **`OVERVIEW`**: 每个实例一行, `ROLE` `STATE` `TX` `RX` `RTT` `LOSS` `LINK` `TCP` `UDP` `PIN` `WIN`;
+  选中行高亮, 数字右对齐, 按阈值着色 (RTT/丢包/表满等). `LINK` 是探测速率 R;
+  `TCP` / `UDP` / `PIN` 分别是 TCP 活跃流, UDP 流表, 静态 UDP 映射流的 `当前/上限`
+  (未启用时写 `-`), 速率预算看 `FOCUS` 的 `LINK BUDGET`.
+- **`FOCUS`**: 当前实例/worker 的 `TRAFFIC` 与 `LINK BUDGET` 两张卡.
+  `TRAFFIC` 标题行按 `TCP 2/64  UDP 3/64  PIN 1/16` 展示连接数 (TCP 活跃流/上限,
+  UDP 流表/上限, 静态 UDP 映射流/上限); TCP 未启用时写 `TCP -`, 后两项位置不变;
+  窄终端降级为 `T <n/m> U <n/m> P <n/m>`. `PIN` 是 UDP 流表里的静态映射子集, 不对 TCP 定义.
+  宽屏下 `TRAFFIC` 内部再分两列: 左列 `TX`/`RX`/`RTT`/`LOSS` 保留条形 (相对探测速率或
+  阈值, `LOSS` 行带 BO/暂停/拥塞), 右列是本地→隧道逐协议实测吞吐 `TCP TX`/`TCP RX`/`UDP TX`/
+  `UDP RX` (按逻辑方向映射, TX=上行), 数值后跟小条与占该方向总吞吐的百分比 (控制帧/FEC 等
+  开销不计入协议字节, 各项之和可能略低于 100%). 终端过窄时先收起右列, 只留四行主列的
+  `TRAFFIC`, 再窄则整体退化为单栏. `LINK BUDGET` 固定 24 列纯文字, 三行 `probe R`, 
+  `UDP cap` (70%), `TCP bud` (0.9R 扣 UDP 用量/丢包折扣), 数值与百分比之间不留大段空白.
+- **`CHART`**: 当前指标的最近 120 个采样 (默认约 60 秒), 带纵轴刻度 / 网格与 `-Ns`/`now` 标尺,
+  标题右侧显示 `min/avg/max/now`. 第一个指标 `link + TX/RX` 同时画两条序列: 黄色横线是探测
+  速率 R (上限), 柱体取该采样 `TX`/`RX` 中较大的方向 (TX 色与 `FOCUS` 一致, RX 同色), 右侧
+  报 `R` 当前值与吞吐峰值/当前值及方向; 其余指标仍为单序列.
+- **`DETAIL`**: `RELAY` / `TCP` / `CARRIER` 三列完整计数 (仅终端足够宽且高时显示);
+  `RELAY` 行给出 `flows`/`pin` 的当前值/上限.
+- **页脚**: 左侧按键提示, 右下角显示当前终端尺寸与刷新周期 (如 `118x40  refresh 500ms`).
+
+| 键 | 作用 | 键 | 作用 |
+|---|---|---|---|
+| `q` / Ctrl-C | 退出并恢复终端 | `p` | 暂停/恢复刷新 (冻结当前帧与图表) |
+| `Tab` / Shift-Tab / `h` `l` / ← → | 切换监控实例 | `c` / `C` | 下/上一个图表指标 (link/tcp/tx/rx/rtt/loss) |
+| `j` / `k` / ↑ ↓ | 选择下一个/上一个 worker | `1`..`8` | 直接选择 worker |
+| `r` | 清空当前历史曲线重新采样 | | |
+
+字符与颜色: 默认用 UTF-8 制表符与块字符; `--ascii` 或 `GA_WATCH_ASCII=1` 切换 ASCII 回退;
+`NO_COLOR` 非空时关闭颜色. `--once` 仍输出无 ANSI 的纯文本快照, 供脚本与回归使用.
+
+监控 socket 绑定失败时进程只打一行 `[monitor] disabled: ...` 并继续跑隧道, 不拖垮数据面;
+`ga watch --once` 遇到连不上或构建 hash 不一致会明确报错并非 0 退出. 协议是同版本内部
+格式 (`GAW1` + build hash 校验), 不承诺跨版本兼容.
 
 ## netns 测试台
 
@@ -414,7 +475,7 @@ capabilities, `ExecStart=run.sh` + `ExecStopPost=teardown.sh`), 差别只有三�
 ## 目录
 
 ```
-src/main.cpp                 子命令入口 (version / selftest / keygen / tunnel-* / udp-echo / socks-probe / raw-* / tcp-* / stats-sim)
+src/main.cpp                 子命令入口 (version / selftest / keygen / tunnel-* / udp-echo / socks-probe / raw-* / tcp-* / watch / stats-sim)
 src/net/udp_socket.*         非阻塞 UDP 封装 (喂字节/吐字节, 不带协议状态)
 src/net/tcp_listener.*       非阻塞 TCP 监听/accept 封装 (只持 fd, 供 --tcp-forward 用)
 src/net/forward_spec.h       静态 UDP/TCP 端口映射 spec 解析 (同一语法)
@@ -435,6 +496,9 @@ src/wire/fec_negotiation.*   会话选项: 客户端的 FEC 请求 / 服务端�
 src/tools/fec_tools.*        FEC 自检 + `ga fec-sim` 离线验证台
 src/tools/cli.*              隧道两端的参数表: 解析、角色过滤 (client/server) 与 `--help` 同源
 src/tools/format.h           速率文本自动单位 (Kbps/Mbps), 日志与离线工具共用
+src/monitor/monitor.*        本地监控快照结构, GAW1 线格式与编解码 (同版本)
+src/monitor/hub.*            进程内槽位快照 hub + 只读 Unix socket 推送线程
+src/tools/watch.*            `ga watch` 客户端: 自动发现, 仪表盘 TUI (overview/focus/chart/detail) 与 --once
 src/proxy/socks5.*           SOCKS5 控制状态机 (UDP ASSOCIATE + CONNECT 移交) + 隧道载荷信封
 src/proxy/tcp_protocol.*     TCP 流代理帧编解码与收发窗口/乱序/FIN 纯状态机
 src/proxy/tcp_stream.*       TCP 流表: SOCKS CONNECT / 静态 TCP 映射 / 出口目标桥接, 流上限/空闲回收/令牌桶

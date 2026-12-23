@@ -39,6 +39,7 @@
 #include "crypto/session_set.h"
 #include "fec/block_codec.h"
 #include "metrics/loss_monitor.h"
+#include "monitor/hub.h"
 #include "net/accept_gate.h"
 #include "net/cable.h"
 #include "net/flow_table.h"
@@ -51,6 +52,7 @@
 #include "tools/cli.h"
 #include "tools/fec_tools.h"
 #include "tools/format.h"
+#include "tools/watch.h"
 #include "wire/block_link.h"
 #include "wire/fec_negotiation.h"
 #include "wire/link_budget.h"
@@ -657,31 +659,35 @@ void print_block_panel(const char* who, double elapsed_s,
   std::fflush(stdout);
 }
 
-// 链路健康指标: 瞬时 RTT + 最近 10 秒窗口.
+// 链路健康指标: 瞬时值给 watch 快照, 日志只用窗口平均 (窗口长度 = log_ms).
 struct LinkMetrics {
-  double rtt_ms = -1.0;          // 最近一次 PING/PONG
-  double rtt_10s_ms = -1.0;      // 最近约 10 秒的平均
-  bool closs_10s_known = false;  // 关键流交付丢包 (post-FEC, 最近 10s)
+  double rtt_ms = -1.0;          // 最近一次 PING/PONG (快照用)
+  double rtt_10s_ms = -1.0;      // 最近一个日志窗口的平均 (日志用)
+  bool closs_10s_known = false;  // 关键流交付丢包 (post-FEC, 日志窗口)
   double closs_10s = 0.0;
-  bool rloss_10s_known = false;  // 关键流片级丢包 (pre-FEC, 最近 10s)
+  bool rloss_10s_known = false;  // 关键流片级丢包 (pre-FEC, 日志窗口)
   double rloss_10s = 0.0;
   // 严格全量外层包丢失率: 在片级擦除的基础上, 把"整块一片都没到"的块按 n 片
   // 补回分子和分母. 接收侧看不见那些块, 只有发送侧知道自己封过多少块.
   bool ploss_10s_known = false;
   double ploss_10s = 0.0;
-  // 心跳丢包 (PING/PONG 对账, 最近 10s). 直通模式没有块层, 这是唯一能看见
-  // 线缆丢包的观测; 1Hz 采样, 10 秒窗口只有约 10 个样本, 分辨率是 10% 量级.
+  // 心跳丢包 (PING/PONG 对账, 日志窗口). 直通模式没有块层, 这是唯一能看见
+  // 线缆丢包的观测; 1Hz 采样下窗口样本数随 log_ms 缩放, 分辨率有限.
   bool hbloss_10s_known = false;
   double hbloss_10s = 0.0;
-  // 本端最近一个采样周期的线速 (Mbps), 按底层 IP 包字节算 (含 IP/传输层头).
-  // 由面板按角色映射成"上行/下行": 客户端 tx=up, 服务端 rx=up.
+  // 本端最近一个采样周期的线速 (Mbps), 按底层 IP 包字节算 (含 IP/传输层头),
+  // 给 watch 快照使用. 由面板按角色映射成"上行/下行": 客户端 tx=up, 服务端
+  // rx=up.
   double tx_mbps = 0.0;
   double rx_mbps = 0.0;
+  // 最近一个日志窗口的平均线速 (Mbps), 日志面板的 up/down 用这一组.
+  double tx_avg_mbps = 0.0;
+  double rx_avg_mbps = 0.0;
 };
 
-// 约 10 秒的滑动窗口: 每次面板刷新采一次累计计数器, 用 span
-// 个采样前的值做差分. span 由 stats_ms 换算 (默认 2s → 5 个采样), 改了
-// stats_ms 窗口仍然约 10 秒.
+// 日志窗口滑动窗口: 采样按 stats_ms 节拍, 窗口按 log_ms 长度. span 是
+// log_ms 折算的采样间隔数 (默认 10s / 2s = 5), 用 span 个采样前的值做差分,
+// 所以平均口径跟随 --log-ms 而不是写死 10 秒.
 class LinkWindow {
  private:
   struct Sample {
@@ -698,11 +704,12 @@ class LinkWindow {
   };
 
  public:
-  void configure(int stats_ms) {
-    const int per = stats_ms > 0 ? stats_ms : 2000;
-    span_ = 10000 / per;
-    if (span_ < 2) {
-      span_ = 2;
+  void configure(int sample_ms, int log_ms) {
+    const int per = sample_ms > 0 ? sample_ms : 2000;
+    const int window = log_ms > 0 ? log_ms : 10000;
+    span_ = (window + per / 2) / per;
+    if (span_ < 1) {
+      span_ = 1;
     }
     if (span_ > kMax - 1) {
       span_ = kMax - 1;
@@ -733,7 +740,7 @@ class LinkWindow {
   double rtt_avg() const {
     double sum = 0.0;
     int n = 0;
-    for (int i = 0; i <= span_ && i < count_; ++i) {
+    for (int i = 0; i < span_ && i < count_; ++i) {
       const auto& s = ring_[(head_ + kMax - 1 - i) % kMax];
       if (s.rtt_ms >= 0.0) {
         sum += s.rtt_ms;
@@ -744,7 +751,8 @@ class LinkWindow {
   }
 
  private:
-  static constexpr int kMax = 16;
+  // log_ms 上限 60000 / sample_ms 下限 100 = 600 个采样, 留一倍余量.
+  static constexpr int kMax = 1024;
   Sample ring_[kMax]{};
   int head_ = 0;
   int count_ = 0;
@@ -864,7 +872,7 @@ double ip_mbps(std::uint64_t bytes, std::int64_t dt_ns) {
          (static_cast<double>(dt_ns) * 1e6);
 }
 
-// 把发送侧观测, 心跳对账和 10 秒窗口填进 LinkMetrics. 服务端与客户端共用
+// 把发送侧观测, 心跳对账和日志窗口填进 LinkMetrics. 服务端与客户端共用
 // 这一份, 免得两边各写一遍后口径漂移. tx 可以为空 (直通模式): 那三个块层
 // 指标没有口径, 但心跳丢包照样有 — 它不吃块层, 每发一发 PING 就能对一次账.
 void update_link_metrics(ga::wire::LayeredSender* tx, LinkWindow* win,
@@ -907,9 +915,8 @@ void update_link_metrics(ga::wire::LayeredSender* tx, LinkWindow* win,
               rtt_ms, tx_ip_bytes, rx_ip_bytes, now_ns);
   m->rtt_10s_ms = win->rtt_avg();
 
-  // 线速用最近两个采样点算, 窗口就是一个 stats_ms 周期; 比 10 秒平均更能
-  // 看见 FEC 副本/突发造成的瞬时放大. 时间戳取实际单调时钟, 面板被事件
-  // 推迟时速率不会被算高.
+  // 瞬时线速用最近两个采样点算, 供 watch 快照; 日志的 up/down 用下面
+  // 窗口平均. 时间戳取实际单调时钟, 面板被事件推迟时速率不会被算高.
   if (win->has_prev()) {
     const auto& cur = win->current();
     const auto& prev = win->prev();
@@ -925,6 +932,11 @@ void update_link_metrics(ga::wire::LayeredSender* tx, LinkWindow* win,
   }
   const auto& cur = win->current();
   const auto& base = win->base();
+  const std::int64_t dt_win_ns = cur.t_ns - base.t_ns;
+  if (dt_win_ns > 0) {
+    m->tx_avg_mbps = ip_mbps(cur.tx_bytes - base.tx_bytes, dt_win_ns);
+    m->rx_avg_mbps = ip_mbps(cur.rx_bytes - base.rx_bytes, dt_win_ns);
+  }
   const std::uint64_t ds = cur.sealed - base.sealed;
   std::uint64_t dd = cur.delivered - base.delivered;
   const std::uint64_t de = cur.raw_exp - base.raw_exp;
@@ -948,7 +960,8 @@ void update_link_metrics(ga::wire::LayeredSender* tx, LinkWindow* win,
   }
   const std::uint64_t dpi = cur.ping_sent - base.ping_sent;
   const std::uint64_t dpo = cur.ping_pong - base.ping_pong;
-  // 1Hz 下 10 秒窗口约 10 发, 少于 5 发的窗口失去统计意义 (丢 1 发就是 20%).
+  // 1Hz 下默认 10 秒窗口约 10 发, 少于 5 发的窗口失去统计意义 (丢 1 发就是
+  // 20%).
   if (dpi >= 5) {
     const LossRatio hp = probe_loss(dpi, dpo);
     if (hp.known) {
@@ -958,23 +971,14 @@ void update_link_metrics(ga::wire::LayeredSender* tx, LinkWindow* win,
   }
 }
 
-// "瞬时/约 10 秒平均" 两段合成一个字段, 口径与丢包字段一致: 没有样本的一侧写 -.
+// 日志只输出日志窗口平均 rtt (窗口 = --log-ms); 瞬时值仍保留在 watch 快照里.
+// instant 只作为新鲜度闸门: 5 秒没有 PONG 时整段写 -, 不展示窗口里的旧值.
 void format_rtt_ms(double instant, double avg, char* out, std::size_t size) {
-  // 瞬时值过期 (5 秒没有 PONG) 时整个字段写 -, 不再展示 10 秒窗口里的旧值:
-  // 链路已经死了, 那个平均值只会让人以为还活着.
-  if (instant < 0.0) {
+  if (instant < 0.0 || avg < 0.0) {
     std::snprintf(out, size, "-");
     return;
   }
-  char a[16];
-  char b[16];
-  std::snprintf(a, sizeof(a), "%.1fms", instant);
-  if (avg >= 0.0) {
-    std::snprintf(b, sizeof(b), "%.1fms", avg);
-  } else {
-    std::snprintf(b, sizeof(b), "-");
-  }
-  std::snprintf(out, size, "%s/%s", a, b);
+  std::snprintf(out, size, "%.1fms", avg);
 }
 
 // 累计流量格式化: 1024 进制, 只保留 B/KB/MB/GB/TB 五档.
@@ -1039,9 +1043,9 @@ void print_cable_panel(const char* who, const ga::net::Cable& cable,
                 static_cast<unsigned long long>(cable.rx_truncated()));
   }
   // 上行 = 客户端→服务端, 下行 = 服务端→客户端; 服务端面板的 tx/rx 与客户端
-  // 相反, 所以按角色映射, 两个面板看到的方向一致.
-  const double up_mbps = client_side ? m.tx_mbps : m.rx_mbps;
-  const double down_mbps = client_side ? m.rx_mbps : m.tx_mbps;
+  // 相反, 所以按角色映射, 两个面板看到的方向一致. 日志用日志窗口平均值.
+  const double up_mbps = client_side ? m.tx_avg_mbps : m.rx_avg_mbps;
+  const double down_mbps = client_side ? m.rx_avg_mbps : m.tx_avg_mbps;
   char up_rate[24];
   char down_rate[24];
   ga::fmt::bitrate(up_mbps, up_rate, sizeof(up_rate));
@@ -1054,14 +1058,14 @@ void print_cable_panel(const char* who, const ga::net::Cable& cable,
   format_bytes(client_side ? cable.rx_ip_bytes() : cable.tx_ip_bytes(),
                down_vol, sizeof(down_vol));
   std::printf("  vol %s/%s", up_vol, down_vol);
-  // 延迟和丢包放在同一条"链路健康"行里, stats_ms 周期必打 (块面板只在计数
-  // 变化时刷, 链路卡死时反而沉默).
-  // rtt PING/PONG 的隧道往返, 写成 "瞬时/约 10 秒平均".
-  // 四个丢包字段统一写成"最近 10 秒", 没有样本写 -:
+  // 延迟和丢包放在同一条"链路健康"行里, log_ms 周期必打 (块面板只在计数
+  // 变化时刷, 链路卡死时反而沉默). 所有平均值都按日志窗口 (--log-ms) 统计;
+  // 没有样本写 -:
   //   closs 关键流交付丢包 (post-FEC)
   //   rloss 关键流片级丢包 (pre-FEC, 只含接收侧看见过的块)
   //   ploss 严格全量外层包丢失率 (pre-FEC, 含整块全丢)
   //   hbloss 心跳丢包 (PING/PONG 对账; 直通模式下前三个没有口径, 看这个)
+  // rtt 只打日志窗口平均值; 瞬时与窗口明细在 `ga watch`.
   char rtt[32];
   format_rtt_ms(m.rtt_ms, m.rtt_10s_ms, rtt, sizeof(rtt));
   std::printf("  rtt %s", rtt);
@@ -1161,6 +1165,120 @@ void print_tcp_panel(const char* who,
       static_cast<unsigned long long>(s.fast_retx),
       static_cast<unsigned long long>(s.window_limited));
   std::fflush(stdout);
+}
+
+// Local monitor socket is optional and observational: a bind failure is printed
+// once and the tunnel continues. Failure must be visible, but monitoring must
+// never take the data path down.
+void start_watch_socket(const TunnelArgs& args, ga::monitor::MonitorHub* hub,
+                        ga::monitor::WatchServer* server) {
+  if (args.watch_socket.empty()) {
+    return;
+  }
+  std::string err;
+  if (!server->start(hub, args.watch_socket, &err)) {
+    std::fprintf(stderr, "[monitor] disabled: %s\n", err.c_str());
+    std::fflush(stderr);
+    return;
+  }
+  std::printf("[monitor] listening on %s\n", args.watch_socket.c_str());
+  std::fflush(stdout);
+}
+
+// 本地分协议线速 (Mbps): tx = 本端→隧道, rx = 隧道→本端; 与线缆 tx/rx 同向.
+struct ProtoRates {
+  double tcp_tx_mbps = 0.0;
+  double tcp_rx_mbps = 0.0;
+  double udp_tx_mbps = 0.0;
+  double udp_rx_mbps = 0.0;
+};
+
+ga::monitor::SlotSnapshot make_monitor_slot(
+    const ga::net::Cable& cable, const LinkMetrics& m,
+    ga::proxy::TcpStreamManager* tcp_mgr, bool tcp_on, int tcp_max_streams,
+    const ga::wire::LinkBudget* link_budget, ga::wire::LayeredSender* tx,
+    ga::wire::BlockReceiver* rx, const ProtoRates& proto, std::int64_t tns) {
+  ga::monitor::SlotSnapshot s{};
+  s.active = 1;
+  s.sampled_ns = tns;
+  s.cable_kind = cable.kind() == ga::net::CableKind::kFakeTcp ? 1 : 0;
+  s.rx_packets = cable.rx_packets();
+  s.rx_frames = cable.rx_frames();
+  s.tx_frames = cable.tx_frames();
+  s.tx_failed = cable.tx_failed();
+  s.rx_malformed = cable.rx_malformed();
+  s.rx_gro_split = cable.rx_gro_split();
+  s.rx_truncated = cable.rx_truncated();
+  s.tx_ip_bytes = cable.tx_ip_bytes();
+  s.rx_ip_bytes = cable.rx_ip_bytes();
+  s.tx_mbps = m.tx_mbps;
+  s.rx_mbps = m.rx_mbps;
+  s.rtt_ms = m.rtt_ms;
+  s.rtt_10s_ms = m.rtt_10s_ms;
+  s.closs_pct = m.closs_10s_known ? m.closs_10s : -1.0;
+  s.rloss_pct = m.rloss_10s_known ? m.rloss_10s : -1.0;
+  s.ploss_pct = m.ploss_10s_known ? m.ploss_10s : -1.0;
+  s.hbloss_pct = m.hbloss_10s_known ? m.hbloss_10s : -1.0;
+
+  if (tcp_mgr != nullptr && tcp_on) {
+    const auto& ts = tcp_mgr->stats();
+    s.tcp_active = static_cast<std::uint32_t>(tcp_mgr->active_streams());
+    s.tcp_max = static_cast<std::uint32_t>(tcp_max_streams);
+    s.tcp_win = static_cast<std::uint32_t>(tcp_mgr->current_window_bytes());
+    s.tcp_rate_kbps = tcp_mgr->effective_rate_bps() / 1000.0;
+    s.tcp_g_kbps = tcp_mgr->probed_rate_bps() / 1000.0;
+    s.tcp_bo = tcp_mgr->rate_backoffs();
+    s.tcp_accepted = ts.accepted_connects;
+    s.tcp_open = ts.open_ok;
+    s.tcp_fail = ts.open_fail;
+    s.tcp_timeout = ts.open_timeout;
+    s.tcp_connfail = ts.connect_fail;
+    s.tcp_full = ts.rejected_full;
+    s.tcp_idle = ts.idle_close;
+    s.tcp_tx = ts.tx_data_bytes;
+    s.tcp_rx = ts.rx_data_bytes;
+    s.tcp_retx_frames = ts.retx_frames;
+    s.tcp_retx_bytes = ts.retx_bytes;
+    s.tcp_ack = ts.acks_sent;
+    s.tcp_rst_sent = ts.reset_sent;
+    s.tcp_rst_recv = ts.reset_recv;
+    s.tcp_unk = ts.unknown_stream;
+    s.tcp_bad = ts.bad_frames;
+    s.tcp_send_fail = ts.send_fail;
+    s.tcp_fd_err = ts.fd_errors;
+    s.tcp_thr = ts.throttle_waits;
+    s.tcp_fast = ts.fast_retx;
+    s.tcp_wlim = ts.window_limited;
+  }
+
+  if (link_budget != nullptr && link_budget->configured()) {
+    const ga::wire::LinkBudgetStats lb = link_budget->stats(tns);
+    s.link_rate_bps = lb.rate_bps;
+    s.udp_cap_bps = lb.udp_cap_bps;
+    s.tcp_budget_bps = lb.tcp_budget_bps;
+    s.rtt_base_ms = lb.have_rtt ? lb.rtt_base_ms : -1.0;
+    s.rtt_thr_ms = lb.have_rtt ? lb.rtt_threshold_ms : -1.0;
+    s.loss_pct = lb.loss >= 0.0 ? lb.loss * 100.0 : -1.0;
+    s.link_bo = lb.backed_off;
+    s.paused_ms = (lb.paused_remaining_ns + 999'999) / 1'000'000;
+    s.cong_ms = (lb.congested_remaining_ns + 999'999) / 1'000'000;
+  }
+  s.tcp_tx_mbps = proto.tcp_tx_mbps;
+  s.tcp_rx_mbps = proto.tcp_rx_mbps;
+  s.udp_tx_mbps = proto.udp_tx_mbps;
+  s.udp_rx_mbps = proto.udp_rx_mbps;
+  if (tx != nullptr) {
+    const auto& ps = tx->pace_stats();
+    s.fec_enabled = 1;
+    s.blk_tx = tx->stream().stats().blocks;
+    if (rx != nullptr) {
+      s.blk_rx = rx->stats().rx_shards;
+    }
+    s.pace_mbps = ps.rate_bps / 1e6;
+    s.blk_queued = ps.queued_bytes;
+    s.blk_dropped = ps.dropped_stream;
+  }
+  return s;
 }
 
 int cmd_keygen(int argc, char** argv) {
@@ -1457,7 +1575,7 @@ enum class ServeResult { kDone, kFatal };
 ServeResult serve_one_client(
     const TunnelArgs& args, const ga::crypto::Psk& psk, AcceptGate* gate,
     int wid, const std::shared_ptr<ga::wire::LinkBudget>& link_budget,
-    bool* announce_wait) {
+    ga::monitor::MonitorHub* monitor, bool* announce_wait) {
   // 多 worker 同时打面板, 标签必须带 worker 号, 否则四组计数搅在一起,
   // "哪一个客户端在丢包"这种最基本的问题都答不了.
   const std::string tag = "srv" + std::to_string(wid);
@@ -1505,8 +1623,8 @@ ServeResult serve_one_client(
   }
   std::printf("[srv%d] tunnel server: %s  proto ga/5  %s\n", wid,
               cable->describe().c_str(), "FEC per session (client-negotiated)");
-  std::printf("  panel %dms  sim-loss %.1f%%\n", args.stats_ms,
-              args.sim_loss * 100.0);
+  std::printf("  stats %dms  log %dms  sim-loss %.1f%%\n", args.stats_ms,
+              args.log_ms, args.sim_loss * 100.0);
   std::fflush(stdout);
 
   // 出口中继. 绑 0 让内核挑端口: 出口不需要一个固定端口, 因为没有谁需要"主动
@@ -1631,14 +1749,34 @@ ServeResult serve_one_client(
   LinkWindow link_win;
   PeerFrameLoss frame_loss;
   double last_tcp_loss = -1.0;
-  link_win.configure(args.stats_ms);
+  // 采样周期取 stats_ms 与 log_ms 的较小值: 日志周期比采样周期短时, 每次
+  // 打日志前也必须已有足够新的采样; 默认 2s 采样 / 10s 日志.
+  const int sample_ms = std::min(args.stats_ms, args.log_ms);
+  link_win.configure(sample_ms, args.log_ms);
+  LinkMetrics link_metrics;
   const std::int64_t t0_ns = now_ns();
   const std::int64_t fb_period_ns =
       static_cast<std::int64_t>(args.fb_ms) * 1'000'000;
   const std::int64_t stats_period_ns =
-      static_cast<std::int64_t>(args.stats_ms) * 1'000'000;
+      static_cast<std::int64_t>(sample_ms) * 1'000'000;
+  const std::int64_t log_period_ns =
+      static_cast<std::int64_t>(args.log_ms) * 1'000'000;
   std::int64_t next_fb_ns = t0_ns + fb_period_ns;
   std::int64_t next_stats_ns = t0_ns + stats_period_ns;
+  std::int64_t next_log_ns = t0_ns + log_period_ns;
+
+  // 分协议本地速率: 累计字节按采样周期差分. local_udp_* 只计应用载荷
+  // (信封 data); TCP 直接用 TcpStreamManager 的收发载荷累计.
+  std::uint64_t local_udp_tx_bytes = 0;
+  std::uint64_t local_udp_rx_bytes = 0;
+  std::uint64_t prev_udp_tx_bytes = 0;
+  std::uint64_t prev_udp_rx_bytes = 0;
+  std::uint64_t prev_tcp_tx_bytes =
+      tcp_mgr != nullptr ? tcp_mgr->stats().tx_data_bytes : 0;
+  std::uint64_t prev_tcp_rx_bytes =
+      tcp_mgr != nullptr ? tcp_mgr->stats().rx_data_bytes : 0;
+  std::int64_t proto_rate_t0_ns = t0_ns;
+  ProtoRates proto_rates;
 
   // 探活. PING 周期固定 1s: 比反馈慢一个数量级, 避免把控制环的观测当成
   // 链路探测; 又足够快, 让断线在几秒内可见. last_rx 记的是"最近一次任何
@@ -1656,6 +1794,9 @@ ServeResult serve_one_client(
   std::int64_t last_pong_ns = -1;
   std::uint64_t pings_sent = 0;
   std::uint64_t pongs_seen = 0;
+  // t0 基线样本: 第一次日志周期到点时窗口正好覆盖完整 log_ms.
+  update_link_metrics(tx.get(), &link_win, 0, 0, -1.0, cable->tx_ip_bytes(),
+                      cable->rx_ip_bytes(), t0_ns, &link_metrics);
 
   // 把一个入包当成 rekey 握手帧试一次. 返回 true 表示它被握手消费了.
   //
@@ -1754,15 +1895,11 @@ ServeResult serve_one_client(
     // 恰好和这次要修的问题一模一样, 很难想到是这里.
     const bool fb_due = tns >= next_fb_ns;
     const bool ping_due = tns >= next_ping_ns;
-    const bool stats_due = tns >= next_stats_ns;
     if (fb_due) {
       next_fb_ns = tns + fb_period_ns;
     }
     if (ping_due) {
       next_ping_ns = tns + ping_period_ns;
-    }
-    if (stats_due) {
-      next_stats_ns = tns + stats_period_ns;
     }
     // rekey 响应方的收尾. 空闲态说明上一个解不开的包根本不是 INIT (或是对
     // 端重发了一个已经完成的 FINISH), 没必要为一个垃圾包保留一份临时密钥.
@@ -1837,7 +1974,8 @@ ServeResult serve_one_client(
       }
       // 超时取最近的死线. 少算一个都会让对应动作晚半拍, 而"配置写 12ms, 实际
       // 却是 250ms"正是这个形态.
-      std::int64_t wait_until = earlier(next_stats_ns, next_ping_ns);
+      std::int64_t wait_until =
+          earlier(earlier(next_stats_ns, next_log_ns), next_ping_ns);
       if (tx != nullptr) {
         wait_until = earlier(wait_until, next_fb_ns);
         wait_until = earlier(wait_until, tx->next_deadline_ns(tns));
@@ -1910,6 +2048,7 @@ ServeResult serve_one_client(
             tx->add(relay_cls, framed, tns, fid);
             ++relay->down;
             ++fp->down;
+            local_udp_tx_bytes += body.size();
           } else if (have_from && session != nullptr) {
             // 直通模式: 没有块层可攒, 一个回复就是一个记录层数据帧.
             //
@@ -1924,6 +2063,7 @@ ServeResult serve_one_client(
             cable->send(sealed, last_from, &err);
             ++relay->down;
             ++fp->down;
+            local_udp_tx_bytes += body.size();
           }
         }
       }
@@ -1975,91 +2115,165 @@ ServeResult serve_one_client(
                 Probe{++pings_sent, tns, cable->rx_frames()}, &ping_scratch,
                 &err);
     }
-    if (stats_due && session != nullptr) {
-      const double rtt = rtt_is_fresh(tns, last_pong_ns)
-                             ? static_cast<double>(ping_rtt_ns) / 1e6
-                             : -1.0;
-      LinkMetrics m;
-      m.rtt_ms = rtt;
-      if (tx != nullptr) {
-        const std::uint64_t blocks = tx->stream().stats().blocks;
-        const std::uint64_t seen = rx->stats().rx_shards;
-        if (blocks != last_panel_blocks || seen != last_panel_rx_shards) {
-          print_block_panel(tag.c_str(), static_cast<double>(tns - t0_ns) / 1e9,
-                            tx.get(), rx.get(), sim, tns);
-          last_panel_blocks = blocks;
-          last_panel_rx_shards = seen;
-        }
-      }  // tx != nullptr: 块面板到此为止, 下面两种模式共用
-      // 链路指标分两路: 块层有样本时口径更细, 直通模式只剩心跳这一条
-      // 往返证据, 所以 update_link_metrics 必须两种模式都调.
-      update_link_metrics(tx.get(), &link_win, pings_sent, pongs_seen, rtt,
-                          cable->tx_ip_bytes(), cable->rx_ip_bytes(), tns, &m);
-      // 重传比例取实测出方向帧丢包率的一半 (kRetxScale).
-      //
-      // 出方向丢包率只看底层数据帧: PING/PONG 带回对端 rx_frames, 与本端
-      // tx_frames 对账. 不经过 FEC, FEC 开关和有无载荷都能工作; 样本不足
-      // (刚启动, 心跳连续丢失) 时不模拟, 保持 0.
-      double outbound_loss = 0.0;
-      if (args.retx_sim) {
-        double p = 0.0;
-        if (frame_loss.loss(&p)) {
-          outbound_loss = p * kRetxScale;
+    // 采样 (stats_ms 节拍) 与周期日志 (log_ms 节拍) 分开: watch 快照一直
+    // 保持 2s 级实时, journald 面板默认 10s 一行; 日志里的平均值按 log_ms
+    // 窗口计算. 日志周期比采样周期短时 sample_ms 已经夹到 <= 采样, 两边
+    // 用现在的 tns 判到期, 避免 poll 睡眠跨过死线后晚一拍.
+    const bool log_due_now = tns >= next_log_ns;
+    if (tns >= next_stats_ns || (log_due_now && session != nullptr)) {
+      next_stats_ns = tns + stats_period_ns;
+      // 分协议速率: 窗口 = 采样周期. 计数器只增不减, 用无符号差.
+      {
+        const std::uint64_t tcp_tx_now =
+            tcp_mgr != nullptr ? tcp_mgr->stats().tx_data_bytes : 0;
+        const std::uint64_t tcp_rx_now =
+            tcp_mgr != nullptr ? tcp_mgr->stats().rx_data_bytes : 0;
+        const std::int64_t dt_ns = tns - proto_rate_t0_ns;
+        if (dt_ns > 0) {
+          const double sec = static_cast<double>(dt_ns) / 1e9;
+          const double scale = 8.0 / sec / 1e6;
+          proto_rates.tcp_tx_mbps =
+              static_cast<double>(tcp_tx_now - prev_tcp_tx_bytes) * scale;
+          proto_rates.tcp_rx_mbps =
+              static_cast<double>(tcp_rx_now - prev_tcp_rx_bytes) * scale;
+          proto_rates.udp_tx_mbps =
+              static_cast<double>(local_udp_tx_bytes - prev_udp_tx_bytes) *
+              scale;
+          proto_rates.udp_rx_mbps =
+              static_cast<double>(local_udp_rx_bytes - prev_udp_rx_bytes) *
+              scale;
+          proto_rate_t0_ns = tns;
+          prev_tcp_tx_bytes = tcp_tx_now;
+          prev_tcp_rx_bytes = tcp_rx_now;
+          prev_udp_tx_bytes = local_udp_tx_bytes;
+          prev_udp_rx_bytes = local_udp_rx_bytes;
         }
       }
-      cable->set_outbound_loss(outbound_loss);
-      print_cable_panel(tag.c_str(), *cable, m, false);
-      // rekey 只在会话活着且开启时才有意义. seen/promoted/failed 三个数分开:
-      // "看到了 INIT 但没提升"和"根本没收到 INIT"是完全不同的故障.
-      if (args.rekey_ms > 0) {
-        std::printf("[%s][rekey] init %llu  promoted %llu  failed %llu\n",
-                    tag.c_str(), static_cast<unsigned long long>(rekey_seen),
-                    static_cast<unsigned long long>(rekey_promoted),
-                    static_cast<unsigned long long>(rekey_failed));
-        std::fflush(stdout);
-      }
-      if (relay != nullptr) {
-        // 面板周期顺手做空闲回收: 2s 一次扫 64 条, 比每轮扫便宜, 也比另起
-        // 一个定时器少一处时间源.
-        expire_flows(relay.get(), tns,
-                     static_cast<std::int64_t>(args.flow_ttl_ms) * 1'000'000);
-        // 流数是"这一条隧道里到底有几个游戏进程"的唯一直接证据.
-        // 上下行分开报: 上行有, 下行 0 是目标没回; 两个都停但流数不降
-        // 是客户端已经不发而流表还没被 TTL 收掉. 后面几个数各自对应一条
-        // 失败路径: 解不开信封, 目标回包超长, 域名解析失败, 出口 send 失败,
-        // 出口 socket 建不出来. 静态流有 16 条硬上限, 超了直接断会话,
-        // 不是"表满"这种可优雅拒绝的状态.
-        std::size_t pinned = 0;
-        for (const auto& entry : relay->flows) {
-          if (entry.second->pinned) {
-            ++pinned;
+      if (session != nullptr) {
+        const double rtt = rtt_is_fresh(tns, last_pong_ns)
+                               ? static_cast<double>(ping_rtt_ns) / 1e6
+                               : -1.0;
+        LinkMetrics m;
+        m.rtt_ms = rtt;
+        // 链路指标分两路: 块层有样本时口径更细, 直通模式只剩心跳这一条
+        // 往返证据, 所以 update_link_metrics 必须两种模式都调.
+        update_link_metrics(tx.get(), &link_win, pings_sent, pongs_seen, rtt,
+                            cable->tx_ip_bytes(), cable->rx_ip_bytes(), tns,
+                            &m);
+        // 重传比例取实测出方向帧丢包率的一半 (kRetxScale).
+        //
+        // 出方向丢包率只看底层数据帧: PING/PONG 带回对端 rx_frames, 与本端
+        // tx_frames 对账. 不经过 FEC, FEC 开关和有无载荷都能工作; 样本不足
+        // (刚启动, 心跳连续丢失) 时不模拟, 保持 0.
+        double outbound_loss = 0.0;
+        if (args.retx_sim) {
+          double p = 0.0;
+          if (frame_loss.loss(&p)) {
+            outbound_loss = p * kRetxScale;
           }
         }
-        std::printf(
-            "[%s][relay] flows %zu/%u  pinned %zu/%zu  up %llu  down %llu  "
-            "bad %llu  trunc %llu  unresolved %llu  sendfail %llu  "
-            "bindfail %llu  expired %llu\n",
-            tag.c_str(), relay->flows.size(), kMaxRelayFlows, pinned,
-            kMaxPinnedFlows, static_cast<unsigned long long>(relay->up),
-            static_cast<unsigned long long>(relay->down),
-            static_cast<unsigned long long>(relay->malformed),
-            static_cast<unsigned long long>(relay->truncated),
-            static_cast<unsigned long long>(relay->unresolved),
-            static_cast<unsigned long long>(relay->send_failed),
-            static_cast<unsigned long long>(relay->bind_failed),
-            static_cast<unsigned long long>(relay->expired));
-        std::fflush(stdout);
+        cable->set_outbound_loss(outbound_loss);
+        link_metrics = m;
+        if (relay != nullptr) {
+          // 空闲回收留在采样周期: 流 TTL 的清理粒度不该被日志周期拖慢.
+          expire_flows(relay.get(), tns,
+                       static_cast<std::int64_t>(args.flow_ttl_ms) * 1'000'000);
+        }
+        if (monitor != nullptr) {
+          ga::monitor::SlotSnapshot ms = make_monitor_slot(
+              *cable, link_metrics, tcp_mgr.get(),
+              tcp_mgr != nullptr && tcp_session, args.tcp_max_streams,
+              link_budget.get(), tx.get(), rx.get(), proto_rates, tns);
+          if (relay != nullptr) {
+            ms.relay_flows = static_cast<std::uint32_t>(relay->flows.size());
+            std::size_t pinned = 0;
+            for (const auto& entry : relay->flows) {
+              if (entry.second->pinned) {
+                ++pinned;
+              }
+            }
+            ms.relay_pinned = static_cast<std::uint32_t>(pinned);
+            ms.relay_max = kMaxRelayFlows;
+            ms.relay_pinned_max = static_cast<std::uint32_t>(kMaxPinnedFlows);
+            ms.relay_up = relay->up;
+            ms.relay_down = relay->down;
+            ms.relay_bad = relay->malformed;
+            ms.relay_trunc = relay->truncated;
+            ms.relay_unresolved = relay->unresolved;
+            ms.relay_sendfail = relay->send_failed;
+            ms.relay_bindfail = relay->bind_failed;
+            ms.relay_expired = relay->expired;
+          }
+          ms.rekey_a = rekey_seen;
+          ms.rekey_b = rekey_promoted;
+          ms.rekey_c = rekey_failed;
+          monitor->publish(static_cast<std::uint32_t>(wid), ms);
+        }
       }
-      if (tcp_mgr != nullptr && tcp_session) {
-        print_tcp_panel(
-            tag.c_str(), tcp_mgr->stats(), tcp_mgr->active_streams(),
-            args.tcp_max_streams, tcp_mgr->effective_rate_bps() / 1000.0,
-            tcp_mgr->rate_backoffs(), tcp_mgr->probed_rate_bps() / 1000.0,
-            tcp_mgr->current_window_bytes());
-      }
-      if (link_budget != nullptr && link_budget->configured() &&
-          (tx != nullptr || (tcp_mgr != nullptr && tcp_session))) {
-        print_link_panel(tag.c_str(), *link_budget, tns);
+    }
+    if (log_due_now) {
+      next_log_ns = tns + log_period_ns;
+      if (session != nullptr) {
+        if (tx != nullptr) {
+          const std::uint64_t blocks = tx->stream().stats().blocks;
+          const std::uint64_t seen = rx->stats().rx_shards;
+          if (blocks != last_panel_blocks || seen != last_panel_rx_shards) {
+            print_block_panel(tag.c_str(),
+                              static_cast<double>(tns - t0_ns) / 1e9, tx.get(),
+                              rx.get(), sim, tns);
+            last_panel_blocks = blocks;
+            last_panel_rx_shards = seen;
+          }
+        }  // tx != nullptr: 块面板到此为止, 下面两种模式共用
+        print_cable_panel(tag.c_str(), *cable, link_metrics, false);
+        // rekey 只在会话活着且开启时才有意义. seen/promoted/failed 三个数分开:
+        // "看到了 INIT 但没提升"和"根本没收到 INIT"是完全不同的故障.
+        if (args.rekey_ms > 0) {
+          std::printf("[%s][rekey] init %llu  promoted %llu  failed %llu\n",
+                      tag.c_str(), static_cast<unsigned long long>(rekey_seen),
+                      static_cast<unsigned long long>(rekey_promoted),
+                      static_cast<unsigned long long>(rekey_failed));
+          std::fflush(stdout);
+        }
+        if (relay != nullptr) {
+          // 流数是"这一条隧道里到底有几个游戏进程"的唯一直接证据.
+          // 上下行分开报: 上行有, 下行 0 是目标没回; 两个都停但流数不降
+          // 是客户端已经不发而流表还没被 TTL 收掉. 后面几个数各自对应一条
+          // 失败路径: 解不开信封, 目标回包超长, 域名解析失败, 出口 send 失败,
+          // 出口 socket 建不出来. 静态流有 16 条硬上限, 超了直接断会话,
+          // 不是"表满"这种可优雅拒绝的状态.
+          std::size_t pinned = 0;
+          for (const auto& entry : relay->flows) {
+            if (entry.second->pinned) {
+              ++pinned;
+            }
+          }
+          std::printf(
+              "[%s][relay] flows %zu/%u  pinned %zu/%zu  up %llu  down %llu  "
+              "bad %llu  trunc %llu  unresolved %llu  sendfail %llu  "
+              "bindfail %llu  expired %llu\n",
+              tag.c_str(), relay->flows.size(), kMaxRelayFlows, pinned,
+              kMaxPinnedFlows, static_cast<unsigned long long>(relay->up),
+              static_cast<unsigned long long>(relay->down),
+              static_cast<unsigned long long>(relay->malformed),
+              static_cast<unsigned long long>(relay->truncated),
+              static_cast<unsigned long long>(relay->unresolved),
+              static_cast<unsigned long long>(relay->send_failed),
+              static_cast<unsigned long long>(relay->bind_failed),
+              static_cast<unsigned long long>(relay->expired));
+          std::fflush(stdout);
+        }
+        if (tcp_mgr != nullptr && tcp_session) {
+          print_tcp_panel(
+              tag.c_str(), tcp_mgr->stats(), tcp_mgr->active_streams(),
+              args.tcp_max_streams, tcp_mgr->effective_rate_bps() / 1000.0,
+              tcp_mgr->rate_backoffs(), tcp_mgr->probed_rate_bps() / 1000.0,
+              tcp_mgr->current_window_bytes());
+        }
+        if (link_budget != nullptr && link_budget->configured() &&
+            (tx != nullptr || (tcp_mgr != nullptr && tcp_session))) {
+          print_link_panel(tag.c_str(), *link_budget, tns);
+        }
       }
     }
     if (rx != nullptr) {
@@ -2316,6 +2530,7 @@ ServeResult serve_one_client(
             }
             ++relay->up;
             ++fp->up;
+            local_udp_rx_bytes += fe.env.data.size();
           });
           if (relay->pinned_limit_exceeded) {
             std::printf(
@@ -2448,6 +2663,7 @@ ServeResult serve_one_client(
       }
       ++relay->up;
       ++fp->up;
+      local_udp_rx_bytes += fe.env.data.size();
       continue;
     }
     if (!session->seal(plain, &sealed)) {
@@ -2554,6 +2770,12 @@ int cmd_tunnel_server(int argc, char** argv) {
   // 每个 worker 一根线缆, 一条会话; 对端 idle 或 RST 后回池子里接下一个.
   // 线程不是"一条连接一个线程"的永久占用: worker 数就是并发客户端数上限,
   // 而总客户端数没有上限.
+  ga::monitor::MonitorHub monitor_hub(ga::monitor::Role::kServer,
+                                      static_cast<std::uint32_t>(args.workers),
+                                      GA_GIT_REV);
+  ga::monitor::WatchServer watch_server;
+  start_watch_socket(args, &monitor_hub, &watch_server);
+
   AcceptGate gate(args.workers);
   std::atomic<bool> fatal{false};
   std::vector<std::thread> workers;
@@ -2580,8 +2802,9 @@ int cmd_tunnel_server(int argc, char** argv) {
       link_budget->configure(budget_config(args), now_ns());
       bool announce_wait = true;
       while (!fatal.load(std::memory_order_relaxed)) {
-        const ServeResult rc =
-            serve_one_client(args, psk, &gate, i, link_budget, &announce_wait);
+        const ServeResult rc = serve_one_client(
+            args, psk, &gate, i, link_budget, &monitor_hub, &announce_wait);
+        monitor_hub.clear(static_cast<std::uint32_t>(i));
         gate.release(i);
         if (rc == ServeResult::kFatal) {
           fatal.store(true, std::memory_order_relaxed);
@@ -3046,6 +3269,11 @@ int cmd_tunnel_client(int argc, char** argv) {
   // 本地入口建在循环之外: 端口必须原地不动, 否则游戏看到的是"连接被拒"
   // 而不是"卡一下". 会话失败也不退出进程靠 systemd 重试 — 那样本地监听会
   // 消失再出现, 重试间隔还不受控. 只有 PSK 不符这类重试无意义的错误才退出.
+  ga::monitor::MonitorHub monitor_hub(ga::monitor::Role::kClient, 1,
+                                      GA_GIT_REV);
+  ga::monitor::WatchServer watch_server;
+  start_watch_socket(args, &monitor_hub, &watch_server);
+
   int reconnect_backoff_ms = 0;
   bool prev_established = false;
   bool wait_for_traffic = false;
@@ -3060,6 +3288,7 @@ int cmd_tunnel_client(int argc, char** argv) {
     return last_init_ts_ns;
   };
   for (int attempt = 1;; ++attempt) {
+    monitor_hub.clear(0);
     if (wait_for_traffic) {
       // 业务闲时断开后不主动重连: 等到本地入口真的有人要用, 再花一次
       // DNS + 握手的代价. 等待期间零流量, 对端也已经把 worker 还回池子.
@@ -3209,17 +3438,36 @@ int cmd_tunnel_client(int argc, char** argv) {
     LinkWindow link_win;
     PeerFrameLoss frame_loss;
     double last_tcp_loss = -1.0;
-    link_win.configure(args.stats_ms);
+    // 采样周期取 stats_ms 与 log_ms 的较小值 (理由见服务端同名注释).
+    const int sample_ms = std::min(args.stats_ms, args.log_ms);
+    link_win.configure(sample_ms, args.log_ms);
+    LinkMetrics link_metrics;
     const std::int64_t t0_ns = now_ns();
     const std::int64_t fb_period_ns =
         static_cast<std::int64_t>(args.fb_ms) * 1'000'000;
     const std::int64_t stats_period_ns =
-        static_cast<std::int64_t>(args.stats_ms) * 1'000'000;
+        static_cast<std::int64_t>(sample_ms) * 1'000'000;
+    const std::int64_t log_period_ns =
+        static_cast<std::int64_t>(args.log_ms) * 1'000'000;
     // 0 = 关闭. 负值/过小由 cli 校验拦住.
     const std::int64_t rekey_period_ns =
         static_cast<std::int64_t>(args.rekey_ms) * 1'000'000;
     std::int64_t next_fb_ns = t0_ns + fb_period_ns;
     std::int64_t next_stats_ns = t0_ns + stats_period_ns;
+    std::int64_t next_log_ns = t0_ns + log_period_ns;
+    std::uint64_t local_udp_tx_bytes = 0;
+    std::uint64_t local_udp_rx_bytes = 0;
+    std::uint64_t prev_udp_tx_bytes = 0;
+    std::uint64_t prev_udp_rx_bytes = 0;
+    std::uint64_t prev_tcp_tx_bytes =
+        tcp_mgr != nullptr ? tcp_mgr->stats().tx_data_bytes : 0;
+    std::uint64_t prev_tcp_rx_bytes =
+        tcp_mgr != nullptr ? tcp_mgr->stats().rx_data_bytes : 0;
+    std::int64_t proto_rate_t0_ns = t0_ns;
+    ProtoRates proto_rates;
+    // t0 基线样本: 第一次日志周期到点时窗口正好覆盖完整 log_ms.
+    update_link_metrics(tx.get(), &link_win, 0, 0, -1.0, cable->tx_ip_bytes(),
+                        cable->rx_ip_bytes(), t0_ns, &link_metrics);
     // PING 与反馈, 面板同在主循环顶部按时钟发. 放在 recv 超时分支里会被
     // 线缆的收包节奏绑住: 块模式下 recv 每 3ms 一次, PING 混在里面发,
     // 一旦线缆层在忙乱序段, PING 就永远发不出去 — 而它本该是独立于
@@ -3336,6 +3584,7 @@ int cmd_tunnel_client(int argc, char** argv) {
         // 也不带地址. 补错了不会报错, 只是应用侧全丢.
         if (forwards[idx].sock.send(fe.env.data, fit->second.src) >= 0) {
           ++fwd_down;
+          local_udp_rx_bytes += fe.env.data.size();
         }
         return;
       }
@@ -3349,6 +3598,7 @@ int cmd_tunnel_client(int argc, char** argv) {
                       frame.end());
       if (relay_sock.send(game_out, fit->second.src) >= 0) {
         ++relay_down;
+        local_udp_rx_bytes += fe.env.data.size();
       }
     };
 
@@ -3361,8 +3611,9 @@ int cmd_tunnel_client(int argc, char** argv) {
           "target=%.4g%% crit_gap=%dms\n",
           args.fec_k, args.fec_m, args.shard_max, args.interleave,
           args.relay_class.c_str(), args.fec_target_pct, args.crit_gap_ms);
-      std::printf("  feedback %dms  panel %dms  sim-loss %.1f%%\n", args.fb_ms,
-                  args.stats_ms, args.sim_loss * 100.0);
+      std::printf("  feedback %dms  stats %dms  log %dms  sim-loss %.1f%%\n",
+                  args.fb_ms, args.stats_ms, args.log_ms,
+                  args.sim_loss * 100.0);
     }
     std::fflush(stdout);
 
@@ -3535,7 +3786,8 @@ int cmd_tunnel_client(int argc, char** argv) {
         if (tcp_mgr != nullptr) {
           tcp_mgr->append_pollfds(&poll_fds, tns);
         }
-        std::int64_t wait_until = earlier(next_ping_ns, next_stats_ns);
+        std::int64_t wait_until =
+            earlier(earlier(next_ping_ns, next_stats_ns), next_log_ns);
         if (tx != nullptr) {
           wait_until = earlier(wait_until, next_fb_ns);
           wait_until = earlier(wait_until, tx->next_deadline_ns(tns));
@@ -3547,7 +3799,7 @@ int cmd_tunnel_client(int argc, char** argv) {
           wait_until = earlier(wait_until, tcp_mgr->next_deadline_ns(tns));
         }
         // rekey 的两个死线: 重传时刻 (INIT / FINISH+PING) 与确认超时. 不参与
-        // 取最早的话, 它们只能等下一个 ping / 面板周期才被推进, 而那个粒度是秒.
+        // 取最早的话, 它们只能等下一个定时周期才被推进, 而那个粒度是秒.
         if (session != nullptr && args.rekey_ms > 0) {
           if (rekey_hs != nullptr || sessions.has_staged()) {
             wait_until =
@@ -3667,6 +3919,7 @@ int cmd_tunnel_client(int argc, char** argv) {
             const UpStatus st = forward_up(flow_env, tns, fid);
             if (st == UpStatus::kSent) {
               ++relay_up;
+              local_udp_tx_bytes += pe.data.size();
               last_business_ns = tns;
             } else if (st == UpStatus::kTooBig) {
               // 超过记录层单帧上限 (kMaxPlainLen) 的包 seal 会拒, 必须计数,
@@ -3714,6 +3967,7 @@ int cmd_tunnel_client(int argc, char** argv) {
                 forward_up(flow_env, tns, fid | ga::proxy::kFlowIdPinned);
             if (st == UpStatus::kSent) {
               ++fwd_up;
+              local_udp_tx_bytes += payload.size();
               last_business_ns = tns;
             } else if (st == UpStatus::kTooBig) {
               ++fwd_truncated;
@@ -3783,21 +4037,40 @@ int cmd_tunnel_client(int argc, char** argv) {
       // 里长得一模一样. 现在块统计仍只在
       // 块模式打, 线缆与中继计数两种模式都打; PING/PONG 本来就不吃块层, RTT
       // 照旧.
-      if (tns >= next_stats_ns) {
+      // 采样 (stats_ms 节拍) 与周期日志 (log_ms 节拍) 分开, 理由同服务端.
+      const bool log_due_now = tns >= next_log_ns;
+      if (tns >= next_stats_ns || log_due_now) {
+        next_stats_ns = tns + stats_period_ns;
+        {
+          const std::uint64_t tcp_tx_now =
+              tcp_mgr != nullptr ? tcp_mgr->stats().tx_data_bytes : 0;
+          const std::uint64_t tcp_rx_now =
+              tcp_mgr != nullptr ? tcp_mgr->stats().rx_data_bytes : 0;
+          const std::int64_t dt_ns = tns - proto_rate_t0_ns;
+          if (dt_ns > 0) {
+            const double sec = static_cast<double>(dt_ns) / 1e9;
+            const double scale = 8.0 / sec / 1e6;
+            proto_rates.tcp_tx_mbps =
+                static_cast<double>(tcp_tx_now - prev_tcp_tx_bytes) * scale;
+            proto_rates.tcp_rx_mbps =
+                static_cast<double>(tcp_rx_now - prev_tcp_rx_bytes) * scale;
+            proto_rates.udp_tx_mbps =
+                static_cast<double>(local_udp_tx_bytes - prev_udp_tx_bytes) *
+                scale;
+            proto_rates.udp_rx_mbps =
+                static_cast<double>(local_udp_rx_bytes - prev_udp_rx_bytes) *
+                scale;
+            proto_rate_t0_ns = tns;
+            prev_tcp_tx_bytes = tcp_tx_now;
+            prev_tcp_rx_bytes = tcp_rx_now;
+            prev_udp_tx_bytes = local_udp_tx_bytes;
+            prev_udp_rx_bytes = local_udp_rx_bytes;
+          }
+        }
         const double rtt_now_ms =
             rtt_is_fresh(tns, last_pong_ns) ? cable_rtt_ms : -1.0;
         LinkMetrics m;
         m.rtt_ms = rtt_now_ms;
-        if (tx != nullptr) {
-          const std::uint64_t blocks = tx->stream().stats().blocks;
-          const std::uint64_t seen = rx->stats().rx_shards;
-          if (blocks != last_panel_blocks || seen != last_panel_rx_shards) {
-            print_block_panel("client", static_cast<double>(tns - t0_ns) / 1e9,
-                              tx.get(), rx.get(), sim, tns);
-            last_panel_blocks = blocks;
-            last_panel_rx_shards = seen;
-          }
-        }  // tx != nullptr: 块面板到此为止, 下面两种模式共用
         // 直通模式没有块层, 丢包只能靠心跳往返估 (见 update_link_metrics).
         update_link_metrics(tx.get(), &link_win, pings_sent, pongs_seen,
                             rtt_now_ms, cable->tx_ip_bytes(),
@@ -3812,15 +4085,8 @@ int cmd_tunnel_client(int argc, char** argv) {
           }
         }
         cable->set_outbound_loss(outbound_loss);
-        print_cable_panel("client", *cable, m, true);
-        if (args.rekey_ms > 0) {
-          std::printf("[rekey] started %llu  promoted %llu  fallback %llu\n",
-                      static_cast<unsigned long long>(rekey_starts),
-                      static_cast<unsigned long long>(rekey_done),
-                      static_cast<unsigned long long>(rekey_fallbacks));
-          std::fflush(stdout);
-        }
-        // 面板周期顺手做空闲回收 (理由见 kMaxRelayFlows 与 flow_expired).
+        link_metrics = m;
+        // 空闲回收留在采样周期 (理由见 kMaxRelayFlows 与 flow_expired).
         // 删条目时必须同时删反向索引: 只删 game_flows 的话, 下一次同源查表会
         // 命中一个不存在的 ID, operator[] 又会静默补一条全零的空条目.
         for (auto it = game_flows.begin(); it != game_flows.end();) {
@@ -3833,6 +4099,58 @@ int cmd_tunnel_client(int argc, char** argv) {
           } else {
             ++it;
           }
+        }
+        {
+          ga::monitor::SlotSnapshot ms = make_monitor_slot(
+              *cable, link_metrics, tcp_mgr.get(), tcp_mgr != nullptr,
+              args.tcp_max_streams, link_budget.get(), tx.get(), rx.get(),
+              proto_rates, tns);
+          ms.relay_flows = static_cast<std::uint32_t>(game_flows.size());
+          std::size_t pinned = 0;
+          for (const auto& entry : game_flows) {
+            if (entry.second.ingress != 0) {
+              ++pinned;
+            }
+          }
+          ms.relay_pinned = static_cast<std::uint32_t>(pinned);
+          ms.relay_max = kMaxRelayFlows;
+          ms.relay_pinned_max = static_cast<std::uint32_t>(kMaxPinnedFlows);
+          ms.relay_up = relay_up;
+          ms.relay_down = relay_down;
+          ms.relay_bad = relay_bad;
+          ms.relay_trunc = relay_truncated;
+          ms.relay_expired = flow_expired;
+          ms.relay_over = fwd_over;
+          ms.relay_maps = static_cast<std::uint64_t>(forwards.size());
+          ms.socks_assoc =
+              socks5 != nullptr
+                  ? static_cast<std::uint64_t>(socks5->associations())
+                  : 0;
+          ms.rekey_a = rekey_starts;
+          ms.rekey_b = rekey_done;
+          ms.rekey_c = rekey_fallbacks;
+          monitor_hub.publish(0, ms);
+        }
+      }
+      if (log_due_now) {
+        next_log_ns = tns + log_period_ns;
+        if (tx != nullptr) {
+          const std::uint64_t blocks = tx->stream().stats().blocks;
+          const std::uint64_t seen = rx->stats().rx_shards;
+          if (blocks != last_panel_blocks || seen != last_panel_rx_shards) {
+            print_block_panel("client", static_cast<double>(tns - t0_ns) / 1e9,
+                              tx.get(), rx.get(), sim, tns);
+            last_panel_blocks = blocks;
+            last_panel_rx_shards = seen;
+          }
+        }  // tx != nullptr: 块面板到此为止, 下面两种模式共用
+        print_cable_panel("client", *cable, link_metrics, true);
+        if (args.rekey_ms > 0) {
+          std::printf("[rekey] started %llu  promoted %llu  fallback %llu\n",
+                      static_cast<unsigned long long>(rekey_starts),
+                      static_cast<unsigned long long>(rekey_done),
+                      static_cast<unsigned long long>(rekey_fallbacks));
+          std::fflush(stdout);
         }
         if (socks5 != nullptr) {
           // 关联数是"有几个应用真的在通过我上网"的证据. 它掉到 0 而上下行
@@ -3888,7 +4206,6 @@ int cmd_tunnel_client(int argc, char** argv) {
             (tx != nullptr || tcp_mgr != nullptr)) {
           print_link_panel("client", *link_budget, tns);
         }
-        next_stats_ns = tns + stats_period_ns;
       }
       if (rx != nullptr) {
         rx->poll(tns);
@@ -6396,9 +6713,9 @@ int cmd_selftest() {
   ga::fmt::bitrate(2.5, rate_buf, sizeof(rate_buf));
   check("bitrate format Mbps", std::string(rate_buf) == "2.50Mbps");
   ga::fmt::bitrate(0.0123, rate_buf, sizeof(rate_buf));
-  check("bitrate format Kbps", std::string(rate_buf) == "12.3Kbps");
+  check("bitrate format Kbps", std::string(rate_buf) == "12.30Kbps");
   ga::fmt::bitrate(0.0, rate_buf, sizeof(rate_buf));
-  check("bitrate format zero", std::string(rate_buf) == "0.0Kbps");
+  check("bitrate format zero", std::string(rate_buf) == "0.00Kbps");
   char vol_buf[24];
   format_bytes(0, vol_buf, sizeof(vol_buf));
   check("bytes format zero", std::string(vol_buf) == "0B");
@@ -6911,12 +7228,11 @@ int cmd_selftest() {
     format_pct(true, 12.5, buf, sizeof(buf));
     check("pct: 12.50%", std::strcmp(buf, "12.50%") == 0);
     format_rtt_ms(-1.0, -1.0, buf, sizeof(buf));
-    check("rtt: no samples on either side = -", std::strcmp(buf, "-") == 0);
+    check("rtt: no samples = -", std::strcmp(buf, "-") == 0);
     format_rtt_ms(96.8, -1.0, buf, sizeof(buf));
-    check("rtt: instant only = 96.8ms/-", std::strcmp(buf, "96.8ms/-") == 0);
+    check("rtt: avg missing writes -", std::strcmp(buf, "-") == 0);
     format_rtt_ms(96.8, 107.6, buf, sizeof(buf));
-    check("rtt: both filled = 96.8ms/107.6ms",
-          std::strcmp(buf, "96.8ms/107.6ms") == 0);
+    check("rtt: log uses window avg only", std::strcmp(buf, "107.6ms") == 0);
     format_rtt_ms(-1.0, 107.6, buf, sizeof(buf));
     check("rtt: stale instant writes -", std::strcmp(buf, "-") == 0);
     check("rtt: fresh within 4.9s", rtt_is_fresh(4'900'000'000, 0));
@@ -6965,6 +7281,8 @@ void usage() {
       "    # full SOCKS5 UDP ASSOCIATE, checks return address\n"
       "  ga socks-probe echo --port <n> [--bind 127.0.0.1] [--seconds n]\n"
       "    # temporary peer echo (udp-echo exits after 5s idle)\n"
+      "  ga watch [--socket <path>]... [--once] [--refresh-ms n]\n"
+      "    # live table/chart from local monitor sockets\n"
       "  ga stats-sim --table [--rate-kbps n] [--loss p] [--shard-bytes n]\n"
       "    # table: k -> ovh -> latency -> blkmiss\n"
       "  ga stats-sim --trace [--seconds n] [--loss p] [--burst n] [--k n]\n"
@@ -7255,6 +7573,9 @@ int main(int argc, char** argv) {
   }
   if (cmd == "socks-probe") {
     return cmd_socks_probe(argc - 2, argv + 2);
+  }
+  if (cmd == "watch") {
+    return ga::watch::cmd_watch(argc - 2, argv + 2, GA_GIT_REV);
   }
   if (cmd == "stats-sim") {
     return cmd_stats_sim(argc - 2, argv + 2);

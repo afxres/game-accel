@@ -51,11 +51,11 @@ ip netns exec ga-cli tc qdisc add dev gcli0 root netem delay "${DELAY}ms"
 "$LAB" rstdrop both >/dev/null 2>&1
 
 ip netns exec ga-srv "$BIN" tunnel-server --listen "$PORT" --bind 10.99.0.1 \
-  --cable faketcp --psk-hex "$PSK" --stats-ms 500 >/dev/null 2>&1 &
+  --cable faketcp --psk-hex "$PSK" --stats-ms 500 --log-ms 500 >/dev/null 2>&1 &
 SPID=$!
 sleep 1
 ip netns exec ga-cli "$BIN" tunnel-client --peer "10.99.0.1:$PORT" \
-  --cable faketcp --psk-hex "$PSK" --socks5 10.99.0.2:15611 --stats-ms 500 \
+  --cable faketcp --psk-hex "$PSK" --socks5 10.99.0.2:15611 --stats-ms 500 --log-ms 500 \
   >"$LO" 2>&1 &
 CPID=$!
 

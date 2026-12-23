@@ -222,6 +222,23 @@ bool apply_stats(TunnelArgs* a, const char* v, std::string* e) {
   return parse_int_value("--stats-ms", v, &a->stats_ms, e);
 }
 
+bool apply_log(TunnelArgs* a, const char* v, std::string* e) {
+  return parse_int_value("--log-ms", v, &a->log_ms, e);
+}
+
+bool apply_watch_socket(TunnelArgs* a, const char* v, std::string* e) {
+  if (v == nullptr || *v == '\0') {
+    *e = "--watch-socket needs a path";
+    return false;
+  }
+  if (std::strlen(v) >= 108) {
+    *e = "--watch-socket path must be at most 107 bytes";
+    return false;
+  }
+  a->watch_socket = v;
+  return true;
+}
+
 bool apply_rekey(TunnelArgs* a, const char* v, std::string* e) {
   return parse_int_value("--rekey-ms", v, &a->rekey_ms, e);
 }
@@ -392,9 +409,18 @@ const OptDef kOptions[] = {
     {"--fb-ms", "<ms>", "feedback period 10..1000",
      [](const TunnelArgs& a) { return std::to_string(a.fb_ms); }, apply_fb,
      OptScope::kClient},
-    {"--stats-ms", "<ms>", "panel period 100..60000",
+    {"--stats-ms", "<ms>", "sampling/watch snapshot period 100..60000",
      [](const TunnelArgs& a) { return std::to_string(a.stats_ms); },
      apply_stats, OptScope::kBoth},
+    {"--log-ms", "<ms>", "periodic log/panel interval 100..60000",
+     [](const TunnelArgs& a) { return std::to_string(a.log_ms); }, apply_log,
+     OptScope::kBoth},
+    {"--watch-socket", "<path>",
+     "local monitor socket for ga watch (default off)",
+     [](const TunnelArgs& a) {
+       return a.watch_socket.empty() ? std::string("off") : a.watch_socket;
+     },
+     apply_watch_socket, OptScope::kBoth},
     {"--rekey-ms", "<ms>",
      "seamless rekey period, 0 = off; when non-zero >= 1000",
      [](const TunnelArgs& a) { return std::to_string(a.rekey_ms); },
@@ -741,6 +767,10 @@ bool validate_tunnel_args(const TunnelArgs& args, std::string* err) {
   // 之后, 等于直通模式完全不校验.
   if (args.stats_ms < 100 || args.stats_ms > 60000) {
     *err = "--stats-ms must be in 100..60000";
+    return false;
+  }
+  if (args.log_ms < 100 || args.log_ms > 60000) {
+    *err = "--log-ms must be in 100..60000";
     return false;
   }
   if (args.sim_loss < 0.0 || args.sim_loss > 0.5) {

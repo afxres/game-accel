@@ -14,6 +14,9 @@ Type=simple
 User=ga
 Group=ga
 WorkingDirectory=/opt/ga
+# %i is the profile name; each profile exposes its own monitor socket.
+RuntimeDirectory=ga-client-%i
+RuntimeDirectoryMode=0750
 # %i 是 profile 名: 配置, 密钥, 防火墙名字都按它分开 (见 run.sh).
 ExecStart=/opt/ga/run.sh %i
 # run.sh 结尾用 exec 把 PID 换成 ga, 所以 shell 的 trap 不会被触发;

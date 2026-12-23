@@ -56,16 +56,20 @@ FEC=1
 # 关键类相邻校验片的发送间隔 (毫秒, 0..20). 0 = 一起发; 1 = m=3 时 3 份校验片
 # 依次晚 1/2/3ms 上线, 用少量恢复延迟换突发丢包下的交付率.
 # CRIT_GAP_MS=1
-# 反馈周期 (10..1000ms), 面板周期由 STATS_MS 控制.
+# 反馈周期 (10..1000ms), 周期日志由 LOG_MS 控制, 采样/watch 快照由 STATS_MS 控制.
 # FB_MS=200
 # 中继流量策略: adaptive (默认, 按包间隔/实测丢包自动选直通/副本/块编码),
 # critical (强制 k=1 副本) 或 stream (强制块编码).
 # RELAY_CLASS=adaptive
 
-# 面板周期与判活超时默认 stats 2s / idle 15s (每秒 PING, 15s 没认证帧才判死).
+# 采样/watch 快照周期默认 2s, 周期日志默认 10s; 判活超时默认 idle 15s (每秒 PING, 15s 没认证帧才判死).
 # 服务端 idle 同时是 worker 等 SYN 的时长与认领槽的保留时长; 客户端据此判对端失联.
 # STATS_MS=2000
+# LOG_MS=10000
 # IDLE_MS=15000
+# `ga watch` monitor socket; default /run/ga-client-<profile>/monitor.sock;
+# off disables.
+# WATCH_SOCKET=off
 
 # 流表的空闲回收 (默认 600s). 两端各扫自己那张表, 判定规则必须一致:
 # 一端先回收就会出现"我还在用, 你已经删了"的重建, 源端口随之改变.

@@ -75,12 +75,12 @@ EPID=$!
 
 ip netns exec ga-srv "$BIN" tunnel-server --listen "$PORT" --bind 10.99.0.1 \
   --cable faketcp --psk-hex "$PSK" --relay --relay-bind 10.99.0.1 \
-  --stats-ms 500 >/dev/null 2>&1 &
+  --stats-ms 500 --log-ms 500 >/dev/null 2>&1 &
 SPID=$!
 sleep 1
 ip netns exec ga-cli "$BIN" tunnel-client --peer "10.99.0.1:$PORT" \
   --cable faketcp --psk-hex "$PSK" --socks5 "10.99.0.2:$SOCKS_PORT" \
-  --stats-ms 500 >"$LO" 2>&1 &
+  --stats-ms 500 --log-ms 500 >"$LO" 2>&1 &
 CPID=$!
 
 RELAY=""

@@ -116,13 +116,20 @@ sudo cp /opt/ga/bin/ga "/opt/ga/bin/ga.pre-$(date +%Y%m%d-%H%M)"
 ```bash
 # node-a (服务端)
 sudo systemctl status ga-server
-sudo journalctl -u ga-server -f            # 面板 2 秒一行, 标签带 worker 号 [srvN]
+sudo journalctl -u ga-server -f            # 面板默认 10 秒一行 (--log-ms), 标签带 worker 号 [srvN]
 sudo systemctl restart ga-server           # 也是"清认领槽"的手段, 见 PITFALLS 3.7
 
 # node-b (客户端)
 sudo systemctl status ga-client@<profile>
-sudo journalctl -u ga-client@<profile> -f   # [client CABLE] / [socks5] / [client FEC]
+sudo journalctl -u ga-client@<profile> -f   # 默认 10 秒一行; 实时细节用 ga watch
+sudo ga watch                              # 本机所有实例的实时表格/趋势图 (q 退出)
+sudo ga watch --once --socket /run/ga-server/monitor.sock  # 一次纯文本快照
 ```
+
+监控 socket 由 systemd `RuntimeDirectory` 建在 `/run/ga-server/` 与
+`/run/ga-client-<profile>/`, 每个实例一个 `monitor.sock`; 不监听网络端口, 需要 root 或
+`ga` 组权限读取. 配置里写 `WATCH_SOCKET=off` 可关闭; 绑定失败只打
+`[monitor] disabled: ...` 并继续跑隧道.
 
 `README.md` 的"日志字段"一节是面板缩写对照表; `CABLE` 行的 `trunc` 非 0 说明有超过 1500 B 的
 datagram 被丢弃 (不是链路坏了, 是有人发了不该发的尺寸).

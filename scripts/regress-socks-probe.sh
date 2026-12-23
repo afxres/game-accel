@@ -77,14 +77,14 @@ ip netns exec "$NS_SRV" "$BIN" socks-probe echo --bind "$IP_SRV" \
 ECHO_PID=$!
 ip netns exec "$NS_SRV" "$BIN" tunnel-server --listen "$PORT" --bind 0.0.0.0 \
   --relay --relay-bind 127.0.0.1 --psk-file "$RUNDIR/psk" \
-  --flow-ttl-ms "$TTL_MS" --stats-ms 200 >"$RUNDIR/server.log" 2>&1 &
+  --flow-ttl-ms "$TTL_MS" --stats-ms 200 --log-ms 200 >"$RUNDIR/server.log" 2>&1 &
 SRV=$!
 sleep 0.5
 
 ip netns exec "$NS_CLI" "$BIN" tunnel-client --peer "$IP_SRV:$PORT" \
   --socks5 "$IP_CLI:$SOCKS_PORT" --udp-forward \
   "127.0.0.1:$FWD_PORT=$IP_SRV:$ECHO_PORT" --psk-file "$RUNDIR/psk" \
-  --flow-ttl-ms "$TTL_MS" --stats-ms 200 >"$RUNDIR/client.log" 2>&1 &
+  --flow-ttl-ms "$TTL_MS" --stats-ms 200 --log-ms 200 >"$RUNDIR/client.log" 2>&1 &
 CLI=$!
 
 for _ in $(seq 1 100); do

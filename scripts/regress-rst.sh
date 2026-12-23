@@ -150,7 +150,10 @@ ip netns exec "$NS_CLI" "$BIN" tunnel-client --peer "$IP_SRV:$PORT" \
   --psk-file "$RUNDIR/psk" --timeout-ms 10000 \
   >"$RUNDIR/client-a.log" 2>&1 &
 CLI=$!
-sleep 0.5
+# 等客户端真的开始握手再注入: -O0/覆盖率构建下启动更慢, 固定 0.5 秒可能
+# 在 SYN 发出前就把伪造 RST 打进空荡的链路上 (没有 conntrack 状态, 白丢).
+wait_log "$RUNDIR/client-a.log" "opening faketcp" || true
+sleep 0.1
 # 发送方自己的 rstdrop 规则会把伪造的 sport=4042 RST 一起丢掉, 先摘规则.
 lab rstdrop off >/dev/null
 forge_rst
@@ -174,7 +177,7 @@ ip netns exec "$NS_SRV" "$BIN" socks-probe echo --bind "$IP_SRV" \
   --port "$ECHO_PORT" --seconds 30 >"$RUNDIR/echo.log" 2>&1 &
 ECHO=$!
 ip netns exec "$NS_SRV" "$BIN" tunnel-server --listen "$PORT" --bind 0.0.0.0 \
-  --workers "$WORKERS" --relay --stats-ms 500 --idle-ms "$IDLE_MS" \
+  --workers "$WORKERS" --relay --stats-ms 500 --log-ms 500 --idle-ms "$IDLE_MS" \
   --psk-file "$RUNDIR/psk" >"$RUNDIR/server.log" 2>&1 &
 SRV=$!
 sleep 0.5

@@ -218,13 +218,13 @@ PY
 # B1: FEC 开启的链路.
 stdbuf -oL "$BIN" tunnel-server --listen "$PORT_SRV" --bind 127.0.0.1 \
   --cable udp --psk-hex "$PSK" --relay --relay-bind 127.0.0.1 \
-  --stats-ms 500 --idle-ms 20000 >"$SRV_LOG" 2>&1 &
+  --stats-ms 500 --log-ms 500 --idle-ms 20000 >"$SRV_LOG" 2>&1 &
 SRV_PID=$!
 sleep 0.6
 
 stdbuf -oL "$BIN" tunnel-client --peer "127.0.0.1:$PORT_SRV" --cable udp \
   --psk-hex "$PSK" --fec --local-port 12001 --socks5 "127.0.0.1:$PORT_SOCKS_A" \
-  --stats-ms 500 --idle-ms 20000 >"$CLI_A_LOG" 2>&1 &
+  --stats-ms 500 --log-ms 500 --idle-ms 20000 >"$CLI_A_LOG" 2>&1 &
 CLI_A_PID=$!
 
 if wait_link "$CLI_A_LOG"; then
@@ -261,14 +261,14 @@ sleep 0.5
 
 stdbuf -oL "$BIN" tunnel-server --listen "$PORT_SRV" --bind 127.0.0.1 \
   --cable udp --psk-hex "$PSK" --relay --relay-bind 127.0.0.1 \
-  --stats-ms 500 --idle-ms 20000 >"$SRV2_LOG" 2>&1 &
+  --stats-ms 500 --log-ms 500 --idle-ms 20000 >"$SRV2_LOG" 2>&1 &
 SRV2_PID=$!
 sleep 0.6
 
 stdbuf -oL "$BIN" tunnel-client --peer "127.0.0.1:$PORT_SRV" --cable udp \
   --psk-hex "$PSK" --local-port 12003 --socks5 "127.0.0.1:$PORT_SOCKS_B" \
   --udp-forward "127.0.0.1:$PORT_FWD=127.0.0.1:$PORT_TGT" \
-  --stats-ms 500 --idle-ms 20000 >"$CLI_C_LOG" 2>&1 &
+  --stats-ms 500 --log-ms 500 --idle-ms 20000 >"$CLI_C_LOG" 2>&1 &
 CLI_C_PID=$!
 
 if wait_link "$CLI_C_LOG"; then

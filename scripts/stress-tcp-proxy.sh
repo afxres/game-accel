@@ -630,14 +630,14 @@ run_phase() {
   ip netns exec "$NS_SRV" "$BIN" tunnel-server --listen "$PORT" \
     --bind "$IP_SRV" --cable faketcp --psk-file "$PSK" --relay --tcp \
     --tcp-max-streams 64 --tcp-idle-ms "$IDLE_MS" \
-    --stats-ms 500 >"$srv_log" 2>&1 &
+    --stats-ms 500 --log-ms 500 >"$srv_log" 2>&1 &
   SRV_PID=$!
   sleep 0.8
 
   ip netns exec "$NS_CLI" "$BIN" tunnel-client --peer "$IP_SRV:$PORT" \
     --cable faketcp --psk-file "$PSK" --socks5 "127.0.0.1:$INNER_SOCKS" \
     --tcp --tcp-max-streams 64 --tcp-idle-ms "$IDLE_MS" \
-    --stats-ms 500 >"$cli_log" 2>&1 &
+    --stats-ms 500 --log-ms 500 >"$cli_log" 2>&1 &
   CLI_PID=$!
 
   wait_log "$cli_log" "handshake complete" 15 || {

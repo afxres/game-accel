@@ -94,7 +94,8 @@ fi
 ip netns exec ga-srv tc qdisc add dev gsrv0 root netem loss "${LOSS}%"
 ip netns exec ga-cli tc qdisc add dev gcli0 root netem loss "${LOSS}%"
 
-sleep 16
+# 默认日志窗口 10s; 再等 22s 让丢包后的下一个完整日志周期落盘 (至少到 t=30s).
+sleep 22
 
 POST=$(grep -E '^\[client CABLE\]' "$LO" | tail -1)
 HB=$(sed -n 's/.*hbloss \([^ ]*\).*/\1/p' <<<"$POST")
@@ -117,10 +118,10 @@ else
   bad "hbloss 落在 10%~70%" "$HB"
 fi
 
-if printf '%s' "$POST" | grep -qE 'rtt [0-9.]+ms/[0-9.]+ms'; then
-  ok "rtt 仍然有瞬时/10s 两段"
+if printf '%s' "$POST" | grep -qE 'rtt [0-9.]+ms([^/]|$)'; then
+  ok "rtt 只保留日志窗口平均"
 else
-  bad "rtt 仍然有瞬时/10s 两段" "$POST"
+  bad "rtt 只保留日志窗口平均" "$POST"
 fi
 
 SPOST=$(grep -E '^\[srv[0-9]+ CABLE\]' "$SLOG" | tail -1)

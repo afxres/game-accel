@@ -75,6 +75,7 @@ fi
 
 ARGS=()
 if [[ -n "$(get STATS_MS)" ]]; then ARGS+=(--stats-ms "$(get STATS_MS)"); fi
+if [[ -n "$(get LOG_MS)" ]]; then ARGS+=(--log-ms "$(get LOG_MS)"); fi
 if [[ -n "$(get IDLE_MS)" ]]; then ARGS+=(--idle-ms "$(get IDLE_MS)"); fi
 if [[ -n "$(get FLOW_TTL_MS)" ]]; then ARGS+=(--flow-ttl-ms "$(get FLOW_TTL_MS)"); fi
 # TCP 流代理 (两端都开; 服务端还需 RELAY=1). TCP_FORWARD_N 只在客户端出现,
@@ -127,6 +128,16 @@ else
     [[ "$key" =~ ^TCP_FORWARD_[0-9]+$ ]] || continue
     ARGS+=(--tcp-forward "${CFG[$key]}")
   done
+fi
+
+# Local read-only monitor socket for `ga watch`. One path per role/profile;
+# systemd RuntimeDirectory creates the parent; WATCH_SOCKET=off disables it.
+WATCH_SOCKET_V="$(get WATCH_SOCKET)"
+if [[ -z "$WATCH_SOCKET_V" ]]; then
+  WATCH_SOCKET_V="/run/ga-${ROLE}${PROFILE:+-$PROFILE}/monitor.sock"
+fi
+if [[ "$WATCH_SOCKET_V" != off ]]; then
+  ARGS+=(--watch-socket "$WATCH_SOCKET_V")
 fi
 
 # ── 防火墙: 抑制内核 RST ────────────────────────────────────────────────────
