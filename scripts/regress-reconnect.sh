@@ -23,6 +23,8 @@
 
 set -u
 
+source "$(dirname "${BASH_SOURCE[0]}")/regress-lib.sh"
+
 BIN=${1:-build/ga}
 if [ ! -x "$BIN" ]; then
   echo "no binary: $BIN (先 cmake --build build)" >&2
@@ -101,26 +103,6 @@ if ! grep -q "handshake complete" "$RUNDIR/client.log"; then
 fi
 
 fail=0
-ok() { printf '  %-56s ok\n' "$1"; }
-bad() {
-  printf '  %-56s FAIL (%s)\n' "$1" "${2:-}"
-  fail=1
-}
-
-# 一发一收. 第二发在闲过 2 倍 business-idle 之后: 那时客户端应该已经
-# 断开并停在"等本地流量"上, 而不是自己连回去.
-ping_once() {
-  ip netns exec "$NS_CLI" python3 - "$FWD_PORT" "$1" <<'PY'
-import socket
-import sys
-
-port, tag = int(sys.argv[1]), sys.argv[2].encode()
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.settimeout(6.0)
-s.sendto(tag, ("127.0.0.1", port))
-print(1 if s.recvfrom(2048)[0] == tag else 0)
-PY
-}
 
 # 和 ping_once 一样, 但多打印这一发的往返毫秒数. 冷启动的两条老毛病都在这
 # 个数字上: 被动端把认领到的 SYN 读走却没用上 (等客户端 300-700ms 重传),
@@ -142,7 +124,7 @@ print("%d %.1f" % (ok, (time.perf_counter() - t0) * 1000))
 PY
 }
 
-[ "$(ping_once before-idle)" = "1" ] &&
+[ "$(ping_once "$NS_CLI" "$FWD_PORT" before-idle)" = "1" ] &&
   ok "闲时前一发原样回来" || bad "闲时前一发原样回来"
 
 sleep $((BIDLE_MS / 1000 * 2 + 2))

@@ -16,6 +16,8 @@
 
 set -u
 
+source "$(dirname "${BASH_SOURCE[0]}")/regress-lib.sh"
+
 BIN=${1:-build/ga}
 if [ ! -x "$BIN" ]; then
   echo "no binary: $BIN (先 cmake --build build)" >&2
@@ -94,11 +96,6 @@ if ! grep -q "handshake complete" "$RUNDIR/client.log"; then
 fi
 
 fail=0
-ok() { printf '  %-56s ok\n' "$1"; }
-bad() {
-  printf '  %-56s FAIL (%s)\n' "$1" "${2:-}"
-  fail=1
-}
 cpu_jiffies() { awk '{print $14 + $15}' "/proc/$1/stat" 2>/dev/null; }
 fd_count() { ls "/proc/$1/fd" 2>/dev/null | wc -l; }
 rss_kb() {
@@ -106,20 +103,6 @@ rss_kb() {
   pages=$(awk '{print $2}' "/proc/$1/statm" 2>/dev/null)
   page_kb=$(($(getconf PAGESIZE) / 1024))
   echo $((pages * page_kb))
-}
-
-# 一发一收. 返回 1/0.
-ping_once() {
-  ip netns exec "$NS_CLI" python3 - "$FWD_PORT" "$1" <<'PY'
-import socket
-import sys
-
-port, tag = int(sys.argv[1]), sys.argv[2].encode()
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.settimeout(6.0)
-s.sendto(tag, ("127.0.0.1", port))
-print(1 if s.recvfrom(2048)[0] == tag else 0)
-PY
 }
 
 sleep 0.3
@@ -130,7 +113,7 @@ IDLE_SLEEP=$(awk "BEGIN{printf \"%.1f\", $BIDLE_MS / 1000 + 0.6}")
 
 cycle_fail=0
 for i in $(seq 1 "$CYCLES"); do
-  if [ "$(ping_once "cycle-$i")" != "1" ]; then
+  if [ "$(ping_once "$NS_CLI" "$FWD_PORT" "cycle-$i")" != "1" ]; then
     cycle_fail=$((cycle_fail + 1))
   fi
   # 闲过 business-idle: 让客户端断开并进入等待状态, 下一轮才会真的重建.

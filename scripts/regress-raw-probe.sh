@@ -17,6 +17,8 @@
 
 set -u
 
+source "$(dirname "${BASH_SOURCE[0]}")/regress-lib.sh"
+
 BIN=${1:-build/ga}
 if [ ! -x "$BIN" ]; then
   echo "no binary: $BIN (先 cmake --build build)" >&2
@@ -55,11 +57,6 @@ trap cleanup EXIT
 "$LAB" up >/dev/null || exit 2
 
 fail=0
-ok() { printf '  %-56s ok\n' "$1"; }
-bad() {
-  printf '  %-56s FAIL (%s)\n' "$1" "${2:-}"
-  fail=1
-}
 
 # A. raw-listen 收 SYN, raw-probe 看到内核 RST.
 ip netns exec "$NS_SRV" "$BIN" raw-listen --port "$PORT" --count 1 \

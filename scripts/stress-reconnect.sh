@@ -18,6 +18,8 @@
 
 set -u
 
+source "$(dirname "${BASH_SOURCE[0]}")/regress-lib.sh"
+
 BIN=${1:-build/ga}
 if [ ! -x "$BIN" ]; then
   echo "no binary: $BIN (先 cmake --build build)" >&2
@@ -128,11 +130,6 @@ PY
 done
 
 fail=0
-ok() { printf '  %-52s ok\n' "$1"; }
-bad() {
-  printf '  %-52s FAIL (%s)\n' "$1" "${2:-}"
-  fail=1
-}
 
 TOTAL_SENT=0
 TOTAL_GOT=0

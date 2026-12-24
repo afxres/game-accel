@@ -19,6 +19,8 @@
 # sudo scripts/regress-rst.sh [build/ga]
 set -u
 
+source "$(dirname "${BASH_SOURCE[0]}")/regress-lib.sh"
+
 BIN=${1:-build/ga}
 if [ ! -x "$BIN" ]; then
   echo "no binary: $BIN (先 cmake --build build)" >&2
@@ -129,15 +131,6 @@ except OSError:
     sys.exit(1)
 sys.exit(0 if data == b"rst-alive" else 1)
 PY
-}
-
-wait_log() {
-  local file=$1 pattern=$2
-  for _ in $(seq 1 60); do
-    grep -q "$pattern" "$file" 2>/dev/null && return 0
-    sleep 0.1
-  done
-  return 1
 }
 
 FAIL=0

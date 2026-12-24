@@ -18,6 +18,8 @@
 
 set -u
 
+source "$(dirname "${BASH_SOURCE[0]}")/regress-lib.sh"
+
 BIN=${1:-build/ga}
 if [ ! -x "$BIN" ]; then
   echo "no binary: $BIN (先 cmake --build build)" >&2
@@ -98,11 +100,6 @@ if ! grep -q "handshake complete" "$RUNDIR/client.log"; then
 fi
 
 fail=0
-ok() { printf '  %-56s ok\n' "$1"; }
-bad() {
-  printf '  %-56s FAIL (%s)\n' "$1" "${2:-}"
-  fail=1
-}
 
 # ── 静态映射: 先正常收发, 再故意闲过 TTL 后重发 ───────────────────────────
 read -r R1 R2 < <(

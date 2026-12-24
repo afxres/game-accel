@@ -16,6 +16,8 @@
 
 set -uo pipefail
 
+source "$(dirname "${BASH_SOURCE[0]}")/regress-lib.sh"
+
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 
 [ "$(id -u)" -eq 0 ] || {
@@ -39,12 +41,6 @@ PSK=$(openssl rand -hex 32)
 LO=$(mktemp)
 SLOG=$(mktemp)
 fail=0
-
-ok() { printf '  %-56s ok\n' "$1"; }
-bad() {
-  printf '  %-56s FAIL (%s)\n' "$1" "${2:-}"
-  fail=1
-}
 
 cleanup() {
   # shellcheck disable=SC2086
@@ -81,7 +77,7 @@ grep -q "handshake complete" "$LO" || {
 }
 
 # 无丢包阶段: 10 秒窗口要攒满 (LinkWindow 的 has_span), 且窗口里至少 5 发
-# PING (main.cpp 的 dpi >= 5), 否则面板写 - 而不是 0.00%. 12 秒两个条件都满足.
+# PING (client.cpp 的 dpi >= 5), 否则面板写 - 而不是 0.00%. 12 秒两个条件都满足.
 sleep 12
 PRE=$(grep -E '^\[client CABLE\]' "$LO" | tail -1)
 PRE_HB=$(sed -n 's/.*hbloss \([^ ]*\).*/\1/p' <<<"$PRE")

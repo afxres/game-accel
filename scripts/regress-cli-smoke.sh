@@ -1,7 +1,7 @@
 #!/bin/bash
 # `ga` 子命令冒烟.
 #
-# 这些入口都在 main.cpp 的匿名 namespace 里, 单测链接不到; ctest 里跑一遍
+# 这些入口在 tools/tunnel 的命令实现里, 单测覆盖不到分派层; ctest 里跑一遍
 # 是它们唯一的"改坏了会红"的机会. 只挑不需要 CAP_NET_RAW 的路径: raw-*,
 # tcp-* 的报错分支在开 socket 之前就返回, 也能跑; 真正的收发留在
 # scripts/regress-*.sh.

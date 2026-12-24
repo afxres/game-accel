@@ -25,6 +25,8 @@
 
 set -uo pipefail
 
+source "$(dirname "${BASH_SOURCE[0]}")/regress-lib.sh"
+
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 
 BIN=${GA_BIN:-./build/ga}
@@ -59,12 +61,6 @@ cleanup() {
   rm -rf "$TMP"
 }
 trap cleanup EXIT
-
-ok() { printf '  %-56s ok\n' "$1"; }
-bad() {
-  printf '  %-56s FAIL (%s)\n' "$1" "${2:-}"
-  fail=1
-}
 
 # ── A. 部署层: profile 的路径与防火墙名 ─────────────────────────────────────
 #
@@ -245,7 +241,6 @@ sleep 1.5 # 让第一个 stats 周期过去, 面板有基线
 
 sleep 1.5
 PANEL_A=$(grep -E '^\[socks5\]' "$CLI_A_LOG" | tail -1)
-field() { sed -n "s/.*[^a-z]$2 \([0-9]*\).*/\1/p" <<<"$1"; }
 [ "$(field "${PANEL_A:-}" up)" -ge 1 ] 2>/dev/null &&
   ok "FEC 档的面板记到了上行" ||
   bad "FEC 档的面板记到了上行" "${PANEL_A:-<none>}"

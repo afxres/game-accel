@@ -10,6 +10,8 @@
 
 set -uo pipefail
 
+source "$(dirname "${BASH_SOURCE[0]}")/regress-lib.sh"
+
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 
 BIN=${GA_BIN:-${1:-./build/ga}}
@@ -23,12 +25,6 @@ TMP=$(mktemp -d)
 PORT_SRV=${GA_LOG_SRV:-40971}
 PORT_SOCKS=${GA_LOG_SOCKS:-15971}
 fail=0
-
-ok() { printf '  %-56s ok\n' "$1"; }
-bad() {
-  printf '  %-56s FAIL (%s)\n' "$1" "${2:-}"
-  fail=1
-}
 
 cleanup() {
   kill ${SPID:-} ${CPID:-} 2>/dev/null

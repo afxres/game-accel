@@ -20,6 +20,8 @@
 
 set -uo pipefail
 
+source "$(dirname "${BASH_SOURCE[0]}")/regress-lib.sh"
+
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 
 BIN=${GA_BIN:-./build/ga}
@@ -36,17 +38,6 @@ REKEY_MS=${GA_RK_MS:-2000}
 PACKETS=${GA_RK_PACKETS:-80}
 fail=0
 PSK=$(openssl rand -hex 32)
-
-ok() { printf '  %-56s ok\n' "$1"; }
-bad() {
-  printf '  %-56s FAIL (%s)\n' "$1" "${2:-}"
-  fail=1
-}
-
-field() {
-  # 从一行面板里取 <name> 后面的数字.
-  sed -n "s/.*[^a-z]$1 \([0-9]*\).*/\1/p" <<<"$2"
-}
 
 cleanup_group() {
   # shellcheck disable=SC2086
@@ -129,10 +120,10 @@ PY
   local panel
   panel=$(grep -E '^\[socks5\]' "$cli_log" | tail -1)
   local up down badpkts outer
-  up=$(field up "$panel")
-  down=$(field down "$panel")
-  badpkts=$(field bad "$panel")
-  outer=$(field outer "$panel")
+  up=$(field "$panel" up)
+  down=$(field "$panel" down)
+  badpkts=$(field "$panel" bad)
+  outer=$(field "$panel" outer)
 
   local rk
   rk=$(grep -oE '\[rekey\] started [0-9]+  promoted [0-9]+  fallback [0-9]+' \

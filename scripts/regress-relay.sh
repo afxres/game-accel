@@ -24,6 +24,8 @@
 
 set -uo pipefail
 
+source "$(dirname "${BASH_SOURCE[0]}")/regress-lib.sh"
+
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 
 BIN=${GA_BIN:-./build/ga}
@@ -54,12 +56,6 @@ cleanup() {
   rm -rf "$TMP"
 }
 trap cleanup EXIT
-
-ok() { printf '  %-52s ok\n' "$1"; }
-bad() {
-  printf '  %-52s FAIL (%s)\n' "$1" "${2:-}"
-  fail=1
-}
 
 # Echo target: replies with the same bytes so the down path is exercised too.
 python3 - "$PORT_TGT" >"$TGT_LOG" 2>&1 <<'PY' &
@@ -115,14 +111,13 @@ sleep 3
 
 # last periodic panel: numbers keep moving, so take the final line.
 PANEL=$(grep -E '^\[socks5\]' "$CLI_LOG" | tail -1)
-field() { sed -n "s/.*[^a-z]$1 \([0-9]*\).*/\1/p" <<<"$PANEL"; }
 
-up=$(field up)
-down=$(field down)
-trunc=$(field trunc)
-badpkts=$(field bad)
-outer=$(field outer)
-pad=$(field pad)
+up=$(field "$PANEL" up)
+down=$(field "$PANEL" down)
+trunc=$(field "$PANEL" trunc)
+badpkts=$(field "$PANEL" bad)
+outer=$(field "$PANEL" outer)
+pad=$(field "$PANEL" pad)
 
 printf '%s\n' "panel: ${PANEL:-<none>}"
 [ -n "$PANEL" ] && ok "client panel printed" || bad "client panel printed"

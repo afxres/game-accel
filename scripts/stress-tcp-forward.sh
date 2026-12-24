@@ -14,6 +14,8 @@
 
 set -uo pipefail
 
+source "$(dirname "${BASH_SOURCE[0]}")/regress-lib.sh"
+
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 
 [ "$(id -u)" -eq 0 ] || {
@@ -180,16 +182,6 @@ wait_streams_zero() {
     sleep 0.25
   done
   echo "  $who still holds streams: ${line:-<no panel>}" >&2
-  return 1
-}
-
-wait_log() {
-  local log=$1 pat=$2 secs=$3
-  local deadline=$((SECONDS + secs))
-  while [ "$SECONDS" -lt "$deadline" ]; do
-    grep -q "$pat" "$log" 2>/dev/null && return 0
-    sleep 0.1
-  done
   return 1
 }
 

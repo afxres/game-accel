@@ -17,6 +17,8 @@
 
 set -u
 
+source "$(dirname "${BASH_SOURCE[0]}")/regress-lib.sh"
+
 BIN=${1:-build/ga}
 if [ ! -x "$BIN" ]; then
   echo "no binary: $BIN (先 cmake --build build)" >&2
@@ -62,11 +64,6 @@ trap cleanup EXIT
 GA_PORT="$PORT" "$LAB" rstdrop both >/dev/null
 
 fail=0
-ok() { printf '  %-56s ok\n' "$1"; }
-bad() {
-  printf '  %-56s FAIL (%s)\n' "$1" "${2:-}"
-  fail=1
-}
 
 ip netns exec "$NS_SRV" "$BIN" tcp-accept --port "$PORT" --count 1 \
   --timeout-ms 8000 >"$RUNDIR/accept.log" 2>&1 &

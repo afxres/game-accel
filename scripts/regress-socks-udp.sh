@@ -17,6 +17,8 @@
 
 set -uo pipefail
 
+source "$(dirname "${BASH_SOURCE[0]}")/regress-lib.sh"
+
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 
 [ "$(id -u)" -eq 0 ] || {
@@ -37,12 +39,6 @@ LAB=./scripts/netns-lab.sh
 PSK=$(openssl rand -hex 32)
 LO=$(mktemp)
 fail=0
-
-ok() { printf '  %-56s ok\n' "$1"; }
-bad() {
-  printf '  %-56s FAIL (%s)\n' "$1" "${2:-}"
-  fail=1
-}
 
 cleanup() {
   # shellcheck disable=SC2086
