@@ -6,6 +6,12 @@ namespace ga::crypto {
 
 SessionSet::~SessionSet() = default;
 
+void SessionSet::reset() {
+  cur_.reset();
+  staged_.reset();
+  retired_.clear();
+}
+
 void SessionSet::retire(std::unique_ptr<Session> s, std::int64_t now_ns) {
   if (s == nullptr) {
     return;

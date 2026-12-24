@@ -31,6 +31,8 @@ class SessionSet {
   SessionSet(const SessionSet&) = delete;
   SessionSet& operator=(const SessionSet&) = delete;
 
+  // 丢弃当前/暂存/旧代. 重连时复用对象, 等价于新建一个空集合.
+  void reset();
   // 首次握手完成: 直接成为当前代.
   void adopt(std::unique_ptr<Session> s);
   // rekey 拿到新密钥: 放进 staged, 等对端第一帧确认.

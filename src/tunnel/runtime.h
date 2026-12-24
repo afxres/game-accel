@@ -77,7 +77,7 @@ void wait_events(std::vector<pollfd>* fds, std::int64_t deadline_ns,
 // 出方向丢片模拟器. 丢的是即将交给 send() 的本地 vector: 不改防火墙, 不动
 // 内核队列, 不发一个字节到公网.
 struct LinkSim {
-  explicit LinkSim(double probability) : p(probability) {}
+  explicit LinkSim(double probability = 0.0) : p(probability) {}
 
   bool drop() {
     ++offered;

@@ -285,4 +285,24 @@ TEST_SUITE("block_link") {
     CHECK(delivered);
     CHECK(out.size() == payload.size());
   }
+  TEST_CASE("reset 清空当前与暂存代, 之后可重新 adopt") {
+    SessionPair g1;
+    SessionPair g2;
+    REQUIRE(g1.ready);
+    REQUIRE(g2.ready);
+    SessionSet set;
+    set.adopt(std::move(g1.tx));
+    set.stage(std::move(g2.tx));
+    REQUIRE(set.has_current());
+    REQUIRE(set.has_staged());
+    set.reset();
+    CHECK_FALSE(set.has_current());
+    CHECK_FALSE(set.has_staged());
+    CHECK(set.current() == nullptr);
+    CHECK(set.staged() == nullptr);
+    SessionPair g3;
+    REQUIRE(g3.ready);
+    set.adopt(std::move(g3.tx));
+    CHECK(set.has_current());
+  }
 }
