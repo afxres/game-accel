@@ -12,8 +12,8 @@
 | `bash scripts/check-shell.sh` | `scripts/`, `deploy/` 下每个 `.sh` 的语法, `shfmt` 风格, shebang, 755, shellcheck | `--fix` 能改掉格式, mode, shebang; 剩下的手工改 |
 | `bash scripts/check-format.sh` | `src/` 下 C++ 源码是否符合 `.clang-format` | 跑 `--fix`; 没装 `clang-format` 先装 |
 | `bash scripts/check-cmake-format.sh` | `CMakeLists.txt` 与 `*.cmake` 是否符合 `.cmakefmt.yaml` (`cmakefmt`) | 跑 `--fix`; 没装 `cmakefmt` 先装 |
-| `bash scripts/check-docs.sh` | 文档死链, 孤儿页, `源文件:<行号>` 锚点, `selftest N 项` / `代码 N 行` / `N 个提交` | 删数字换指针, 见 §3 |
-| `bash scripts/check-secrets.sh` | 真实 IP, 真实主机名, 邮箱, 家目录, 私钥 | 换代号或文档保留段, 见 §4; `--report-only` 只在脱敏进行中临时用 |
+| `bash scripts/check-docs.sh` | 文档死链, 孤儿页, `源文件:<行号>` 锚点, `selftest N 项` / `代码 N 行` / `N 个提交`, 文档与代码/脚本注释里的文档引用 (标题不存在或写成编号) | 删数字换章节标题, 见"文档纪律"一节 |
+| `bash scripts/check-secrets.sh` | 真实 IP, 真实主机名, 邮箱, 家目录, 私钥 | 换代号或文档保留段, 见"脱敏"一节; `--report-only` 只在脱敏进行中临时用 |
 | `bash scripts/check-text.sh` | 全角标点, `——`, 中英接缝与 `)` 后缺空格, `)(` 相邻, 同级列表项之间的空行与 marker 不一致 (散文, 注释, `ga --help` 输出; 代码块与行内代码豁免) | 换半角标点, 接缝处补一个空格, 列表收紧 |
 
 六个都 `ok` / `clean` 才算完.
@@ -68,7 +68,7 @@ socks-udp 同时比对面板与 netem 设定, 两边都在骗人的时候才会�
 `SIGTERM → __gcov_dump()` 的钩子), 再把 `ctest` (unit / selftest / cli_smoke),
 `regress-relay.sh`, `regress-rst.sh` 全部跑一遍, 最后 `lcov --capture`.
 主循环和 raw 真收发的大头在 netns 回归里, 只跑前两条不会覆盖它们: 要量这部分,
-把 §1 回归表里标 `是` 的其余脚本, 加上无 root 的 `regress-rekey.sh`, 也按那一节
+把"提交前检查"一节回归表里标 `是` 的其余脚本, 加上无 root 的 `regress-rekey.sh`, 也按那一节
 的方式跑一遍.
 用普通构建量出来的数字会把服务端整条路径报成 0; `-DGA_COVERAGE=ON` 的产物
 也**不是**发布包 (`-O0` + 信号钩子).
@@ -103,6 +103,13 @@ socks-udp 同时比对面板与 netem 设定, 两边都在骗人的时候才会�
   (`ExitRelay`, `fp->sock.recv`). 这些一写下来, 下一个提交就让它变成谎话.
 - **改代码顺手改注释**. 注释里"见 README 某节""见 ISSUES 的 Pn"这类指向, 迁移一次就会失效;
   要么指章节标题 (能在目录里搜到), 要么干脆把结论写进注释.
+- **代码注释不复制文档.** 头文件与函数注释只写"这是什么 / 调用方必须知道的不变量 / 一句为什么";
+  设计论证, 实测数字, 事故经过留在 `DESIGN.md` / `PITFALLS.md`. 指向文档一律用章节标题
+  (`docs/DESIGN.md 的"分层与边界"一节`), 不写节号或编号锚点 (如 `§` 后跟数字, 文档名后跟
+  条目号) — 文档一改版编号就漂, 标题能在目录里搜到. 连续注释超过十几行, 先问一句
+  "这是不是文档的副本". `scripts/check-docs.sh` 会检查标题是否存在并拦编号引用.
+- **面板字段改动同步 README.** `README.md` 的"日志字段"一节是缩写与字段口径的唯一出处;
+  新增或改名字段必须同一次提交更新那里, 否则面板上会出现查不到定义的数字.
 - 文档和代码在同一个仓库, 同一次提交里改. 这是当初把交接目录并进来的唯一理由.
 
 ## 4. 脱敏
@@ -141,4 +148,4 @@ socks-udp 同时比对面板与 netem 设定, 两边都在骗人的时候才会�
 - 一次提交一个主题. 混在一起, 回滚时就只能在"全留"和"全丢"之间选.
 - **不改写已提交的历史**(不用 `--amend`, 不 rebase 已推送的东西). 发现前一次判断错了,
   就再提交一次, 并在正文里写明"更正 `abc1234` 的哪一句" — 那比悄悄修掉诚实, 也留下了"为什么会错".
-- 提交前跑 §1 的五项 + `selftest`.
+- 提交前跑"提交前检查"一节的六项 + `selftest`.

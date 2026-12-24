@@ -12,38 +12,16 @@
 
 // 握手: 一把预共享密钥换来一对会话密钥.
 //
-// 与 TLS 的差别不在强度, 在负担. TLS 的信任链是"X.509 → 域名 → 签发/吊销/有效期
-// → 生态互操作", 这四环在本项目里一环都不需要: 对端只有一个, 身份就是一把 32
-// 字节的密钥. 于是整件事收缩成三帧定长报文, 一次 X25519, 四次 HKDF.
+// 三帧: INIT salt_i, {e_i, peer_id, timestamp}, mac1
+//       RESP salt_r, {e_r}, tag_r
+//       FINISH {tag_i}
+// 花括号里是 PSK 派生掩码后的线上字节; 总长随机落在 [128, 255], 首字节
+// 没有魔数. mac1 在碰曲线前验 PSK, tag_r / tag_i 是双向密钥确认.
 //
-// I → R INIT salt_i, {e_i, peer_id, timestamp}, mac1
-// R → I RESP salt_r, {e_r}, tag_r (tag_r 即密钥确认)
-// I → R FINISH {tag_i} (tag_i 即密钥确认)
-//
-// 花括号里是 PSK 派生掩码后的线上字节. 首字节不再有固定魔数, 被动观察者
-// 看不到 INIT/RESP/FINISH 的类型和版本. 三帧的总长统一落在 [128, 255],
-// 每帧独立抽取: 帧边界不再是一个可匹配的常量.
-//
-// 三帧的意义:
-// * mac1 让响应方在碰临时密钥和曲线之前先验证 PSK; 没 PSK 的扫描与伪造包
-// 直接静默丢弃 (0 次 ECDH, 0 反射放大).
-// * tag_r 让发起方确知"对端真的持有 PSK 且算出了同一组密钥". 少了它, 发起方
-// 会朝一个连密钥都没有的地址发数据, 而那看起来和"网络不通"一模一样.
-// * tag_i 让响应方在**认证完成之前**不处理任何应用数据. 少了它, 谁都能
-// 塞包让服务端做解密运算.
-//
-// 定长不是风格问题. 变长报文意味着先解长度再查合法性, 而定长报文可以在分配任何
-// 内存, 做任何曲线运算之前就把长度, 版本, 保留位全部校验掉. ga/3 起三帧统一
-// 随机落到 [kHsMinLen, kHsMaxLen], 再用 PSK 派生掩码把类型和版本藏起来 —
-// 代价是接收侧必须先算一次 HKDF 才能判断"这到底是不是给我们的帧".
-//
-// ga/4 在 INIT/RESP 里各加了 12 字节**不透明**的会话选项 (session options).
-// 这里刻意不解释它们: crypto/ 只负责把它们带过去并让它们进转录哈希, 具体含义
-// 由 wire/ 层定义 (FEC 参数). 反过来做 — 让握手层认识 FEC — 就把"密钥协商"
-// 和"流量策略"焊在一起, 以后每加一个会话级参数都要动密钥派生代码.
-//
-// ga/5 在 INIT 体里加 8 字节单调时间戳, 响应方据此把重放的旧 INIT 在碰曲线
-// 运算之前静默丢掉 (见 InitReplayGuard). 它是握手线格式变更, 两端必须同版本.
+// ga/4 起 INIT/RESP 带 12 字节不透明的会话选项 (crypto/ 只负责携带并纳入
+// 转录哈希, 含义由 wire/ 定义); ga/5 起 INIT 带 8 字节单调时间戳, 响应方据此
+// 在碰曲线前丢弃重放的旧 INIT (见 InitReplayGuard). 取舍与线格式细节见
+// docs/DESIGN.md 的"握手帧随机定长 + 会话外层头"与"INIT 单调时间戳防重放"两节.
 namespace ga::crypto {
 
 inline constexpr std::uint8_t kHandshakeVersion = 5;
@@ -153,20 +131,11 @@ void wipe_key_schedule(KeySchedule* keys);
 bool derive_keys(const Psk& psk, std::span<const std::uint8_t> dh,
                  std::span<const std::uint8_t> th, KeySchedule* out);
 
-// 响应方对 INIT 重放的单向门.
-//
-// mac1 用的是静态 PSK, 所以被路径观察者原样录下的旧 INIT 永远是"合法"的:
-// 没有这道门时, 重放它就能让响应方每次重做 X25519 keygen + 4 次 HKDF, 回一个
-// 最大 255 B 的 RESP (对最小 128 B 的 INIT 约 2 倍放大), 并在稳态 rekey 里
-// 用旧代替换掉 staged; 首次握手 kWaitFinish 里还会重启进行中的合法握手.
-//
-// ga/5 起 INIT 体带发起方的单调时钟读数. 同一对端连线期间只接受严格大于
-// 已接受最大值的 INIT: 旧 INIT 一律静默丢弃 (Step::kReplay), 不碰曲线也不动
-// 状态. 完全相同的重传由 Handshake 先用缓存 RESP 应答, 不经过这里.
-//
-// 不做跨机比较, 也不要求两端时钟同步 — 只比同一发起方先后两帧的读数, 所以
-// 状态是 8 字节高水位加一个 armed 位, 没有任何需要淘汰的表. 作用域是一条连线
-// (serve_one_client 的一次生命周期): 新连接是新的门.
+// 响应方对 INIT 重放的单向门: ga/5 起 INIT 带发起方单调时钟读数, 同一连线
+// 期间只接受严格大于已见最大值的 INIT, 旧 INIT 静默丢弃 (Step::kReplay),
+// 不碰曲线也不动状态; 完全相同的重传由 Handshake 用缓存 RESP 应答.
+// 只比同一发起方先后两帧, 不要求时钟同步; 作用域是一条连线 (serve_one_client
+// 的生命周期). 完整理由见 docs/DESIGN.md 的"INIT 单调时间戳防重放"一节.
 class InitReplayGuard {
  public:
   // 首次接受任意值 (含 0, 兼容单测默认时间戳); 之后必须严格大于高水位.

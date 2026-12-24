@@ -13,20 +13,11 @@
 
 // 发送侧整形器: 有界优先级队列 + stream 令牌桶 (critical 不排队, 立即发).
 //
-// 为什么放在这里而不是 carrier/: carrier 是冻结层, 只管报文的收发. 拥塞控制,
-// 优先级与丢弃策略属于载荷层策略; 而且 fakeTCP 本身不重传也不减速, 不在上层
-// 限速就只能靠丢包替我们限速.
-//
-// 关键包的低延迟不能只靠 poll() 里的先后顺序: 一旦字节交给内核, 下游瓶颈的
-// FIFO 队列不认优先级, 排在它前面的 stream 字节会让 critical 既晚到又在队尾
-// 被 tail drop. 所以这里做三件事:
-//  1. 总速率永远留出余量: stream 只能花 rate * stream_share, 其余容量留给
-//     critical 与瓶颈队列;
-//  2. critical 与 stream 各用各的令牌桶: stream 有积压也花不掉 critical 的令牌,
-//     关键包到达即可发;
-//  3. stream 队列按"批"准入, 满了直接丢新批而不是从队头挤掉几片: FEC 块缺一片
-//     就整块作废, 挤掉半块只是白占带宽.
-// 代价是 stream 的吞吐与整体带宽利用率.
+// critical 低延迟不能只靠 poll() 的先后: 字节交给内核后下游 FIFO 不认优先级.
+// 所以 stream 只花 rate * stream_share, critical 有独立队列与令牌, stream
+// 按批准入 (缺一片整块作废, 不从队头挤). 代价是 stream 吞吐与整体利用率.
+// 完整推导与实测见 docs/DESIGN.md 的"发送侧整形: 给 critical 留出瓶颈队列"
+// 一节.
 namespace ga::wire {
 
 enum class SendClass : std::uint8_t {

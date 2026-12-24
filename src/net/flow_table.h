@@ -27,7 +27,8 @@ inline constexpr bool pinned_admissible(std::size_t pinned_count) {
 // 可写. TTL 是第二道: 一段时间没有上下行就丢掉这条流.
 //
 // 严格大于才算过期: 恰好等于 TTL 时多留一个采样周期, 比提前一秒杀掉正在用的
-// 流便宜. 两端各扫自己那张表, 判定规则必须一致 (见 docs/DESIGN.md 的流表一节).
+// 流便宜. 两端各扫自己那张表, 判定规则必须一致 (见 docs/DESIGN.md 的
+// "流表用 LRU 64, 不按时间过期"一节).
 inline bool flow_expired(std::int64_t now_ns, std::uint64_t last_ns,
                          std::int64_t ttl_ns) {
   return now_ns - static_cast<std::int64_t>(last_ns) > ttl_ns;

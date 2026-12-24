@@ -5,7 +5,8 @@
 # 1. systemd 的 ExecStopPost=(推荐) — 主进程退出后由 systemd 调用, 顺序确定,
 # SIGKILL / 崩溃 / 正常 stop 都会执行.
 # 2. 手工运维: `sudo /opt/ga/teardown.sh`.
-# 3. run.sh 里改成 wait + trap 时, 作为 trap 的处理函数 (见 README).
+# 3. run.sh 里改成 wait + trap 时, 作为 trap 的处理函数 (见 docs/DESIGN.md 的
+#    "停止时的清理: exec 会吞掉 trap"一节).
 #
 # 两条纪律:
 # * **幂等**: 本来就没有的链/表, 什么都不做, 也不报错.

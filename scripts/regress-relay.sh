@@ -9,13 +9,13 @@
 #
 # 1. a 1400-byte payload round-trips (up and down both move);
 # 2. a 1600-byte payload is dropped and counted as `trunc`, not forwarded
-# with its tail cut off (the PITFALLS 1.8 bug — its silent form showed up
-# at the far end as an AEAD failure, with `bad 0` and nothing else);
+# with its tail cut off (the silent-truncation bug, see docs/PITFALLS.md 的
+# "超长 datagram 被静默截断"一节 — its silent form showed up at the far end
+# as an AEAD failure, with `bad 0` and nothing else);
 # 3. neither end reports an authentication failure.
 #
-# Block mode is required on purpose: the client only prints its periodic panel
-# when the block layer is up (`if (tx != nullptr)`), so `--fec` is what makes
-# the counters observable at all.
+# `--fec` is kept on purpose so the block-mode panel (`[FEC]`) is covered too;
+# passthrough mode only prints the `[CABLE]` periodic line.
 #
 # bash scripts/regress-relay.sh
 #
@@ -107,7 +107,7 @@ dst = b'\x01' + socket.inet_aton('127.0.0.1') + struct.pack('!H', tgt)
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 # 3+7 bytes of SOCKS5 UDP request header, then the payload.
 # 900 与 1400 都在关键类 k=1 的片长以内 (900+16 / 1400+16 ≤ 1427),
-# 所以它们走 4 副本; 1600 超长, 必须被 trunc 挡掉.
+# 所以它们走 k=1 关键类 (最多 4 份); 1600 超长, 必须被 trunc 挡掉.
 for ch, n in (('A', 1400), ('B', 1600), ('C', 1400), ('D', 900)):
     s.sendto(b'\x00\x00\x00' + dst + ch.encode() * n, ('127.0.0.1', relay))
 PY

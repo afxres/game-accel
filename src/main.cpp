@@ -216,19 +216,6 @@ int cmd_udp_echo(int argc, char** argv) {
   return 0;
 }
 
-// ---------------------------------------------------------------------------
-// Phase 4: the record layer, on real UDP.
-//
-// 这是设计文档 §6 第一次整条跑起来的地方: PSK 握手 -> 会话密钥 -> AEAD 记录 ->
-// 线上字节. 还没有 SOCKS, 还没有 FEC, 还没有线缆切换 — 那三样分别坐在这个
-// 接缝的上方和下方, 而它们都不允许改变这个接缝.
-//
-// 端点刻意只做最少的事: 一个 UDP 套接字, 至多一个已建立会话, 至多一次进行中的
-// 握手. 把"进行中的握手"和"活着的会话"分成两份状态, 是这里最重要的一条:
-// 一个被重放的 INIT
-// 最多让我们多做一次曲线运算, 绝不可能拆掉一条已经在跑的隧道.
-// ---------------------------------------------------------------------------
-
 // 块的公共参数. 两端必须完全一致: k/m/类别每片都带, 对不上会在接收侧被当成
 // 参数自相矛盾而丢; shard_max 只在发送侧用, 但两端不一致会让一端的"合格片"
 // 在另一端超长.
@@ -273,18 +260,9 @@ ga::wire::FecParams fec_params_from_args(const TunnelArgs& args) {
   return p;
 }
 
-// 中继模式的尺寸默认值.
-//
-// 一片必须装得下"帧长 (2) + 信封 (1+addr+2) + datagram"; k=1 (关键类) 时更严:
-// 整块就是这一个帧, plain + 16 字节 tag 直接就是片体. 默认的 1200 是为探测包
-// 定的 (那才几十字节), 装不下 1000 字节以上的游戏/语音包 — 而那种包会走
-// LayeredSender 的"降级成流编码"路径, 能过, 但那一刻的延迟特征已经变了.
-// 中继默认抬到 1427: 片上线 1427+20 = 1447 < 1448(带 TS
-// 选项后的线缆单包上限). 关键类最大块 1400+16=1416 ≤ 1427, 所以 1400
-// 字节的载荷仍走 k=1 副本, 不会触发 LayeredSender 的降级.
-//
-// 不覆盖用户显式写的 --shard-max: 那会让"我明明写了 900"变成一句谎话.
-// 只在客户端生效: 服务端跟随协商结果, 它没有"自己的片长"这回事.
+// 中继模式的尺寸默认值: 抬到 1427 让 1400 字节的载荷仍走关键类 k=1 副本,
+// 不触发降级 (推导见 docs/DESIGN.md 的"片长上限 1427 是从线缆单包倒推的"一节).
+// 不覆盖用户显式写的 --shard-max; 只在客户端生效, 服务端跟随协商结果.
 void apply_relay_defaults(TunnelArgs* args) {
   const bool relay_path = args->relay || args->socks5_port != 0 ||
                           !args->udp_forwards.empty() ||
@@ -367,16 +345,9 @@ std::int64_t now_ns() {
 
 // ── 事件驱动的等待 ──────────────────────────────────────────────────────────
 //
-// 主循环以前靠一个固定的 recv 超时空转: 中继/代理模式压到 1ms, 块模式 3ms,
-// 直通 250ms. 压到 1ms 的理由是真的 — 中继回包和本地游戏包都在**别的**
-// socket 上, 只有从 recv 醒来才会被看见, 轮询粒度直接变成每个包的固定延迟
-// (见 docs/DESIGN.md\"轮询粒度就是固定延迟\"). 代价是空闲时每秒上千次唤醒,
-// 而那条链路上一个字节都没有 — 中继模式下承载会话的 worker 稳态就有几个
-// 百分点 CPU.
-//
-// 现在把"会被等的东西"都变成 fd 交给 poll, 超时取最近的一个死线. 语义不变:
-// 有事件立刻醒, 块死线, 反馈, 探活仍按各自的时刻醒. 空闲唤醒从 1000/s 掉到
-// 4/s 以下, 中继模式的实测 CPU 从几个百分点降到 jiffies 零增量.
+// 主循环把"会被等的东西"都变成 fd 交给 poll, 超时取最近的一个死线; 语义
+// 不变, 有事件立刻醒, 块死线/反馈/探活仍按各自的时刻醒. 背景与实测见
+// docs/DESIGN.md 的"主循环: 事件驱动, 不是轮询"一节.
 constexpr std::int64_t kNoDeadline = std::numeric_limits<std::int64_t>::max();
 
 // 一次最多睡多久. 有些状态不体现在 fd 和死线上 (worker 抢占标记), 250ms 的
@@ -391,8 +362,8 @@ void poll_add(std::vector<pollfd>* fds, int fd) {
 }
 
 // 绝对时刻 → poll 超时 (毫秒). **向上取整**: 截断会把"还剩 0.9ms"算成 0,
-// 而 0 超时的 poll 只是一次空转 — 该醒的那一刻白跑一趟 (PITFALLS 1.6 是
-// 同一个坑的另一个形态).
+// 而 0 超时的 poll 只是一次空转 — 该醒的那一刻白跑一趟 (见 docs/PITFALLS.md
+// 的"recv(1ms) 被截断成 0"一节, 是同一个坑的另一个形态).
 int wait_ms_until(std::int64_t deadline_ns, std::int64_t now) {
   if (deadline_ns == kNoDeadline) {
     return kMaxIdleWaitMs;
@@ -545,7 +516,7 @@ std::uint64_t delivered_of(std::uint64_t total, double loss) {
                                     0.5);
 }
 
-// 面板字段缩写 (日志全英文, 靠缩写压宽度; 对照表见 README\"日志字段\"):
+// 面板字段缩写 (日志全英文, 靠缩写压宽度; 对照表见 README.md 的"日志字段"一节):
 // rx 收包 dlv 交付 tx 发帧 bad 畸形 gso GRO 拆
 // loss 丢包 (pre-FEC) amp 倍率 red 冗余 blkmiss 对账失块 crit 关键
 // blk 出块 shard 片 fb 反馈 mchg 改 m rxblk 回向收到块 lost 丢块
@@ -1456,7 +1427,8 @@ ExitRelay::Flow* relay_flow(ExitRelay* r, std::uint32_t id,
 //
 // 代价会以"游戏卡一下"的形式出现: 静默超过 TTL 的流被删后, 下一个包重建的是
 // 一条新流 (新出口端口, 新源地址), 游戏服看到的是新连接. 所以 TTL 只能当清理,
-// 不能当安全边界 — 窗口内的包仍然可以被伪造 (见 docs/DESIGN.md 的流表一节).
+// 不能当安全边界 — 窗口内的包仍然可以被伪造 (见 docs/DESIGN.md 的
+// "流表用 LRU 64, 不按时间过期"一节).
 std::size_t expire_flows(ExitRelay* r, std::int64_t now_ns,
                          std::int64_t ttl_ns) {
   std::size_t dropped = 0;
@@ -1536,7 +1508,7 @@ bool relay_target(ExitRelay* r, const ga::proxy::Envelope& e, std::int64_t tns,
 // 它原先只存在于这个文件里, 测试够不着, 只能塞进 `ga selftest`.
 // 服务端等最终 ACK 的窗口. 2s 足够覆盖客户端收到 SYN|ACK 后立即回 ACK 的
 // 正常路径; 缩短占位时间, 降低伪造 SYN 占满 worker 池的成本 (公网仍建议在
-// 入向端口加 SYN 限速, 见 docs/OPERATIONS.md).
+// 入向端口加 SYN 限速, 见 README.md 的"防火墙"一节).
 constexpr int kServerTcpAckTimeoutMs = 2000;
 constexpr std::int64_t kPreAuthTimeoutMs = 5000;
 using ga::net::AcceptGate;
@@ -1546,7 +1518,8 @@ using ga::net::AcceptGate;
 //
 // 用枚举而不是 int<0: 隐式的 -1 约定没有任何编译器或测试能守住. 历史上
 // serve_one_client 把 open() 的失败按错误文案分成两类, 三种对端行为被判成
-// 致命错误, 一个 worker 的失败带走整池 (PITFALLS 第 5 节).
+// 致命错误, 一个 worker 的失败带走整池 (见 docs/PITFALLS.md
+// 的"致命性误判"一节).
 enum class ServeResult { kDone, kFatal };
 
 // 一个 worker 服务一个客户端, 结束后回池子里等下一个 SYN.
@@ -1592,7 +1565,8 @@ ServeResult serve_one_client(
   // kEnvBroken — socket/bind/BPF/权限/源地址: 重试没有意义, 整池退出.
   // 历史: 这里曾用 err.find("timed out waiting for SYN") 区分, 另外三种对端
   // 行为 (RST, 握手超时, 源地址) 因此被判成致命 — 客户端退出时内核回的 RST
-  // 落进握手窗口, 8 个 worker 全退, 整个服务端消失 (PITFALLS 第 5 节).
+  // 落进握手窗口, 8 个 worker 全退, 整个服务端消失 (见 docs/PITFALLS.md 的
+  // "致命性误判"一节).
   const auto opened = cable->open(ccfg, &err);
   if (opened != ga::net::OpenStatus::kOk) {
     if (opened == ga::net::OpenStatus::kEnvBroken) {
@@ -1905,7 +1879,7 @@ ServeResult serve_one_client(
       return rx != nullptr && rx->holds_session(s);
     });
     // 存活判定放循环顶部而不是 recv 超时分支: 即使对端持续灌未认证垃圾包让
-    // recv 每轮都返回 >0, 超时同样会生效. 未过 ga/1 认证前只等短握手窗口,
+    // recv 每轮都返回 >0, 超时同样会生效. 未通过握手认证前只等短握手窗口,
     // 防止真 TCP 扫描器 (curl 等) 空占 worker 槽一整分钟.
     const std::int64_t limit_ms =
         session ? static_cast<std::int64_t>(args.idle_ms)
@@ -2932,21 +2906,11 @@ int cmd_tunnel_client(int argc, char** argv) {
 
   // ── 本地 SOCKS5 代理 ──────────────────────────────────────────────────────
   //
-  // 两个 socket, 职责不同, 且不能合并:
-  // · TCP 监听: 只跑 SOCKS5 控制握手. 它是"游戏允许我用这条 UDP 关联"的
-  // 凭证, 对端关闭即撤销 — 所以它必须是一条真的, 会被关掉的连接,
-  // 而不是一次性的握手响应.
-  // · UDP: 收游戏的 datagram, 也把回复送回给游戏. 它的端口就是 BND.PORT,
-  // 游戏拿到之后往这儿发.
-  //
-  // 两者绑同一地址 (默认 127.0.0.1; 要让局域网设备用就设 0.0.0.0).
-  // BND 里回的必须是客户端真能到达的地址: 绑通配地址时由 Socks5Server 用控制
-  // 连接的本端地址替换 (见 socks5.cpp), 否则一部分实现会把 UDP 打到自己
-  // 那边的 0.0.0.0 — 关联成功, 包出不去, 且没有任何报错.
-  //
-  // 隧道本身仍然只有一条线缆, 一个会话: 多路复用发生在载荷的信封里, 不在
-  // 传输层. 这正是本阶段不必先给线缆层加五元组分流的原因 — 控制连接是本机
-  // TCP, 从不进隧道.
+  // TCP 监听只跑控制握手 (对端关闭即撤销关联), UDP socket 收游戏的 datagram
+  // 并把回复送回, 端口就是 BND.PORT. 两者绑同一地址; 绑通配时 BND 由
+  // Socks5Server 用控制连接本端地址回填 (见 socks5.cpp), 否则客户端会把
+  // UDP 打到 0.0.0.0 而静默不通. 控制连接是本机 TCP, 从不进隧道, 多路复用
+  // 只在载荷信封里.
   std::unique_ptr<ga::proxy::Socks5Server> socks5;
   std::unique_ptr<ga::proxy::TcpStreamManager> tcp_mgr;
   std::uint64_t tcp_unexpected = 0;
@@ -4653,22 +4617,9 @@ int cmd_tunnel_client(int argc, char** argv) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Phase 3a: raw-socket fakeTCP carrier -- send and receive only.
-//
-// No state machine yet, deliberately. The only question here is whether a
-// hand-built IPv4+TCP segment survives a raw socket and is accepted as valid
-// by a real TCP implementation. That question has to be answered first,
-// because the failure mode of a wrong header or a wrong checksum is silence:
-// the peer drops it and says nothing, which in the field is indistinguishable
-// from packet loss.
-//
-// The trick used below: send to a port where nothing listens. Linux validates
-// the TCP checksum *before* deciding there is no socket, so a well-formed
-// segment gets an RST back and a malformed one gets nothing at all. The RST is
-// therefore positive evidence that our construction is correct. It costs no
-// external traffic -- everything stays on 127.0.0.1.
-// ---------------------------------------------------------------------------
+// raw-socket fakeTCP 诊断 (raw-probe): 向没人监听的端口发一段手搓 IPv4+TCP,
+// 内核先验校验和再回 RST — 格式正确才回 RST, 错误则静默丢弃, 所以 RST 就是
+// 构造正确的正证据. 全程只走 127.0.0.1.
 
 std::string ip_str(uint32_t addr) {
   char buf[16];

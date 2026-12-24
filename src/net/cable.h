@@ -13,24 +13,14 @@
 
 namespace ga::net {
 
-// 线缆抽象: 把"发一帧 / 收一帧"从具体 socket 里剥出来.
+// 线缆抽象: 把"发一帧 / 收一帧"从具体 socket 里剥出来, 上层 (握手, 记录层,
+// 块层, FEEDBACK) 只看到同一形状的字节串. UDP 透传, 载荷上限 ~1500;
+// fakeTCP 是 raw socket + 最小 TCP 状态机, 载荷上限 1448.
+// 分层理由见 docs/DESIGN.md 的"分层与边界"一节.
 //
-// 为什么需要它: README 里写过一句设计意图 — "线缆迁移的全部实现就是换一个
-// socket 传同一块字节, 会话状态机一行都不动". 这句话只有在有一个共同的接口
-// 时才成立. UDP 和 fakeTCP 的差别都在这一层之下:
-//
-// UDP sendto/recvfrom, 每帧自带地址, 无握手, MTU 载荷上限 ~1500.
-// fakeTCP raw socket + 最小 TCP 状态机, 地址在三次握手时固定,
-// payload 走 PSH|ACK, MTU 载荷上限 1448(IP 20 + TCP 20 + TS 12).
-//
-// 上层 (crypto 握手, 记录层, 块层, FEEDBACK) 拿到的是同一形状的一串字节,
-// 既不知道自己跑在哪根线上, 也不需要为换线改一行.
-//
-// 两条线不是"双栈竞速": 每个客户端只有一个对端, 一个端口, 同一时刻只用一条.
-// 服务端接多客户端不是把状态机拆成 map, 而是每个 worker 各持一根线缆 (见
-// main.cpp 的 AcceptGate) — 这是 carrier/ 一行不用改的关键.
-// UDP 保留为 loopback 调试对照 (raw socket 在单机上会被内核 RST 掉, 见
-// README 的 netns 测试台), fakeTCP 是真线上跑的那条.
+// 两条线不是双栈竞速: 同一时刻只用一条. 服务端多客户端靠每个 worker 各持
+// 一根线缆 (见 main.cpp 的 AcceptGate). UDP 仅作 loopback 调试对照 (单机
+// 上 raw socket 会被内核 RST 掉, 见 docs/OPERATIONS.md 的"netns 测试台"一节).
 
 enum class CableKind { kUdp, kFakeTcp };
 
@@ -38,16 +28,10 @@ enum class CableKind { kUdp, kFakeTcp };
 inline constexpr std::int64_t kNoDeadlineNs =
     std::numeric_limits<std::int64_t>::max();
 
-// open() 的结果分类. 为什么不是一个 bool: 调用方必须能区分"这一轮没有对端"
-// 与"本地环境坏了"— 前者是空闲 worker 的常态 (回池子等下个 SYN), 后者
-// 重试没有意义 (整池退出). 这个分类只能由 cable 层给: 失败原因 (收到 RST,
-// 握手超时) 在它之下, 上层无从判断.
-//
-// 历史教训: 调用方曾用错误文案的字符串匹配来区分两者 (err.find("timed out
-// waiting for SYN")), 于是另外三种**对端行为**全被判成致命错误. 文案一改
-// 就静默失效, 客户端退出时内核回的 RST 恰好落进握手窗口, 一个 worker 的
-// 失败把八个 worker 一起带走 (PITFALLS 第 5 节). 枚举让这种误判在编译期
-// 就无处藏身.
+// open() 的结果分类: kNoPeer 是空闲 worker 的常态 (回池子等下一个 SYN),
+// kEnvBroken 是本地环境问题 (整池退出). 分类只能由 cable 层给; 历史教训是
+// 曾用错误文案字符串匹配, 一个 worker 的失败把整池带走 (见 docs/PITFALLS.md
+// 的"致命性误判"一节).
 enum class OpenStatus {
   kOk = 0,
   kNoPeer,     // 对端行为: 没等到 SYN / 握手超时 / 握手期间被 RST — 重试即可

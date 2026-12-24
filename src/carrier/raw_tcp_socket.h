@@ -12,41 +12,19 @@
 
 #include "carrier/tcp_header.h"
 
-// Raw-socket fakeTCP carrier.
+// Raw-socket fakeTCP carrier: record-layer bytes wrapped in a hand-built
+// IPv4+TCP header and sent through SOCK_RAW. Nothing above sees the IP header.
 //
-// This is the second cable: the same QUIC bytes, but wrapped in a hand-built
-// IPv4+TCP header and sent through SOCK_RAW instead of SOCK_DGRAM. Nothing
-// above this layer can tell the difference, because nothing above it ever sees
-// the IP header.
-//
-// Two hazards it exists to handle, both of which are silent when mishandled:
-//
-// 1. GRO. The kernel can merge several contiguous TCP segments into one IP
-// packet larger than the MTU. A raw socket sees the merged result with
-// only the first TCP header, so naive parsing makes the *next* packet's
-// sequence number look like a gap -- indistinguishable from loss.
-// GroReader splits the read back into logical segments.
-//
-// 2. Protocol noise. An unfiltered raw socket receives every TCP packet on
-// the machine. The BPF program attached in open() pins it to
-// "proto == 6 and port == ours" before a single packet reaches userspace,
-// which is both a correctness requirement and a politeness requirement
-// (an unfiltered raw socket is what a port scan looks like from outside).
-//
-// 3. Checksums that are not checksums yet. Locally generated TCP packets
-// reach a raw socket with the checksum field still holding a
-// CHECKSUM_PARTIAL placeholder, because the NIC (or, on loopback, the
-// software path) fills it in after the raw socket's copy is taken. On this
-// kernel `tx-checksum-ip-generic` is `[fixed]` for lo and cannot be turned
-// off. So the default raw diagnostic receive path never *rejects* on a bad
-// checksum -- it only reports ip_checksum_ok / tcp_checksum_ok. Integrity of
-// the tunnel itself is still the record layer's AEAD.
-//
-// `RawTcpConfig::verify_checksum` opts a socket into enforcement for
-// cross-host production traffic (FakeTcpCable): segments there are built by
-// the peer's own build_segment, so a bad checksum means corruption or a forged
-// segment and must not reach the state machine. Local loopback diagnostics
-// keep the default (false) because their placeholders would all be dropped.
+// Three hazards handled here (details in docs/DESIGN.md 的"fakeTCP 载体加固"
+// 与"分层与边界"两节):
+// 1. GRO: the kernel can merge contiguous TCP segments into one IP packet;
+//    GroReader splits them back into logical segments.
+// 2. Protocol noise: BPF pins the socket to "proto == 6 and port == ours"
+//    before any packet reaches userspace.
+// 3. CHECKSUM_PARTIAL: locally generated segments reach a raw socket with the
+//    checksum field still a placeholder, so diagnostics never reject on it.
+//    RawTcpConfig::verify_checksum opts FakeTcpCable into enforcement for
+//    cross-host traffic; integrity of the tunnel is still the record AEAD.
 
 namespace ga::carrier {
 

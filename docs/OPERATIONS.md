@@ -1,12 +1,35 @@
 # 运维: 构建, 测试台, 升级与回滚
 
-**通用构建/安装/防火墙**在根 `README.md` (`## 构建`, `## netns 测试台`, `## 部署`).
-本文只写跟跨机器部署绑定的东西: 跨机 ABI 构建, netns 台, 上真机的纪律, 升级与回滚, 现场命令.
-机器名与地址一律用代号 (定义见 `AGENTS.md` §4), 真实主机名与 IP 不入库; **不留两端现状快照**,
+**安装/防火墙**在根 `README.md` (`## 部署`); 构建, 测试台, 上真机的纪律, 升级回滚与多实例在本文.
+机器名与地址一律用代号 (定义见 `AGENTS.md` 的"脱敏"一节), 真实主机名与 IP 不入库; **不留两端现状快照**,
 端口, 路径, 版本以现场配置为准.
 出问题时先看 `PITFALLS.md`, 那里按症状索引.
 
-## 1. 跨机构建 (钉 ABI)
+## 1. 构建与测试
+
+### 1.1 本地开发构建
+
+```bash
+sudo apt-get install -y libssl-dev cmake ninja-build
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build
+./build/ga version
+ctest --test-dir build --output-on-failure
+```
+
+唯一的外部依赖是 OpenSSL ≥ 3.5, 而且只链接 `OpenSSL::Crypto` — **不需要 libssl**,
+因为整个项目里没有任何一行代码做证书验证.
+
+`ctest` 跑三条: `selftest` 是整机冒烟 (跑的是 `ga` 本体), `unit` 是 `tests/` 下的单测
+(vendored 的 doctest 单头, 只链接 `ga_core`, 不参与 `ga` 的链接), `cli_smoke` 从可执行
+文件这一层点一遍子命令 (含本机 UDP 回环). 需要 root 或 netns 的检查不在这三条里, 见
+`AGENTS.md` 的"提交前检查"一节.
+
+`ga watch` 的纯渲染逻辑在 `tools/watch_render.*`, `tests/test_watch_render.cpp` 直接构造
+`monitor::Snapshot` 覆盖布局与尺寸断点 (列/区块降级, 两位小数与小数点对齐, 多 worker,
+`--ascii`/`NO_COLOR`); 真实终端交互与缩放仍在 `scripts/regress-watch.sh` 的 pty 段.
+
+### 1.2 跨机构建 (钉 ABI)
 
 部署机与开发机的发行版, glibc, GCC, OpenSSL 版本各不相同.
 直接拿开发机编的二进制能跑是"恰好没用到新符号", 不是保证; 就地编译慢且环境不可控. 所以用容器钉 ABI:
@@ -25,28 +48,43 @@ ssh node-b 'sudo install -m755 /tmp/ga /opt/ga/bin/ga'
 产物需要的符号版本由容器镜像决定; 升级镜像或目标机发行版前先核对两端的 glibc/libstdc++/OpenSSL.
 
 发布是**动态链接** (在上面的 trixie 容器里构建, ABI 由容器钉住), 不是 `-static`. 二进制参数
-解析走 `inet_pton`, 但 `--peer` 也接受域名: 数字地址优先, 否则 `getaddrinfo`. 进程内还有
-出口中继的 SOCKS5 ATYP=3 (`resolve_domain`) 用同一个接口. 两者都依赖系统 NSS: 动态发布下
-可用, **如果以后改全静态构建, 必须先在程序自带 DNS 解析器**, 否则域名目标会在解析处失败,
-而 IP 目标正常 — 又是一次静默故障.
+解析走 `inet_pton`, 但 `--peer` 也接受域名 (数字地址优先, 否则 `getaddrinfo`); 出口中继的
+SOCKS5 ATYP=3 用同一个接口. 两者对系统 NSS 的依赖与改全静态构建的注意点见
+`docs/DESIGN.md` 的"域名在出口侧解析"一节.
 
 客户端的 `PEER` 可以写域名: `deploy/run.sh` 原样传给 `--peer`, 程序启动时解析一次, 之后
 **每次重连都重新解析** — 服务端换 IP 后不用重启客户端, 开机时 DNS 未就绪的失败由程序自己
 的退避重试吸收, 不再依赖 systemd 的 `Restart=` 拉起.
 
-日常开发构建与 `selftest` 基线见 `README.md` 的"构建"一节与 `AGENTS.md` 第 1 节.
+日常开发构建与 `selftest` 基线见本文"本地开发构建"一节与 `AGENTS.md` 的"提交前检查"一节.
 
 ## 2. 本地验证的唯一手段: netns 测试台
 
-`README.md` 的"netns 测试台"一节给了 `up / status / rstdrop / exec / down` 的完整命令.
-这里只记两条上机纪律:
+单机测试伪 TCP 有个绕不开的问题: 两端共用一个内核, 本地 TCP 栈会把对方的连接 RST 掉, 而 RST 在
+userspace 看到段之前就已经发出去了. `scripts/netns-lab.sh` 用两个 namespace + 一对 veth 把两端
+分到各自的内核里, 形态与真实部署 (客户端机器 ↔ VPS) 一致, 并且**完全不碰宿主网络**.
+
+```bash
+sudo scripts/netns-lab.sh up                 # ga-srv 10.99.0.1 / ga-cli 10.99.0.2
+sudo scripts/netns-lab.sh status
+sudo scripts/netns-lab.sh rstdrop both       # 在两个 ns 的 output 链丢掉 sport=4042 的 RST
+sudo scripts/netns-lab.sh exec srv -- ./build/ga tcp-accept --port 4042
+sudo scripts/netns-lab.sh exec cli -- ./build/ga tcp-connect --peer 10.99.0.1:4042
+sudo scripts/netns-lab.sh down               # 删 ns, veth/路由/表随之消失
+```
+
+`rstdrop` 的作用: 内核收到一个没人监听的 SYN (或一个不属于任何 socket 的 SYN-ACK) 会回 RST,
+把半连接直接删掉. 规则严格限定 `sport == 端口`, 否则会把命名空间里所有真实 TCP 流一起打断.
+
+上机纪律:
 
 - 每次 `up` 之后都要确认 `rstdrop` 两端都挂; 漏一端, 内核会删掉对方半连接.
 - netns 里没有 `tcpdump`, Python 探针直接在 namespace 里起 socket.
 
 **不用 root 的那一半**: `scripts/regress-relay.sh` 在 `127.0.0.1` 上用 `--cable udp` 跑完整链路
 (SOCKS5 → 隧道 → 出口中继 → 目标), 验三件事: in-MTU 载荷双向通, 超长载荷丢弃并计 `trunc`,
-两端无认证失败. 约 10 秒, 不碰 netns, 不需要权限 — 改中继/信封/记录层之后先跑它, 再上 netns.
+两端无认证失败. 约 10 秒, 不碰 netns, 不需要权限 — 改中继/信封/记录层之后先跑它, 再上 netns
+(脚本清单与断言见 `AGENTS.md` 的"提交前检查"一节).
 
 ## 3. 在共享 IP 的 VPS 上的纪律
 
@@ -56,18 +94,17 @@ ssh node-b 'sudo install -m755 /tmp/ga /opt/ga/bin/ga'
 1. **不扫端口.** fakeTCP 只发往配置里写死的端口. 让 raw socket 向未知端口发 SYN, 在 IDS 看来就是端口扫描.
 2. **不压测.** 单条连接, 速率 ≤2 Mbps, 包率 ≤1000pps. 要测吞吐就在 loopback 上测.
 3. **防火墙规则精确到源 / 目的 / 端口.** 无差别 `-j DROP` 会把自己的 SSH 一起断掉. 抑制内核 RST 是
-   **出向**规则 (写成 INPUT 就自断隧道, 症状见 `PITFALLS.md` 3.6); 规则语法见 `README.md` 的
+   **出向**规则 (写成 INPUT 就自断隧道, 症状见 `PITFALLS.md` 的"环境陷阱"一节); 规则语法见 `README.md` 的
    "防火墙"一节. 手工加的规则要配 `trap ... EXIT` 清理, 别指望下次登录还记得.
 4. **先在 loopback 跑通, 再上公网.** 任何新功能的第一轮测试都在 `127.0.0.1`.
-5. **不用 `--raw-mode icmp`.** ICMP 伪装最容易触发滥用检测, 收益也最低.
-6. **不对第三方目标做任何测试.** 只连自己那两台机器.
+5. **不对第三方目标做任何测试.** 只连自己那两台机器.
 
-`iptables` / `nft` 通常在 `/usr/sbin`, 而普通用户的 PATH 不含 (这个假阴性见 `PITFALLS.md` 2).
+`iptables` / `nft` 通常在 `/usr/sbin`, 而普通用户的 PATH 不含 (这个假阴性见 `PITFALLS.md` 的"工具给出的错结论"一节).
 上真机后同一条规则**两端都要配**, 缺一边就会被自己的内核删掉半连接; 两种后端的写法见
 `README.md` 的"防火墙"一节.
 
-真机上还应收窄源地址: nft 模板里加 `ip saddr <对端地址>`, iptables 规则里加 `-s <对端地址>`;
-无差别丢 RST 会影响宿主其它 TCP 流.
+真机上还应收窄源地址 (nft 模板里加 `ip saddr <对端地址>`, iptables 规则里加 `-s <对端地址>`,
+写法见 `README.md` 的"防火墙"一节); 无差别丢 RST 会影响宿主其它 TCP 流.
 
 ## 4. 升级与回滚
 
@@ -83,7 +120,7 @@ sha256sum /opt/ga/bin/ga     # 两端必须一致
 /opt/ga/bin/ga version       # commit 行应是同一修订 (含未提交改动的 -dirty 后缀)
 ```
 
-`ga version` 会输出编译进二进制的 git 提交 hash: 提交之后线上二进制报的仍是旧提交 (工作区有改动时带 `-dirty` 后缀), 所以每次提交后要考虑重新构建并重新部署三端, 别让线上停在旧提交上.
+`ga version` 会输出编译进二进制的 git 提交 hash: 提交之后线上二进制报的仍是旧提交 (工作区有改动时带 `-dirty` 后缀), 所以每次提交后要考虑重新构建并重新部署两端, 别让线上停在旧提交上.
 
 客户端有几个 profile 就重启几个 (`ga-client@<profile-a>`, `ga-client@<profile-b>`, ...); 二进制是共享的,
 所以升级必须让所有实例都重启, 否则一半新一半旧.
@@ -98,7 +135,7 @@ sudo cp /opt/ga/bin/ga "/opt/ga/bin/ga.pre-$(date +%Y%m%d-%H%M)"
 客户端的 conf 也一起留: `sudo cp /opt/ga/profiles/<profile>/ga.conf "/opt/ga/profiles/<profile>/ga.conf.pre-$(date +%Y%m%d-%H%M)"`.
 
 回滚同样是两端一起: `sudo cp /opt/ga/bin/ga.pre-<YYYYMMDD-HHMM> /opt/ga/bin/ga && sudo systemctl restart <unit>`.
-`4dd848a` (`mac1`) 回滚需注意: 那次改的是握手线格式, **不能只回滚一端**.
+跨握手线格式变更的回滚需注意 (例如加 `mac1` 的那次): **不能只回滚一端**.
 
 验收 (两端 `NRestarts=0` 且下列探针通过才算完):
 
@@ -117,7 +154,7 @@ sudo cp /opt/ga/bin/ga "/opt/ga/bin/ga.pre-$(date +%Y%m%d-%H%M)"
 # node-a (服务端)
 sudo systemctl status ga-server
 sudo journalctl -u ga-server -f            # 面板默认 10 秒一行 (--log-ms), 标签带 worker 号 [srvN]
-sudo systemctl restart ga-server           # 也是"清认领槽"的手段, 见 PITFALLS 3.7
+sudo systemctl restart ga-server           # 也是"清认领槽"的手段, 见 PITFALLS 的"环境陷阱"一节
 
 # node-b (客户端)
 sudo systemctl status ga-client@<profile>
@@ -131,12 +168,12 @@ sudo ga watch --once --socket /run/ga-server/monitor.sock  # 一次纯文本快�
 `ga` 组权限读取. 配置里写 `WATCH_SOCKET=off` 可关闭; 绑定失败只打
 `[monitor] disabled: ...` 并继续跑隧道.
 
-`README.md` 的"日志字段"一节是面板缩写对照表; `CABLE` 行的 `trunc` 非 0 说明有超过 1500 B 的
-datagram 被丢弃 (不是链路坏了, 是有人发了不该发的尺寸).
+`README.md` 的"日志字段"一节是面板缩写对照表; `CABLE` 行的 `trunc` 非 0 说明有超长包被丢弃
+(线缆/缓冲超过 1500 B, 或记录层明文超过 1400 B 即应用载荷 ≥1390 B), 不是链路坏了.
 
 ## 6. 部署前检查
 
-1. **端口被占**: `ss -lntup` 再定端口, 否则表现为"连上了但没流量".
+1. **端口被占**: 先 `ss -lntup` 再定端口, 否则表现为"连上了但没流量" (见 `PITFALLS.md` 的"环境陷阱"一节).
 2. **RST 抑制 / PSK / 启动限流**: 按 `README.md` 的"部署"一节逐项核对.
 
 ## 7. 多实例: 一台客户端挂多个服务端
@@ -155,8 +192,7 @@ datagram 被丢弃 (不是链路坏了, 是有人发了不该发的尺寸).
 ```bash
 sudo deploy/install.sh --profile lab /opt/ga client   # 建目录, 拷模板; 没有 psk 会 exit 1 (预期)
 sudo $EDITOR /opt/ga/profiles/lab/ga.conf
-scp <server>:/opt/ga/psk /tmp/ga-psk
-sudo install -m600 /tmp/ga-psk /opt/ga/profiles/lab/psk && rm -f /tmp/ga-psk
+# 把服务端 psk 拷到 /opt/ga/profiles/lab/psk (scp + install 两步见 README 的"部署"一节)
 sudo deploy/install.sh --profile lab /opt/ga client   # 有 psk 后再跑一次, 注册 ga-client@.service
 sudo systemctl enable --now ga-client@lab
 journalctl -u ga-client@lab -f
@@ -172,11 +208,10 @@ journalctl -u ga-client@lab -f
   `ga` 时, 后启动的会先 `nft delete table ip ga` / `iptables -F ga`, 把前一个的 RST 抑制规则
   一起删掉 — 症状是"另一个 profile 突然不通", 两边日志都干净.
 - **FEC 是客户端的策略, 服务端跟随握手**: 服务端没有 FEC 参数 (配置里留着 `FEC`/`FEC_K`/
-  `FEC_M`/`FB_MS`/`CRIT_GAP_MS`/`RELAY_CLASS` 会直接拒启), 块层是否建立、k 与 m 的上限、
-  片长与校验片间隔全部来自客户端.
+  `FEC_M`/`FB_MS`/`CRIT_GAP_MS`/`RELAY_CLASS` 会直接拒启), 块层是否建立, k 与 m 的上限,
+  片长与校验片间隔全部来自客户端 (理由见 `docs/DESIGN.md` 的"块参数由客户端在握手里定, 服务端只跟随"一节).
   所以同一台服务端可以同时服务开与关 FEC 的客户端. 但**二进制版本仍要两端一致**: 握手是
   ga/5, 旧端连不上新端.
 
-客户端只有模板单元一种形态: 单实例就是"只装一个 profile". `run.sh` 不带参数时读
-`/opt/ga/ga.conf`, 那条路径留给服务端和手工排查, 客户端单元始终带 `%i`.
-回归: `bash scripts/regress-multi.sh` (不需要 root).
+客户端只有模板单元一种形态 (`run.sh` 不带参数时读 `/opt/ga/ga.conf`, 那条路径留给服务端和
+手工排查, 客户端单元始终带 `%i`). 回归: `bash scripts/regress-multi.sh` (不需要 root).

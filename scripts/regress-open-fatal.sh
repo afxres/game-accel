@@ -1,5 +1,6 @@
 #!/bin/bash
-# 回归: 一个 worker 的 open() 失败不能把整个进程带走 (PITFALLS 第 5 节).
+# 回归: 一个 worker 的 open() 失败不能把整个进程带走 (见 docs/PITFALLS.md 的
+# "致命性误判"一节).
 #
 # 造景不需要第二个 namespace: 手工给服务端发 SYN, 本机内核发现没有对应
 # socket, 会回 RST. 这个 RST 落进服务端的握手窗口 — 正是客户端退出/重启

@@ -1,10 +1,11 @@
 #!/bin/bash
 # 回归: 伪造 RST 不能打掉已建立连接; 握手期的 RST 仍然致命.
 #
-# 背景见 ISSUES 的 P4 / PITFALLS 的 3.8: RST 在记录层 AEAD 之外, 不校验 seq,
-# 中间盒 (NAT 超时, 防火墙 idle 清理, IDS 误判) 都能伪造. 修复后已建立连接
-# 收到 RST 直接丢弃, 判活交给 last_rx_ns + idle; 握手期保留致命性, 因为那
-# 对应"端口被真 socket 占着 / RST 抑制规则没装".
+# 背景见 docs/DESIGN.md 的"fakeTCP 载体加固"一节与 docs/PITFALLS.md 的
+# "环境陷阱"一节: RST 在记录层 AEAD 之外, 不校验 seq, 中间盒 (NAT 超时,
+# 防火墙 idle 清理, IDS 误判) 都能伪造. 修复后已建立连接收到 RST 直接丢弃,
+# 判活交给 last_rx_ns + idle; 握手期保留致命性, 因为那对应"端口被真 socket
+# 占着 / RST 抑制规则没装".
 #
 # 造景用 netns-lab 的两个 namespace (**会先删掉已有的 lab**):
 # A. 握手期: 没有服务端, 客户端 open() 等 SYN-ACK 时伪造 RST →
@@ -226,7 +227,7 @@ done
 # 会话分给了不同 worker (面板前缀 [srv0]/[srv1] 是唯一能直接观察到的证据).
 #
 # 这正是 --cable udp 做不到的事 (内核只把 datagram 投给一个 socket, 所以那边
-# 强制 1 个 worker, 见 PITFALLS 1.11).
+# 强制 1 个 worker, 见 docs/PITFALLS.md 的"UDP 服务端多 worker"一节).
 ip netns exec "$NS_CLI" "$BIN" tunnel-client --peer "$IP_SRV:$PORT" \
   --local-port "$PORT2" --psk-file "$RUNDIR/psk" --idle-ms "$IDLE_MS" \
   --udp-forward "127.0.0.1:$FWD_PORT2=$IP_SRV:$ECHO_PORT" \

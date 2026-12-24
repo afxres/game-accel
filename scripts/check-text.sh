@@ -179,6 +179,7 @@ audit_lines() {
 shopt -s nullglob
 FILES=(
   *.md
+  docs/*.md
   CMakeLists.txt
   .clang-format .cmakefmt.yaml .editorconfig
   src/*.cpp src/*.h
@@ -201,15 +202,6 @@ for f in "${FILES[@]}"; do
     *.md) audit_md_lists "$f" "$TMP" ;;
   esac
 done
-
-# docs/ is outside the punctuation pass above, but its lists should still be
-# tight; run the layout check there too.
-shopt -s nullglob
-for f in docs/*.md; do
-  emit "$f" >"$TMP"
-  audit_md_lists "$f" "$TMP"
-done
-shopt -u nullglob
 
 # The built-in help is text the user sees too, and it is assembled at run time
 # from the option table, so the source scan above cannot see the seams.

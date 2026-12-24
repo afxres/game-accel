@@ -9,43 +9,18 @@
 
 // Minimal TCP state machine for the fakeTCP carrier.
 //
-// What this is: just enough of RFC 793 for a middlebox to see a plausible
-// connection -- a real three-way handshake carrying MSS and Window Scale, then
-// sequence numbers that advance monotonically in both directions for the whole
-// life of the tunnel.
+// Just enough RFC 793 for a middlebox: a three-way handshake with MSS/Window
+// Scale/Timestamps, then monotonically advancing seq/ack. No reassembly, no
+// receive window, no retransmission, no congestion control -- payload
+// delivery, reordering and dedup belong to FEC/records one layer up.
 //
-// What this deliberately is NOT: no reassembly, no receive window
-// enforcement, no congestion control, no timers beyond the ack delay. Those
-// exist one layer up (FEC + records); duplicating them here would mean two
-// reliable transports stacked on each other, which is exactly the shape that
-// produces TCP meltdown.
+// Two observer-only shapes live here: a high-water ack that skips holes, and
+// relabelling a fraction of new payloads with an old seq. Neither resends
+// bytes; delivery never looks at seq (see FakeTcpCable::recv). Rationale and
+// cost are in docs/DESIGN.md 的"分层与边界"一节.
 //
-// Two shapes exist purely for what a middlebox sees, not for reliability:
-//
-// - The receive side acknowledges a high-water mark, not a contiguous one.
-// A lost carrier segment is simply lost; waiting for a byte that will never
-// arrive would freeze the ack field for the rest of the connection while seq
-// keeps climbing -- a shape no real stack produces. Advancing rcv_nxt_ past a
-// hole costs nothing: payload delivery never looked at seq (see
-// FakeTcpCable::recv), and reordering/dedup belong to FEC.
-//
-// - The send side can relabel a fraction of *new* payloads with an old seq.
-// That is the visible "retransmission" a passive observer expects after loss,
-// at a ratio driven by the measured pre-FEC loss rate. No bytes are ever
-// resent, no seq space is rewound, and the receiver's high-water ack is
-// untouched -- the data plane cannot tell it happened.
-//
-// Consequences worth stating out loud:
-// - snd_nxt_ still advances on send, never on acknowledgement. The old seq is
-// only a label on one frame; the byte stream keeps moving forward.
-// - Because nothing here fills gaps, the ack skip is the price of keeping the
-// ack alive. Only an observer that captures both directions *and* reassembles
-// every byte can tell it did not see a retransmission.
-//
-// Everything here is pure: no sockets, no clock reads (time is passed in). The
-// failure modes it guards against -- a wrong wrap comparison, a handshake that
-// accepts a stale ACK -- have no runtime symptom, so the tests have to be able
-// to drive it deterministically.
+// Pure: no sockets, no clock reads (time is passed in). The failure modes it
+// guards against have no runtime symptom, so tests drive it deterministically.
 
 namespace ga::carrier {
 
@@ -123,8 +98,8 @@ class TcpMinState {
   // 0 = 没有待办定时器.
   //
   // 事件循环需要它才能算出准确的 poll 超时: 没有未确认字节时压根不该醒,
-  // 有的话必须睡到这一刻而不是某个固定粒度 — 固定 1ms 的粒度正是"空闲
-  // 也一千次/秒唤醒"的来源 (见 docs/DESIGN.md\"轮询粒度就是固定延迟\").
+  // 有的话必须睡到这一刻而不是某个固定粒度 (见 docs/DESIGN.md 的
+  // "主循环: 事件驱动, 不是轮询"一节).
   uint64_t next_timer_ns() const;
 
   // Serialises |pending_| (the segment the last step described).
@@ -166,18 +141,11 @@ class TcpMinState {
   // rcv_nxt_ 也不回 ACK, 所以不会把之后每一帧合法数据都变成 dup-ACK 源.
   uint64_t rx_out_of_window() const { return rx_out_of_window_; }
 
-  // Simulated retransmission.
-  //
-  // set_retx_rate() feeds the *measured* pre-FEC loss rate of our outbound
-  // stream (0..0.5). Every data frame then accrues
-  // |rate| * payload bytes of retransmission credit; once credit covers a
-  // frame, the next payload is emitted with the oldest unacknowledged seq
-  // instead of snd_nxt_ (which does not advance). The frame still carries new
-  // bytes -- nothing is resent and delivery is unaffected. Only the wire label
-  // makes it look like a retransmission, at a ratio close to |rate|.
-  //
-  // Rate 0 disables it (and drops any accrued credit): that is also what
-  // --no-retx does.
+  // Simulated retransmission (design: docs/DESIGN.md 的"分层与边界"一节).
+  // |rate| is the measured pre-FEC loss rate (0..0.5); each data frame accrues
+  // |rate| * payload bytes of credit, and once credit covers a frame the next
+  // payload is labelled with the oldest unacked seq instead of snd_nxt_.
+  // No bytes are resent; rate 0 (--no-retx) disables it and drops the credit.
   void set_retx_rate(double rate);
   uint64_t retx_frames() const { return retx_frames_; }
   uint64_t retx_bytes() const { return retx_bytes_; }

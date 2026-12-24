@@ -4,37 +4,18 @@ Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-
 
 | 文档 | 读它的时候 |
 |---|---|
-| 本文 | 想构建, 跑命令, 看面板, 部署 — 只有基础说明 |
+| 本文 | 想跑命令, 看面板, 部署 — 只有基础说明 |
 | [`docs/DESIGN.md`](docs/DESIGN.md) | 想改架构之前: 硬约束, 分层边界, 每个取舍的代价, 实测数字与被否决的方案 |
-| [`docs/OPERATIONS.md`](docs/OPERATIONS.md) | 跨机构建, netns 台, 上真机的纪律, 升级回滚, 多实例 |
+| [`docs/OPERATIONS.md`](docs/OPERATIONS.md) | 想构建或测试: 本地构建, 跨机 ABI 构建, netns 台, 上真机的纪律, 升级回滚, 多实例 |
 | [`docs/PITFALLS.md`](docs/PITFALLS.md) | 遇到"不通 / 没日志 / 结论反常", 按症状索引 |
 | [`docs/ISSUES.md`](docs/ISSUES.md) | 想知道下一步该改什么 |
+| [`AGENTS.md`](AGENTS.md) | 在本仓库动东西之前: 体检脚本, 代码与文档纪律, 脱敏, 提交 |
 
 文中 **node-a / node-b** 是两台部署机的代号 (公网服务端 / 内网客户端), **所有地址都是文档保留段
 (`192.0.2.x`, `203.0.113.x`) 或测试网段 (netns 台的 `10.99.0.x`)**, 不是真实环境. 命名与跳板
-规矩见 `AGENTS.md` §4.
+规矩见 `AGENTS.md` 的"脱敏"一节.
 
-## 构建
-
-```bash
-sudo apt-get install -y libssl-dev cmake ninja-build
-cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
-cmake --build build
-./build/ga version
-ctest --test-dir build --output-on-failure
-```
-
-唯一的外部依赖是 OpenSSL ≥ 3.5, 而且只链接 `OpenSSL::Crypto` — **不需要 libssl**,
-因为整个项目里没有任何一行代码做证书验证.
-
-`ctest` 跑三条: `selftest` 是整机冒烟 (跑的是 `ga` 本体), `unit` 是 `tests/` 下的单测
-(vendored 的 doctest 单头, 只链接 `ga_core`, 不参与 `ga` 的链接), `cli_smoke` 从可执行
-文件这一层点一遍子命令 (含本机 UDP 回环). 需要 root 或 netns 的检查不在这三条里, 见
-`AGENTS.md` §1 与 `docs/OPERATIONS.md`.
-
-`ga watch` 的纯渲染逻辑在 `tools/watch_render.*`, `tests/test_watch_render.cpp` 直接构造
-`monitor::Snapshot` 覆盖布局与尺寸断点 (列/区块降级, 两位小数与小数点对齐, 多 worker,
-`--ascii`/`NO_COLOR`); 真实终端交互与缩放仍在 `scripts/regress-watch.sh` 的 pty 段.
+构建与测试 (依赖, `ctest` 三条, `ga watch` 渲染单测) 见 `docs/OPERATIONS.md` 的"构建与测试"一节.
 
 ## 命令
 
@@ -64,15 +45,23 @@ ctest --test-dir build --output-on-failure
 | `ga fec-sim --feedback [--m0 n] [--fb-ms n] [--one-way-ms n] [--line-kbps n] [--interleave d]` | | 闭环: 反馈真的走一遍线缆, 控制器自己找 m |
 | `ga fec-sim --layered [--k n] [--m m] [--loss p] [--crit-hz n] [--seconds n]` | | 分层: 关键包 4 副本 + 连续流块编码, 同一条坏线上比出各自的丢失率与开销 |
 
+上表是常用参数; 完整选项 (含 `--shard-max`, `--interleave`, `--fb-ms`, `--relay-class`, `--no-retx`,
+`--idle-ms`, `--psk-hex`, `--log-ms`, `--stats-ms`) 以 `ga --help` 为准, 解析与帮助由同一张参数表生成.
+
 `raw-*` / `tcp-*` 需要 `CAP_NET_RAW`: root, 或 `sudo setcap cap_net_raw+ep ./build/ga`.
-`tunnel-*` 默认线缆是 fakeTCP, 同样需要 `CAP_NET_RAW` (并要在两端抑制内核 RST, 见 netns 测试台);
-`--cable udp` 则零特权, 只用于 loopback 对照与调试.
+`tunnel-*` 默认线缆是 fakeTCP, 同样需要 `CAP_NET_RAW` (并要在两端抑制内核 RST, 见
+`docs/OPERATIONS.md` 的"netns 测试台"一节); `--cable udp` 则零特权, 只用于 loopback 对照与调试.
 
 ## 日志字段
 
 所有终端输出 (运行时日志, 离线工具, `selftest`, `--help`) 全英文 + 缩写: 面板要在一行里放下,
 中文双宽字符反而更难对齐. README 是这些缩写的唯一出处; 运行时面板按下面分组, 离线工具与
 自检的缩写单列在最后一节.
+
+按输出行查: `[CABLE]` → 线缆, `[FEC]` → 块层, `[link]` → 共享预算,
+`[socks5]` / `[forward]` / `[tcp-forward]` → 本地入口, `[tcp]` → TCP 代理,
+离线工具与 `selftest` → 最后一节. `bad` / `trunc` / `dlv` 等共享字段在各行含义相同,
+在对应小节各有一行说明.
 
 所有打印出来的速率字段统一自动选单位: 小于 1 Mbps 写 `Kbps`, 否则写 `Mbps` (1 Mbps =
 1000 Kbps), 两种单位都保留两位小数, 方便终端里逐行对齐小数点. 覆盖 `up`/`down`, `[FEC]` 的
@@ -274,7 +263,7 @@ ga watch --refresh-ms 1000             # 刷新周期 100..5000, 默认 500
   开销不计入协议字节, 各项之和可能略低于 100%). 终端过窄时先收起右列, 只留四行主列的
   `TRAFFIC`, 再窄则整体退化为单栏. `LINK BUDGET` 固定 24 列纯文字, 三行 `probe R`, 
   `UDP cap` (70%), `TCP bud` (0.9R 扣 UDP 用量/丢包折扣), 数值与百分比之间不留大段空白.
-- **`CHART`**: 当前指标的最近 120 个采样 (默认约 60 秒), 带纵轴刻度 / 网格与 `-Ns`/`now` 标尺,
+- **`CHART`**: 当前指标的最近 120 个采样 (默认 `--stats-ms 2000` 约 4 分钟, `--stats-ms 500` 时约 60 秒), 带纵轴刻度 / 网格与 `-Ns`/`now` 标尺,
   标题右侧显示 `min/avg/max/now`. 第一个指标 `link + TX/RX` 同时画两条序列: 黄色横线是探测
   速率 R (上限), 柱体取该采样 `TX`/`RX` 中较大的方向 (TX 色与 `FOCUS` 一致, RX 同色), 右侧
   报 `R` 当前值与吞吐峰值/当前值及方向; 其余指标仍为单序列. 终端宽度 >=160 列且高度
@@ -299,24 +288,6 @@ ga watch --refresh-ms 1000             # 刷新周期 100..5000, 默认 500
 监控 socket 绑定失败时进程只打一行 `[monitor] disabled: ...` 并继续跑隧道, 不拖垮数据面;
 `ga watch --once` 遇到连不上或构建 hash 不一致会明确报错并非 0 退出. 协议是同版本内部
 格式 (`GAW1` + build hash 校验), 不承诺跨版本兼容.
-
-## netns 测试台
-
-单机测试伪 TCP 有个绕不开的问题: 两端共用一个内核, 本地 TCP 栈会把对方的连接 RST 掉, 而 RST 在
-userspace 看到段之前就已经发出去了. `scripts/netns-lab.sh` 用两个 namespace + 一对 veth 把两端
-分到各自的内核里, 形态与真实部署 (客户端机器 ↔ VPS) 一致, 并且**完全不碰宿主网络**.
-
-```bash
-sudo scripts/netns-lab.sh up                 # ga-srv 10.99.0.1 / ga-cli 10.99.0.2
-sudo scripts/netns-lab.sh status
-sudo scripts/netns-lab.sh rstdrop both       # 在两个 ns 的 output 链丢掉 sport=4042 的 RST
-sudo scripts/netns-lab.sh exec srv -- ./build/ga tcp-accept --port 4042
-sudo scripts/netns-lab.sh exec cli -- ./build/ga tcp-connect --peer 10.99.0.1:4042
-sudo scripts/netns-lab.sh down               # 删 ns, veth/路由/表随之消失
-```
-
-`rstdrop` 的作用: 内核收到一个没人监听的 SYN (或一个不属于任何 socket 的 SYN-ACK) 会回 RST,
-把半连接直接删掉. 规则严格限定 `sport == 端口`, 否则会把命名空间里所有真实 TCP 流一起打断.
 
 ## 部署: 一个目录装完 (`deploy/`)
 
@@ -351,33 +322,18 @@ sudo install -m600 /tmp/ga-psk /opt/ga/profiles/<name>/psk && rm -f /tmp/ga-psk
 sudo deploy/install.sh --profile <name> /opt/ga client   # 再跑一次, 这次会保留拷进来的 psk
 ```
 
-三个刻意的设计:
-
-1. **配置不进二进制, 也不 `source`.** `run.sh` 只做 `KEY=VALUE` 字面解析, 值里出现空格或
-   `#` 之外的意外字符就报错退出. 给 conf 加一行不该等于给代码执行权 — 这是部署脚本最常见的
-   越权来源. 反过来, 为部署在 C++ 里加一个 `--config` 解析器, 等于为了配置文件去改一个已经
-   验证过的网络程序, 收益不抵风险.
-2. **dry-run 在装 nft 之前返回.** `GA_DRY_RUN=1 /opt/ga/run.sh` 只打印将要执行的命令行,
-   不需要 root, 没有副作用. 核对命令行是部署脚本最高频的动作, 让它因为"当前不是 root"失败
-   是设计错误 — 这个 bug 第一版就写出来了, `install.sh` 结尾的核对提示当场炸掉.
-3. **重装不覆盖 `ga.conf` 与 `psk`.** 换掉 psk 会一次性踢掉所有在线客户端, 而"只想升级二进制"
-   绝不该有这个副作用. 要轮换就显式删文件再装.
+配置不进二进制, 也不 `source`; `GA_DRY_RUN=1 /opt/ga/run.sh` 只打印将要执行的命令行,
+不需要 root; 重装不覆盖 `ga.conf` 与 `psk` (要轮换就显式删文件再装). 这几条取舍与防火墙
+后端的形态见 `docs/DESIGN.md` 的"部署脚本与防火墙"一节.
 
 ### 防火墙: nft 与 iptables 两种后端
-
-同一份部署要能落到两种后端上.
 
 `FW_BACKEND=auto|nft|iptables|none`, 默认 `auto`: **有 nft 就用 nft, 否则用 iptables**.
 没有 `nft` 命令的机器退回 iptables.
 
-两种后端的形态不一样, 这是刻意的:
-
 - **nft** 走 `nftables.conf` 模板 (`__TABLE__` / `__PORT__` 由 `run.sh` 用 `sed` 注入后
-  `nft -f -`), 逻辑是"先 delete table 再建", 天然幂等.
-- **iptables** 不用 `iptables-restore`. 它做的是**整表替换**, 会把宿主已有规则一起清掉 —
-  在 VPS 上那等于自断 SSH. 改成独立链: `-nL` 探测 → `-N` 建链 (不存在才建)→ `-F` 清空
-  → `-A` 加规则 → `-C OUTPUT -j <chain>` 检查跳转 (已挂就不再挂). 重复执行多少次,
-  OUTPUT 上都只有一条跳转, 宿主其它规则一条不碰. `-C` 需要 iptables ≥ 1.4.11.
+  `nft -f -`).
+- **iptables** 走独立链 (不用 `iptables-restore`, 不会清掉宿主已有规则).
 - 规则本身两端一样: `-p tcp --sport <port> --tcp-flags RST RST -j DROP`, 丢的是**本机发出的**
   RST, 不是入包.
 
@@ -403,82 +359,23 @@ table ip ga_syn_limit {
 
 `FW_NAME` 在 nft 下是表名, 在 iptables 下是链名, 默认服务端 `ga`, 客户端按 profile 生成
 `ga_<name>`, 同机部署不会互相覆盖. 想收窄匹配范围可在模板里加 `ip saddr <对端>` — 无差别丢 RST 会
-影响宿主其它 TCP 流的半连接清理 (细节见 `docs/OPERATIONS.md` 第 3 节).
+影响宿主其它 TCP 流的半连接清理 (细节见 `docs/OPERATIONS.md` 的"在共享 IP 的 VPS 上的纪律"一节).
 
 旧的 `NFT_ENABLE` / `NFT_TABLE` 仍被读取 (`FW_*` 未设置时回退), 所以上一版 conf 不用改
-就能跑.
-
-**验证边界说清楚**: nft 路径在 netns 里真跑过 (30/30 回显, 上 30 下 30, RTT avg 0.94ms).
-iptables 路径在本机**没有实测** — 开发机只有 nft, 装个 iptables-nft 也只测到翻译层,
-不代表纯 legacy 机器上的行为. 所以 iptables 侧只验证到"命令序列与幂等逻辑": 用记录型
-shim 跑两遍, 确认第一次 `-N` 建链, 第二次不再建, OUTPUT 只挂一条跳转; `FW_ENABLE=0`
-零调用; 非法 `FW_BACKEND` exit 2. 在只有 iptables 的机器上启用前先跑一遍:
-
-```
-sudo iptables -nL GA_RST                    # 规则在不在
-sudo iptables -C OUTPUT -j GA_RST && echo hooked
-sudo iptables -V                            # legacy 还是 nf_tables
-```
+就能跑. iptables 侧只在记录型 shim 上验过命令序列与幂等逻辑, 真机启用前先核对规则
+(验证边界与核对命令见 `docs/DESIGN.md` 的"部署脚本与防火墙"一节).
 
 非 root 路径有两条: `FW_ENABLE=0` + 预先用 firewall 模板装好规则; 或
 `setcap cap_net_raw,cap_net_admin+ep /opt/ga/bin/ga`. systemd 单元用
 `AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN`, 不必以 root 跑守护进程.
 
-### 停止时的清理: `exec` 会吞掉 trap
-
-`run.sh` 结尾是 `exec bin/ga`, 主 PID 因此就是 ga 本身: 信号直达, 退出码真实, 中间没有
-shell 层. 代价是 **exec 之后 shell 的 trap 不会被触发**. 实测三种写法 (被 SIGTERM 停掉):
-
-| 写法 | 清理是否执行 |
-|---|---|
-| `trap cleanup EXIT` + `exec ga` | **不执行** (shell 已被替换) |
-| `trap cleanup EXIT` + `ga &` + `wait` | 执行 (bash 收到 SIGTERM 时会跑 EXIT trap) |
-| 显式 `trap 'exit 0' TERM` + `wait` | 执行 |
-
-所以"让 systemctl 指向一个带 trap EXIT 清理的脚本"技术上可行, 前提是**去掉 exec**,
-并且还要自己补上三件 systemd 已经做好, 而 shell 得手写的事:
-
-1. **退出码透传**: `wait $PID; exit $?`. 少了这行服务永远报 0, `Restart=on-failure` 失效.
-2. **清理不能出错**: `set -e` 下任何一条删规则失败都会让 stop 变成 failed. 必须像
-   `teardown.sh` 那样把 die 改写成 exit 0 — 停机路径的职责是"尽量撤干净", 不是"报告问题".
-3. **信号竞态**: `KillMode=control-group` 下 systemd 把 SIGTERM 同时发给 shell 和 ga,
-   shell 开始清理时 ga 可能还没退完.
-
-这三件做对之后, 你还是多了一层 shell 挡在 systemd 和 ga 之间. 而 systemd 本来就留了专门的
-钩子, 所以这里用它:
-
-```ini
-ExecStart=/opt/ga/run.sh
-ExecStopPost=/opt/ga/teardown.sh
-```
-
-`ExecStopPost` 在主进程**以任何方式**退出后执行 — 正常 stop, 崩溃, SIGKILL, `Restart=`
-触发的重启都算 — 顺序由 systemd 保证, 不依赖父子进程的信号竞态. `teardown.sh` 读同一份
-`ga.conf`, 幂等, 永不返回非 0.
-
-临时实验要"跑完就撤", 用 `timeout` 包一层效果一样, 不必为此改部署方式:
-
-```
-sudo timeout 60 /opt/ga/run.sh ; sudo /opt/ga/teardown.sh
-```
-
 ### 两端各有一个 systemd 单元
 
 `deploy/ga-server.service` 与 `deploy/ga-client@.service` 骨架相同 (`User=ga`, ambient
-capabilities, `ExecStart=run.sh` + `ExecStopPost=teardown.sh`), 差别只有三处, 都有理由:
-
-| 项 | 服务端 | 客户端 (模板) | 为什么不同 |
-|---|---|---|---|
-| `StartLimitIntervalSec` | 默认 (10 秒内 5 次) | **0, 关闭** | 见下 |
-| `AmbientCapabilities` | NET_RAW + NET_ADMIN | 另加 **NET_BIND_SERVICE** | 见下 |
-| 恢复节奏 | `RestartSec=2` | `RestartSec=2` | 两者都短: SOCKS5 没监听的那一下, 游戏就连不上 |
-
-两处差异的理由: 客户端最常见的失败是"服务端还没起来", 那是暂时的; systemd 默认 10 秒内失败
-5 次就把 unit 锁成 `failed` 且不再重试, 服务端回来了客户端却永远不回来, 所以客户端关掉限流.
-低端口能力是因为示例配置写 `SOCKS5=1080`, 非 root 绑不上, 报错读起来像端口被占用.
-
-客户端只有**模板单元**一种形态: `ga-client@<profile>` 通过 `%i` 决定读哪份配置, 单实例就是
-"只有一个 profile" 的退化情况, 不再有第二套单元文件.
+capabilities, `ExecStart=run.sh` + `ExecStopPost=teardown.sh`). 客户端只有**模板单元**一种形态:
+`ga-client@<profile>` 通过 `%i` 决定读哪份配置, 单实例就是"只有一个 profile"的退化情况,
+不再有第二套单元文件. 两处差异 (客户端关闭启动限流, 多一个 `NET_BIND_SERVICE`) 与
+`ExecStopPost` 的理由见 `docs/DESIGN.md` 的"部署脚本与防火墙"一节.
 
 装完先用 `ga socks-probe` 跑一遍 (两端都不需要额外部署).
 
@@ -489,12 +386,16 @@ src/main.cpp                 子命令入口 (version / selftest / keygen / tunn
 src/net/udp_socket.*         非阻塞 UDP 封装 (喂字节/吐字节, 不带协议状态)
 src/net/tcp_listener.*       非阻塞 TCP 监听/accept 封装 (只持 fd, 供 --tcp-forward 用)
 src/net/forward_spec.h       静态 UDP/TCP 端口映射 spec 解析 (同一语法)
+src/net/flow_table.h         流表的准入/淘汰策略 (静态流上限, 空闲超时判定; 纯策略, 可单测)
+src/net/accept_gate.*        多客户端接入闸门: 按对端认领槽位, 同源 IP 限制未认证并发, 静默槽抢占
+src/net/probe_gate.h         rekey 探针的固定窗口配额门 (50ms 窗口内最多 8 次)
 src/net/cable.*              线缆抽象: UdpCable (透传)/ FakeTcpCable (握手封装在 open 内, 收侧自行交付)
 src/metrics/loss_monitor.*   观测层: 四个丢包率, 游程聚集度, 倍率控制环 (不依赖网络对象)
 src/crypto/keys.*            EVP 原语封装: HKDF-SHA256, ChaCha20-Poly1305, X25519, PSK 编解码
 src/crypto/record.*          外层头 seed|masked, 帧格式, nonce 推导, 8192 位重放窗口 (先查后提交)
 src/crypto/handshake.*       三帧随机定长握手 (128–255 B), 转录哈希, 四把密钥的派生
 src/crypto/session.*         握手状态机 + 记录层 (外层头 unwrap, seal/open, 填充帧, 块模式, 统计)
+src/crypto/session_set.*     多代会话集 (cur/staged/retired), rekey 提升判据与按代试解
 src/fec/gf256.*              GF(2^8) 表, Cauchy 行, 求逆 (纯数学, 无任何依赖)
 src/fec/block_codec.*        系统化 (k,m) RS: 编码 / 从任意 k 片重组
 src/fec/shard.h              片头 11 字节 (内层校验, 线上被外层掩码覆盖), 块级 AAD, 块号→nonce
@@ -502,6 +403,8 @@ src/wire/block_link.*        攒块 → 加密 → 切片 → 校验 → 交织 
                              分层 (`LayeredSender`: 关键流副本 / 连续流块编码, 共用一条块号序列)
 src/wire/feedback.*          接收侧观测回传 (44 字节累计计数器, 含分类交付数), 发送侧据差值定倍率
 src/wire/send_pacer.*        发送侧整形: 有界优先级队列 + stream 令牌桶 (critical 直发) + RTT 退让
+src/wire/link_budget.*       路径共享预算: 探测速率, UDP/TCP 分配与丢包折扣, `[link]` 快照同源
+src/wire/rate_probe.*        速率探测环: 积压且 RTT 干净才抬速, 越线暂停/退让/冷却
 src/wire/fec_negotiation.*   会话选项: 客户端的 FEC 请求 / 服务端的校验与夹住 / 定长编解码
 src/tools/fec_tools.*        FEC 自检 + `ga fec-sim` 离线验证台
 src/tools/cli.*              隧道两端的参数表: 解析、角色过滤 (client/server) 与 `--help` 同源
@@ -509,15 +412,16 @@ src/tools/format.h           速率文本自动单位 (Kbps/Mbps) 与累计流�
 src/monitor/monitor.*        本地监控快照结构, GAW1 线格式与编解码 (同版本)
 src/monitor/hub.*            进程内槽位快照 hub + 只读 Unix socket 推送线程
 src/tools/watch.*            `ga watch` 客户端: 自动发现, 仪表盘 TUI (overview/focus/chart/detail) 与 --once
+src/tools/watch_render.*     面板纯渲染 (布局/尺寸断点/ASCII/颜色), 单测直接构造快照覆盖
 src/proxy/socks5.*           SOCKS5 控制状态机 (UDP ASSOCIATE + CONNECT 移交) + 隧道载荷信封
 src/proxy/tcp_protocol.*     TCP 流代理帧编解码与收发窗口/乱序/FIN 纯状态机
 src/proxy/tcp_stream.*       TCP 流表: SOCKS CONNECT / 静态 TCP 映射 / 出口目标桥接, 流上限/空闲回收/令牌桶
 src/carrier/tcp_header.*     fakeTCP 的 IPv4+TCP 头构造/解析, seq 回绕算术, ISN, 窗口缩放, SYN 选项
 src/carrier/tcp_state.*      最小 TCP 状态机 (三次握手 + seq/ack 推进; 无重传, 无流控)
 src/carrier/raw_tcp_socket.* raw socket + BPF 过滤 + GRO 拆包
-scripts/netns-lab.sh         双 namespace 测试台 (用法见上文)
+scripts/netns-lab.sh         双 namespace 测试台 (用法见 docs/OPERATIONS.md)
 scripts/                     其余为开发脚本: 提交前体检 (check-*.sh)、回归 (regress-*.sh) 与老发行版构建 (build-trixie.sh)
-                             体检与回归的选跑/断言/root 要求见 AGENTS.md §1 与各脚本头部; 构建用法见 docs/OPERATIONS.md
+                             体检与回归的选跑/断言/root 要求见 AGENTS.md 的"提交前检查"一节与各脚本头部; 构建用法见 docs/OPERATIONS.md
 deploy/install.sh            自包含安装: 二进制/配置/PSK/服务单元 (不覆盖已有配置与密钥; --profile 装多实例之一)
 deploy/run.sh                读 ga.conf → 装 RST 抑制规则 (nft / iptables) → exec bin/ga; GA_DRY_RUN=1 只打印命令行; 带 profile 时锚到 profiles/<name>/
 deploy/nftables.conf         nft 后端的 RST 抑制模板 (__TABLE__ / __PORT__ 由 run.sh 注入)
@@ -529,4 +433,4 @@ docs/                        见文首"文档"表, 各文件用途不在这里�
 ```
 
 每个目录为什么这样切分 (`metrics` 不持有 socket, `crypto` 只认不透明字节块, `tcp_state`
-不做重传) 见 `docs/DESIGN.md` 第 1, 2 节.
+不做重传) 见 `docs/DESIGN.md` 的"分层与边界"与"传输层"两节.

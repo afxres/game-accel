@@ -606,17 +606,11 @@ class FakeTcpCable final : public Cable {
         continue;
       }
 
-      // 关键: **先拷 payload, 再喂状态机**. TcpMinState::on_inbound 只对推进
-      // 高水位的段更新 rcv_nxt_, 重复段与旧标签帧一律不交付 (对真 TCP 是对的:
-      // 它要重排), 但本项目明确不做重排 — README 的"三个坑, 全都是静默失败"
-      // 一节写的也是"丢一个段就是丢了, 由 FEC 决定". 块模式每秒几百片, veth
-      // 上乱序是常态; 一片迟到就会让 rcv_nxt_ 卡住, 后续所有片被判 gap
-      // 全吞, 表现为链路在 1.5s 后停摆, 连 PING
-      // 都收不到. 所以这里按本项目的语义自己交付:
-      // · on_inbound 照常调用, 只为推进状态机与发 ACK;
-      // · payload 由 Cable 层直接交给上层, 重排与去重都由 FEC 负责.
-      // TCP 的 seq 在这里正好是天然的帧号 (emit_data 每次按 payload
-      // 长度推进), 不需要再加一层序号头, 零额外开销.
+      // 关键: **先拷 payload, 再喂状态机**. on_inbound 只对推进高水位的段
+      // 交付, 但本项目不做重排 (见 docs/PITFALLS.md 的"TcpMinState::on_inbound
+      // 会吞掉乱序段的 payload"一节): 一片迟到会让 rcv_nxt_ 卡住, 后续所有
+      // 片被判 gap 全吞. 所以状态机照常调用只为推进 ACK, payload 由 Cable 层
+      // 直接交给上层, 重排与去重归 FEC; seq 正好是天然的帧号, 零额外开销.
       const bool has_payload =
           !seg.payload.empty() && seg.payload.size() <= kMtuPayload;
       const uint32_t seg_seq = seg.seq;

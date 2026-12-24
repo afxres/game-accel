@@ -105,8 +105,8 @@ class LossMonitor {
  public:
   struct Config {
     double target_fail = 0.01;   // 目标块失效率
-    double max_overhead = 0.50;  // 冗余上限 (§4.6 护栏 1)
-    double pause_loss = 0.25;    // 停码阈值 (§4.6 护栏 2)
+    double max_overhead = 0.50;  // 冗余上限
+    double pause_loss = 0.25;    // 停码阈值
     std::int64_t pause_hold_ns = 2'000'000'000;
     double burst_ratio_limit = 1.8;  // 游程超过独立假设的 1.8 倍即认为成簇
     double burst_boost = 1.5;        // 成簇时的冗余补偿
