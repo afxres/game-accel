@@ -981,26 +981,6 @@ void format_rtt_ms(double instant, double avg, char* out, std::size_t size) {
   std::snprintf(out, size, "%.1fms", avg);
 }
 
-// 累计流量格式化: 1024 进制, 只保留 B/KB/MB/GB/TB 五档.
-void format_bytes(std::uint64_t bytes, char* out, std::size_t size) {
-  constexpr double kKb = 1024.0;
-  constexpr double kMb = kKb * 1024.0;
-  constexpr double kGb = kMb * 1024.0;
-  constexpr double kTb = kGb * 1024.0;
-  const double v = static_cast<double>(bytes);
-  if (v < kKb) {
-    std::snprintf(out, size, "%lluB", static_cast<unsigned long long>(bytes));
-  } else if (v < kMb) {
-    std::snprintf(out, size, "%.1fKB", v / kKb);
-  } else if (v < kGb) {
-    std::snprintf(out, size, "%.1fMB", v / kMb);
-  } else if (v < kTb) {
-    std::snprintf(out, size, "%.2fGB", v / kGb);
-  } else {
-    std::snprintf(out, size, "%.2fTB", v / kTb);
-  }
-}
-
 // 单值百分比: 没有样本写 -, 有样本保留两位.
 void format_pct(bool known, double pct, char* out, std::size_t size) {
   if (!known) {
@@ -1053,10 +1033,10 @@ void print_cable_panel(const char* who, const ga::net::Cable& cable,
   std::printf("  up %s  down %s", up_rate, down_rate);
   char up_vol[24];
   char down_vol[24];
-  format_bytes(client_side ? cable.tx_ip_bytes() : cable.rx_ip_bytes(), up_vol,
-               sizeof(up_vol));
-  format_bytes(client_side ? cable.rx_ip_bytes() : cable.tx_ip_bytes(),
-               down_vol, sizeof(down_vol));
+  ga::fmt::bytes(client_side ? cable.tx_ip_bytes() : cable.rx_ip_bytes(),
+                 up_vol, sizeof(up_vol));
+  ga::fmt::bytes(client_side ? cable.rx_ip_bytes() : cable.tx_ip_bytes(),
+                 down_vol, sizeof(down_vol));
   std::printf("  vol %s/%s", up_vol, down_vol);
   // 延迟和丢包放在同一条"链路健康"行里, log_ms 周期必打 (块面板只在计数
   // 变化时刷, 链路卡死时反而沉默). 所有平均值都按日志窗口 (--log-ms) 统计;
@@ -6717,14 +6697,16 @@ int cmd_selftest() {
   ga::fmt::bitrate(0.0, rate_buf, sizeof(rate_buf));
   check("bitrate format zero", std::string(rate_buf) == "0.00Kbps");
   char vol_buf[24];
-  format_bytes(0, vol_buf, sizeof(vol_buf));
+  ga::fmt::bytes(0, vol_buf, sizeof(vol_buf));
   check("bytes format zero", std::string(vol_buf) == "0B");
-  format_bytes(1536, vol_buf, sizeof(vol_buf));
+  ga::fmt::bytes(1536, vol_buf, sizeof(vol_buf));
   check("bytes format KB", std::string(vol_buf) == "1.5KB");
-  format_bytes(1024ull * 1024, vol_buf, sizeof(vol_buf));
+  ga::fmt::bytes(1024ull * 1024, vol_buf, sizeof(vol_buf));
   check("bytes format MB", std::string(vol_buf) == "1.0MB");
-  format_bytes(3ull * 1024 * 1024 * 1024, vol_buf, sizeof(vol_buf));
+  ga::fmt::bytes(3ull * 1024 * 1024 * 1024, vol_buf, sizeof(vol_buf));
   check("bytes format GB", std::string(vol_buf) == "3.00GB");
+  ga::fmt::bytes(1024ull * 1024 * 1024 * 1024 * 1024, vol_buf, sizeof(vol_buf));
+  check("bytes format PB", std::string(vol_buf) == "1.00PB");
 
   PeerFrameLoss fl;
   double fl_p = -1.0;

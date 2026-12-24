@@ -52,6 +52,9 @@ SlotSnapshot make_active_slot() {
   s.tcp_rx_mbps = 1.25;
   s.udp_tx_mbps = 30.00;
   s.udp_rx_mbps = 0.50;
+  // 本地方向累计 IP 字节: tx=本端→隧道, rx=隧道→本端.
+  s.tx_ip_bytes = 3ull * 1024ull * 1024ull * 1024ull;
+  s.rx_ip_bytes = 5ull * 1024ull * 1024ull * 1024ull;
   return s;
 }
 
@@ -170,6 +173,40 @@ bool line_widths_ok(const std::vector<std::string>& lines, int cols) {
   return true;
 }
 
+// 读 ANSI 行里第 target 个可见字符 (ASCII 回退模式, 每列 1 字节) 及其背景色.
+bool cell_at(const std::string& line, int target, char* ch, int* bg) {
+  int col = 0;
+  int cur_bg = -1;
+  std::size_t i = 0;
+  while (i < line.size()) {
+    if (line[i] == '\x1b') {
+      const std::size_t end = line.find('m', i);
+      if (end == std::string::npos) {
+        return false;
+      }
+      const std::string seq = line.substr(i + 2, end - i - 2);
+      if (seq == "0" || seq.empty()) {
+        cur_bg = -1;
+      } else {
+        const std::size_t p = seq.rfind("48;5;");
+        if (p != std::string::npos) {
+          cur_bg = std::stoi(seq.substr(p + 5));
+        }
+      }
+      i = end + 1;
+      continue;
+    }
+    if (col == target) {
+      *ch = line[i];
+      *bg = cur_bg;
+      return true;
+    }
+    ++col;
+    ++i;
+  }
+  return false;
+}
+
 const std::string* find_line(const std::vector<std::string>& lines,
                              const std::string& needle) {
   for (const auto& l : lines) {
@@ -205,18 +242,34 @@ TEST_CASE("watch render: full 118x40 dashboard has aligned sections") {
     CHECK(all.find(label) != std::string::npos);
   }
 
-  // OVERVIEW 表头列顺序与三组流计数.
+  // OVERVIEW 表头: TX/RX 后跟 TX VOL/RX VOL, 统一 FLOWS 取代 TCP/UDP/PIN.
   const std::string* head = find_line(lines, "INSTANCE");
   REQUIRE(head != nullptr);
+  const std::size_t p_tx = head->find("TX");
+  const std::size_t p_rx = head->find("RX");
+  const std::size_t p_txvol = head->find("TX VOL");
+  const std::size_t p_rxvol = head->find("RX VOL");
+  const std::size_t p_rtt = head->find("RTT");
+  const std::size_t p_loss = head->find("LOSS");
   const std::size_t p_link = head->find("LINK");
-  const std::size_t p_tcp = head->find("TCP");
-  const std::size_t p_udp = head->find("UDP");
-  const std::size_t p_pin = head->find("PIN");
+  const std::size_t p_flows = head->find("FLOWS");
   const std::size_t p_win = head->find("WIN");
-  CHECK(p_link < p_tcp);
-  CHECK(p_tcp < p_udp);
-  CHECK(p_udp < p_pin);
-  CHECK(p_pin < p_win);
+  REQUIRE(p_tx != std::string::npos);
+  REQUIRE(p_rx != std::string::npos);
+  REQUIRE(p_txvol != std::string::npos);
+  REQUIRE(p_rxvol != std::string::npos);
+  REQUIRE(p_flows != std::string::npos);
+  CHECK(p_tx < p_rx);
+  CHECK(p_rx < p_txvol);
+  CHECK(p_txvol < p_rxvol);
+  CHECK(p_rxvol < p_rtt);
+  CHECK(p_rtt < p_loss);
+  CHECK(p_loss < p_link);
+  CHECK(p_link < p_flows);
+  CHECK(p_flows < p_win);
+  CHECK(head->find("TCP") == std::string::npos);
+  CHECK(head->find("UDP") == std::string::npos);
+  CHECK(head->find("PIN") == std::string::npos);
 
   const std::string* srv = nullptr;
   for (const auto& l : lines) {
@@ -227,9 +280,88 @@ TEST_CASE("watch render: full 118x40 dashboard has aligned sections") {
     }
   }
   REQUIRE(srv != nullptr);
-  CHECK(srv->find("10/64") != std::string::npos);
-  CHECK(srv->find("3/64") != std::string::npos);
-  CHECK(srv->find("1/16") != std::string::npos);
+  // 服务端选中 worker: 10 TCP + 3 UDP relay = 13; 上行=rx 字节 5GB, 下行=tx 3GB.
+  CHECK(srv->find(" 13 ") != std::string::npos);
+  const std::size_t v_up = srv->find("5.00GB");
+  const std::size_t v_down = srv->find("3.00GB");
+  REQUIRE(v_up != std::string::npos);
+  REQUIRE(v_down != std::string::npos);
+  CHECK(v_up < v_down);
+
+  const std::string* cli = nullptr;
+  for (const auto& l : lines) {
+    if (l.find("cli-game") != std::string::npos &&
+        l.find("client") != std::string::npos) {
+      cli = &l;
+      break;
+    }
+  }
+  REQUIRE(cli != nullptr);
+  // 客户端: 10 TCP + 3 UDP relay = 13; 上行=tx 3GB, 下行=rx 5GB.
+  CHECK(cli->find(" 13 ") != std::string::npos);
+  const std::size_t c_up = cli->find("3.00GB");
+  const std::size_t c_down = cli->find("5.00GB");
+  REQUIRE(c_up != std::string::npos);
+  REQUIRE(c_down != std::string::npos);
+  CHECK(c_up < c_down);
+}
+
+TEST_CASE("watch render: rtt tail keeps unit suffix at 3-digit values") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-udp"));
+  conns[0].snap.slots[0].rtt_ms = 134.0;
+  conns[0].snap.slots[0].rtt_base_ms = 134.0;
+  conns[0].snap.slots[0].rtt_thr_ms = 167.0;
+  for (const int cols : {118, 110}) {
+    const auto lines = render(conns, cols, 40);
+    CHECK(line_widths_ok(lines, cols));
+    const std::string all = join_lines(lines);
+    CHECK(all.find("base 134ms thr 167ms") != std::string::npos);
+    CHECK(all.find("thr 167m ") == std::string::npos);
+  }
+}
+
+TEST_CASE("watch render: traffic header carries total bytes and rates keep bars") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-vol"));
+  conns[0].snap.slots[0].tx_ip_bytes = 1536;  // 上行 1.5KB
+  conns[0].snap.slots[0].rx_ip_bytes = 2ull * 1024ull * 1024ull * 1024ull;
+  for (const int cols : {118, 79}) {
+    const auto lines = render(conns, cols, 40);
+    CHECK(line_widths_ok(lines, cols));
+    const std::string* tx_row = find_line(lines, "10%");
+    REQUIRE(tx_row != nullptr);
+    CHECK(tx_row->find("vol") == std::string::npos);
+    const std::string* rx_row = find_line(lines, "40%");
+    REQUIRE(rx_row != nullptr);
+    CHECK(rx_row->find("vol") == std::string::npos);
+  }
+  const auto wide = render(conns, 118, 40);
+  const std::string* traffic = find_line(wide, "TRAFFIC");
+  REQUIRE(traffic != nullptr);
+  const std::size_t vol_pos = traffic->find("TX VOL 1.5KB  RX VOL 2.00GB");
+  const std::size_t tcp_pos = traffic->find("TCP ");
+  REQUIRE(vol_pos != std::string::npos);
+  REQUIRE(tcp_pos != std::string::npos);
+  CHECK(vol_pos < tcp_pos);
+  // 64 列没有 LINK BUDGET 分栏, 标题仍放得下累计量.
+  const auto narrow = render(conns, 64, 18);
+  const std::string* traffic_n = find_line(narrow, "TRAFFIC");
+  REQUIRE(traffic_n != nullptr);
+  CHECK(traffic_n->find("TX VOL 1.5KB  RX VOL 2.00GB") != std::string::npos);
+}
+
+TEST_CASE("watch render: tx/rx percentage can exceed 100 percent") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-udp"));
+  // 客户端 up = tx_mbps; probe R = 20 Mbps, 上行 30 Mbps -> 150%.
+  conns[0].snap.slots[0].tx_mbps = 30.0;
+  const auto lines = render(conns, 118, 40);
+  CHECK(line_widths_ok(lines, 118));
+  const std::string* tx_row = find_line(lines, "30.00 Mbps");
+  REQUIRE(tx_row != nullptr);
+  CHECK(tx_row->find("150%") != std::string::npos);
+  CHECK(tx_row->find("Mbp ") == std::string::npos);
 }
 
 TEST_CASE("watch render: focus rates keep 2 decimals and right-align") {
@@ -256,6 +388,17 @@ TEST_CASE("watch render: focus rates keep 2 decimals and right-align") {
   REQUIRE(find_line(lines, "121.50 Mbps") != nullptr);
   REQUIRE(find_line(lines, "500.00 Kbps") != nullptr);
 
+  // TX/RX 只带相对 probe R 的占比 (真实占比可超过 100%); vol 在标题/OVERVIEW.
+  const std::string* tx_row = find_line(lines, "3.00 Mbps");
+  REQUIRE(tx_row != nullptr);
+  CHECK(tx_row->find("vol") == std::string::npos);
+  CHECK(tx_row->find(" 2%") != std::string::npos);
+  const std::string* rx_row = find_line(lines, "100.00 Mbps");
+  REQUIRE(rx_row != nullptr);
+  CHECK(rx_row->find("vol") == std::string::npos);
+  CHECK(rx_row->find(" 74%") != std::string::npos);
+  CHECK(all.find("Mbp ") == std::string::npos);
+
   // 分协议行: 标签 + 数值 + 小条(14 列) + 占比.
   const std::string* ptx = find_line(lines, "TCP TX");
   REQUIRE(ptx != nullptr);
@@ -269,7 +412,8 @@ TEST_CASE("watch render: focus rates keep 2 decimals and right-align") {
          ((*ptx)[b1] == '#' || (*ptx)[b1] == '.')) {
     ++b1;
   }
-  CHECK(b1 - b0 == 14);
+  // 118 列时 TRAFFIC 左右平分: 41/41, 分协议小条 17 列.
+  CHECK(b1 - b0 == 17);
   const std::string* urx = find_line(lines, "UDP RX");
   REQUIRE(urx != nullptr);
   CHECK(urx->find("30%") != std::string::npos);
@@ -387,10 +531,16 @@ TEST_CASE("watch render: size breakpoints degrade deterministically") {
     const std::string* chart = find_line(lines, "CHART");
     REQUIRE(chart != nullptr);
     CHECK((chart->find(" max ") != std::string::npos) == (cols >= 108));
-    // OVERVIEW: >=104 保留全部列, <104 先收 WIN.
+    // OVERVIEW: 新列变宽后 WIN 在 >=112 才保留; 窄屏按顺序收起.
     const std::string* head = find_line(lines, "INSTANCE");
     REQUIRE(head != nullptr);
-    CHECK((head->find("WIN") != std::string::npos) == (cols >= 104));
+    CHECK((head->find("WIN") != std::string::npos) == (cols >= 112));
+    CHECK((head->find("FLOWS") != std::string::npos) == (cols >= 84));
+    CHECK((head->find("TX VOL") != std::string::npos) == (cols >= 75));
+    // 64 列最窄时仍保留核心 TX/RX/LINK 与 FLOWS? 按降级顺序 FLOWS 先于 VOL 收起.
+    CHECK(head->find("LINK") != std::string::npos);
+    CHECK(head->find("TX") != std::string::npos);
+    CHECK(head->find("RX") != std::string::npos);
   }
 
   // FOCUS 左右分栏边界 (inner >= 68 -> cols >= 74).
@@ -442,6 +592,113 @@ TEST_CASE("watch render: ascii and color fallbacks") {
   CHECK(uni.find("╭") != std::string::npos);
   CHECK(uni.find('\x1b') == std::string::npos);
   CHECK(line_widths_ok(utf8, 118));
+}
+
+TEST_CASE("watch render: wide terminal tiles all six charts") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-game"));
+  const auto wide = render(conns, 220, 60);
+  CHECK(line_widths_ok(wide, 220));
+  CHECK(wide.size() == 60);
+  const std::string all = join_lines(wide);
+  for (const char* name :
+       {"link + TX/RX (Mbps)", "TCP budget (Mbps)", "TX throughput (Mbps)",
+        "RX throughput (Mbps)", "RTT (ms)", "loss (%)"}) {
+    CHECK(all.find(name) != std::string::npos);
+  }
+  int chart_count = 0;
+  for (const auto& l : wide) {
+    const std::size_t p = l.find("CHART ");
+    if (p != std::string::npos) {
+      ++chart_count;
+      // 每行左右各一张, 同行两次 CHART.
+      if (l.find("CHART ", p + 6) != std::string::npos) {
+        ++chart_count;
+      }
+    }
+  }
+  CHECK(chart_count == 6);
+  // 宽屏 OVERVIEW 吃满宽度: 从 ROLE 起的字段簇靠右, WIN 贴近右边框.
+  const std::string* ov_head = find_line(wide, "INSTANCE");
+  REQUIRE(ov_head != nullptr);
+  CHECK(ov_head->find("WIN") >= 220 - 10);
+  // 159 列但够高: 不够两列宽, 改为单列纵向叠图, 6 个指标全部出现.
+  const auto narrow = render(conns, 159, 60);
+  CHECK(line_widths_ok(narrow, 159));
+  int narrow_count = 0;
+  for (const auto& l : narrow) {
+    if (l.find("CHART ") != std::string::npos) {
+      ++narrow_count;
+    }
+  }
+  CHECK(narrow_count == 6);
+}
+
+TEST_CASE("watch render: wide tile gap is filled with panel background") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-game"));
+  const auto colored = render(conns, 220, 60, 0, 0, 0, false, true);
+  const std::string* chart = find_line(colored, "CHART");
+  REQUIRE(chart != nullptr);
+  // 左图占 0..108, 中间 109/110 两列必须是面板底色 236, 而不是页底色 234.
+  for (const int col : {109, 110}) {
+    char ch = 0;
+    int bg = -1;
+    REQUIRE(cell_at(*chart, col, &ch, &bg));
+    CHECK(ch == ' ');
+    CHECK(bg == 236);
+  }
+  char edge_ch = 0;
+  int edge_bg = -1;
+  REQUIRE(cell_at(*chart, 0, &edge_ch, &edge_bg));
+  CHECK(edge_bg == 234);
+}
+
+TEST_CASE("watch render: tall narrow terminal stacks charts vertically") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-game"));
+  const auto tall = render(conns, 118, 60);
+  CHECK(line_widths_ok(tall, 118));
+  CHECK(tall.size() == 60);
+  const std::string all = join_lines(tall);
+  for (const char* name :
+       {"link + TX/RX (Mbps)", "TCP budget (Mbps)", "TX throughput (Mbps)",
+        "RX throughput (Mbps)", "RTT (ms)", "loss (%)"}) {
+    CHECK(all.find(name) != std::string::npos);
+  }
+  int chart_count = 0;
+  for (const auto& l : tall) {
+    if (l.find("CHART ") != std::string::npos) {
+      ++chart_count;
+    }
+  }
+  CHECK(chart_count == 6);
+  CHECK(all.find("DETAIL") != std::string::npos);
+  // 中等高度窄终端先排 2 到 3 张图, 不会只剩一张.
+  const auto mid = render(conns, 90, 30);
+  int mid_count = 0;
+  for (const auto& l : mid) {
+    if (l.find("CHART ") != std::string::npos) {
+      ++mid_count;
+    }
+  }
+  CHECK(mid_count >= 2);
+  CHECK(mid_count < 6);
+  CHECK(line_widths_ok(mid, 90));
+  // 120x30 宽屏优先保住 DETAIL: 只留一张图, 不为了叠图挤掉明细.
+  std::vector<Conn> two;
+  two.push_back(make_client("cli-a"));
+  two.push_back(make_client("cli-b"));
+  const auto wide_short = render(two, 120, 30);
+  int short_count = 0;
+  for (const auto& l : wide_short) {
+    if (l.find("CHART ") != std::string::npos) {
+      ++short_count;
+    }
+  }
+  CHECK(short_count == 1);
+  CHECK(join_lines(wide_short).find("DETAIL") != std::string::npos);
+  CHECK(line_widths_ok(wide_short, 120));
 }
 
 TEST_CASE("watch render: disconnected and waiting instances render safely") {

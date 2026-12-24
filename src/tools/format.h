@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 
 namespace ga::fmt {
@@ -17,6 +18,30 @@ inline void bitrate(double mbps, char* out, std::size_t size) {
     std::snprintf(out, size, "%.2fKbps", mbps * 1000.0);
   } else {
     std::snprintf(out, size, "%.2fMbps", mbps);
+  }
+}
+
+// 累计流量格式化: 1024 进制, B/KB/MB/GB/TB/PB 六档自动换算.
+// 周期日志的 vol 与 `ga watch` 的累计字节共用, 避免两端口径漂移.
+inline void bytes(std::uint64_t n, char* out, std::size_t size) {
+  constexpr double kKb = 1024.0;
+  constexpr double kMb = kKb * 1024.0;
+  constexpr double kGb = kMb * 1024.0;
+  constexpr double kTb = kGb * 1024.0;
+  constexpr double kPb = kTb * 1024.0;
+  const double v = static_cast<double>(n);
+  if (v < kKb) {
+    std::snprintf(out, size, "%lluB", static_cast<unsigned long long>(n));
+  } else if (v < kMb) {
+    std::snprintf(out, size, "%.1fKB", v / kKb);
+  } else if (v < kGb) {
+    std::snprintf(out, size, "%.1fMB", v / kMb);
+  } else if (v < kTb) {
+    std::snprintf(out, size, "%.2fGB", v / kGb);
+  } else if (v < kPb) {
+    std::snprintf(out, size, "%.2fTB", v / kTb);
+  } else {
+    std::snprintf(out, size, "%.2fPB", v / kPb);
   }
 }
 

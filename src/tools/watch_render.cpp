@@ -10,6 +10,8 @@
 #include <string_view>
 #include <vector>
 
+#include "tools/format.h"
+
 namespace ga::watch {
 
 // ── 文本宽度 / 样式 / 行缓冲 ────────────────────────────────────────────────
@@ -395,6 +397,13 @@ std::string fmt_bytes_short(std::uint64_t bytes) {
   return buf;
 }
 
+// 累计 IP 字节: 统一走 ga::fmt::bytes, 与周期日志 vol 同口径.
+std::string fmt_volume(std::uint64_t bytes) {
+  char buf[24];
+  ga::fmt::bytes(bytes, buf, sizeof(buf));
+  return buf;
+}
+
 std::string fmt_uptime(std::int64_t ns) {
   if (ns < 0) {
     ns = 0;
@@ -656,11 +665,10 @@ void build_top_bar(std::vector<std::string>* out, const RenderCtx& ctx) {
 
 struct OvLayout {
   bool role = true;
+  bool vol = true;
   bool rtt = true;
   bool loss = true;
-  bool tcp = true;
-  bool udp = true;
-  bool pin = true;
+  bool flows = true;
   bool win = true;
   int name_w = 12;
 };
@@ -670,6 +678,9 @@ int ov_fixed_width(const OvLayout& o) {
   if (o.role) {
     s += 6 + 2;
   }
+  if (o.vol) {
+    s += 2 * (9 + 2);  // TX VOL + RX VOL
+  }
   if (o.rtt) {
     s += 6 + 2;
   }
@@ -677,14 +688,8 @@ int ov_fixed_width(const OvLayout& o) {
     s += 5 + 2;
   }
   s += 6 + 2;  // link
-  if (o.tcp) {
-    s += 5 + 2;
-  }
-  if (o.udp) {
-    s += 5 + 2;
-  }
-  if (o.pin) {
-    s += 5 + 2;
+  if (o.flows) {
+    s += 7 + 2;
   }
   if (o.win) {
     s += 5 + 2;
@@ -697,7 +702,7 @@ OvLayout layout_overview(int inner) {
   for (;;) {
     const int rem = inner - ov_fixed_width(o);
     if (rem >= 10) {
-      o.name_w = std::min(28, rem);
+      o.name_w = rem;
       return o;
     }
     if (o.win) {
@@ -716,16 +721,12 @@ OvLayout layout_overview(int inner) {
       o.rtt = false;
       continue;
     }
-    if (o.pin) {
-      o.pin = false;
+    if (o.flows) {
+      o.flows = false;
       continue;
     }
-    if (o.udp) {
-      o.udp = false;
-      continue;
-    }
-    if (o.tcp) {
-      o.tcp = false;
+    if (o.vol) {
+      o.vol = false;
       continue;
     }
     o.name_w = std::max(4, inner - ov_fixed_width(o));
@@ -745,6 +746,9 @@ void build_overview(std::vector<std::string>* out, const RenderCtx& ctx,
   const std::size_t sel = std::min(ctx.sel_inst, n - 1);
 
   std::string right = "Mbps";
+  if (ov.vol) {
+    right += std::string(" ") + gl.bullet + " bytes";
+  }
   if (ov.rtt) {
     right += std::string(" ") + gl.bullet + " RTT ms";
   }
@@ -764,15 +768,21 @@ void build_overview(std::vector<std::string>* out, const RenderCtx& ctx,
     put(l, "INSTANCE", ov.name_w, false, th.muted, th.panel, true);
     l->repeat(" ", 2, th.text, th.panel);
     if (ov.role) {
-      put(l, "ROLE", 6, false, th.muted, th.panel, true);
+      put(l, "ROLE", 6, true, th.muted, th.panel, true);
       l->repeat(" ", 2, th.text, th.panel);
     }
-    put(l, "STATE", 7, false, th.muted, th.panel, true);
+    put(l, "STATE", 7, true, th.muted, th.panel, true);
     l->repeat(" ", 2, th.text, th.panel);
     put(l, "TX", 6, true, th.muted, th.panel, true);
     l->repeat(" ", 2, th.text, th.panel);
     put(l, "RX", 6, true, th.muted, th.panel, true);
     l->repeat(" ", 2, th.text, th.panel);
+    if (ov.vol) {
+      put(l, "TX VOL", 9, true, th.muted, th.panel, true);
+      l->repeat(" ", 2, th.text, th.panel);
+      put(l, "RX VOL", 9, true, th.muted, th.panel, true);
+      l->repeat(" ", 2, th.text, th.panel);
+    }
     if (ov.rtt) {
       put(l, "RTT", 6, true, th.muted, th.panel, true);
       l->repeat(" ", 2, th.text, th.panel);
@@ -783,16 +793,8 @@ void build_overview(std::vector<std::string>* out, const RenderCtx& ctx,
     }
     put(l, "LINK", 6, true, th.muted, th.panel, true);
     l->repeat(" ", 2, th.text, th.panel);
-    if (ov.tcp) {
-      put(l, "TCP", 5, true, th.muted, th.panel, true);
-      l->repeat(" ", 2, th.text, th.panel);
-    }
-    if (ov.udp) {
-      put(l, "UDP", 5, true, th.muted, th.panel, true);
-      l->repeat(" ", 2, th.text, th.panel);
-    }
-    if (ov.pin) {
-      put(l, "PIN", 5, true, th.muted, th.panel, true);
+    if (ov.flows) {
+      put(l, "FLOWS", 7, true, th.muted, th.panel, true);
       l->repeat(" ", 2, th.text, th.panel);
     }
     if (ov.win) {
@@ -847,11 +849,11 @@ void build_overview(std::vector<std::string>* out, const RenderCtx& ctx,
         const bool is_server =
             c.have && static_cast<monitor::Role>(c.snap.header.role) ==
                           monitor::Role::kServer;
-        put(l, c.have ? (is_server ? "server" : "client") : "-", 6, false,
+        put(l, c.have ? (is_server ? "server" : "client") : "-", 6, true,
             selected ? main_fg : (is_server ? th.purple : th.accent), bg, bold);
         l->repeat(" ", 2, main_fg, bg);
       }
-      put(l, state, 7, false, state_fg, bg, bold);
+      put(l, state, 7, true, state_fg, bg, bold);
       l->repeat(" ", 2, main_fg, bg);
 
       if (active) {
@@ -868,6 +870,25 @@ void build_overview(std::vector<std::string>* out, const RenderCtx& ctx,
         put(l, "-", 6, true, th.muted, bg, bold);
       }
       l->repeat(" ", 2, main_fg, bg);
+      if (ov.vol) {
+        const bool role_client =
+            static_cast<monitor::Role>(c.snap.header.role) ==
+            monitor::Role::kClient;
+        const std::uint64_t up_bytes =
+            active ? (role_client ? s->tx_ip_bytes : s->rx_ip_bytes) : 0;
+        const std::uint64_t down_bytes =
+            active ? (role_client ? s->rx_ip_bytes : s->tx_ip_bytes) : 0;
+        put(l, active ? fmt_volume(up_bytes) : std::string("-"), 9, true,
+            selected ? (active ? th.bright : th.muted)
+                     : (active ? th.accent : th.muted),
+            bg, bold);
+        l->repeat(" ", 2, main_fg, bg);
+        put(l, active ? fmt_volume(down_bytes) : std::string("-"), 9, true,
+            selected ? (active ? th.bright : th.muted)
+                     : (active ? th.blue : th.muted),
+            bg, bold);
+        l->repeat(" ", 2, main_fg, bg);
+      }
       if (ov.rtt) {
         put(l, active ? fmt_rtt_short(s->rtt_ms) : std::string("-"), 6, true,
             active ? rtt_color(s->rtt_ms, s->rtt_thr_ms, th) : th.muted, bg,
@@ -883,35 +904,21 @@ void build_overview(std::vector<std::string>* out, const RenderCtx& ctx,
       put(l, active ? fmt_rate_short(s->link_rate_bps / 1e6) : std::string("-"),
           6, true, active ? th.accent : th.muted, bg, bold);
       l->repeat(" ", 2, main_fg, bg);
-      // 三个 活跃/上限 计数: TCP 活跃流, UDP 流表, 静态 UDP 映射流 (PIN).
-      const auto flow_col = [&](bool enabled, bool has_max, std::uint32_t cur,
-                                std::uint32_t max, bool show_tcp) {
-        if (!enabled) {
-          return;
-        }
+      if (ov.flows) {
         std::string text = "-";
         int fg = th.muted;
-        if (active && (show_tcp ? max > 0 : true)) {
-          if (has_max) {
-            text = std::to_string(cur) + "/" + std::to_string(max);
-          } else if (!show_tcp) {
-            text = std::to_string(cur);
-          }
-          fg = has_max && cur >= max ? th.warn : main_fg;
+        if (active && s != nullptr) {
+          const std::uint64_t total =
+              static_cast<std::uint64_t>(s->tcp_active) + s->relay_flows;
+          const bool at_cap =
+              (s->tcp_max > 0 && s->tcp_active >= s->tcp_max) ||
+              (s->relay_max > 0 && s->relay_flows >= s->relay_max);
+          text = std::to_string(total);
+          fg = at_cap ? th.warn : main_fg;
         }
-        put(l, text, 5, true, fg, bg, bold);
+        put(l, text, 7, true, fg, bg, bold);
         l->repeat(" ", 2, main_fg, bg);
-      };
-      // 还没收到快照或该 worker 未激活时 s 为空: 计数列写 -, 不能解引用.
-      flow_col(ov.tcp, s != nullptr && s->tcp_max > 0,
-               s != nullptr ? s->tcp_active : 0, s != nullptr ? s->tcp_max : 0,
-               true);
-      flow_col(ov.udp, s != nullptr && s->relay_max > 0,
-               s != nullptr ? s->relay_flows : 0,
-               s != nullptr ? s->relay_max : 0, false);
-      flow_col(ov.pin, s != nullptr && s->relay_pinned_max > 0,
-               s != nullptr ? s->relay_pinned : 0,
-               s != nullptr ? s->relay_pinned_max : 0, false);
+      }
       if (ov.win) {
         const std::string win = active && s->tcp_win > 0
                                     ? fmt_bytes_short(s->tcp_win)
@@ -972,7 +979,7 @@ void budget_text(UiLine* l, const char* label, double mbps, double pct,
 }
 
 void focus_bar_row(UiLine* l, int label_w, const std::string& label,
-                   const std::string& value, double frac, int fg,
+                   const std::string& value, double frac, int fg, double pct,
                    const std::string& tail, int tail_w, const Theme& th,
                    const Glyphs& gl) {
   put(l, label, label_w, false, th.muted, th.panel);
@@ -980,13 +987,22 @@ void focus_bar_row(UiLine* l, int label_w, const std::string& label,
   put(l, value, 11, true, th.bright, th.panel, true);
   l->add(" ", th.text, th.panel);
   const int left = std::max(0, l->remaining());
-  const int tw =
-      tail.empty() || tail_w <= 0 ? 0 : std::min(tail_w, std::max(0, left - 3));
-  const int bar_w = std::max(0, left - (tw > 0 ? tw + 1 : 0));
+  const bool has_pct = pct >= 0.0;
+  const int pct_w = has_pct ? 1 + 4 : 0;
+  const int want = tail.empty() ? 0 : text_cols(tail);
+  // 尾巴要么整段展示 (至少还留 1 列条形), 要么整段省略; 不能截掉单位后缀.
+  const bool show_tail = want > 0 && tail_w >= want && left - pct_w >= want + 2;
+  const int bar_w = std::max(0, left - pct_w - (show_tail ? want + 1 : 0));
   append_bar(l, bar_w, frac, fg, th.panel, th, gl);
-  if (tw > 0) {
+  if (show_tail) {
     l->add(" ", th.text, th.panel);
-    put(l, tail, tw, true, th.muted, th.panel);
+    put(l, tail, want, true, th.muted, th.panel);
+  }
+  if (has_pct) {
+    char pb[16];
+    std::snprintf(pb, sizeof(pb), "%.0f%%", pct);
+    l->add(" ", th.text, th.panel);
+    put(l, pb, 4, true, pct > 100.0 ? th.warn : th.muted, th.panel);
   }
 }
 
@@ -1064,10 +1080,20 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
   // 窄终端优先收起分协议列: 只有 TRAFFIC 主列还能保持 >= 38 列 (RTT 的
   // base/thr 尾巴放得下) 时才显示 TCP/UDP 行. inner < 68 时整体退化为单栏.
   const bool proto = split && inner >= 97;
-  const int proto_w = proto ? std::clamp(traffic_w - 3 - 38, 29, 38) : 0;
-  const int main_w = proto ? traffic_w - proto_w - 3 : traffic_w;
+  int proto_w = 0;
+  int main_w = traffic_w;
+  if (proto) {
+    const int avail = traffic_w - 3;
+    if (avail >= 76) {
+      // 宽度充足时左右平分 TRAFFIC, 不把多余宽度全堆在左侧横条上.
+      main_w = avail / 2;
+      proto_w = avail - main_w;
+    } else {
+      proto_w = std::clamp(avail - 38, 29, 38);
+      main_w = avail - proto_w;
+    }
+  }
   const bool bar_tail = main_w >= 38;
-  const int left_tail_w = bar_tail ? 19 : 0;
   const double rate_m = std::max(s->link_rate_bps / 1e6, 0.001);
   const double up_m = direction_up(c.snap.header, *s);
   const double down_m = direction_down(c.snap.header, *s);
@@ -1081,6 +1107,11 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
   const double tcp_down = is_client ? s->tcp_rx_mbps : s->tcp_tx_mbps;
   const double udp_up = is_client ? s->udp_tx_mbps : s->udp_rx_mbps;
   const double udp_down = is_client ? s->udp_rx_mbps : s->udp_tx_mbps;
+  // 累计 IP 字节 (连接内累计), 方向映射与 TX/RX 一致.
+  const std::uint64_t up_bytes = is_client ? s->tx_ip_bytes : s->rx_ip_bytes;
+  const std::uint64_t down_bytes = is_client ? s->rx_ip_bytes : s->tx_ip_bytes;
+  const std::string up_vol = fmt_volume(up_bytes);
+  const std::string down_vol = fmt_volume(down_bytes);
   const double budget_denom = s->link_rate_bps > 0.0 ? s->link_rate_bps : 1.0;
 
   auto right_align = [&](UiLine* l, const std::string& text, int fg,
@@ -1126,7 +1157,28 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
           "TCP " + tcp_v + " UDP " + udp_v + " PIN " + pin_v;
       const std::string l_short = "T" + tcp_v + " U" + udp_v + " P" + pin_v;
       std::string streams;
-      if (text_cols(l_full) + 8 <= traffic_w) {
+      std::string vol;
+      const std::string vol_full = "TX VOL " + up_vol + "  RX VOL " + down_vol;
+      const std::string vol_short = "TX/RX VOL " + up_vol + "/" + down_vol;
+      auto fits = [&](const std::string& streams_txt,
+                      const std::string& vol_txt) {
+        const int need = 7 + (vol_txt.empty() ? 0 : 2 + text_cols(vol_txt)) +
+                         2 + text_cols(streams_txt);
+        return need <= traffic_w;
+      };
+      if (fits(l_full, vol_full)) {
+        streams = l_full;
+        vol = vol_full;
+      } else if (fits(l_mid, vol_full)) {
+        streams = l_mid;
+        vol = vol_full;
+      } else if (fits(l_short, vol_full)) {
+        streams = l_short;
+        vol = vol_full;
+      } else if (fits(l_short, vol_short)) {
+        streams = l_short;
+        vol = vol_short;
+      } else if (text_cols(l_full) + 8 <= traffic_w) {
         streams = l_full;
       } else if (text_cols(l_mid) + 8 <= traffic_w) {
         streams = l_mid;
@@ -1137,6 +1189,10 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
           (s->tcp_max > 0 && s->tcp_active >= s->tcp_max) ||
           (s->relay_max > 0 && s->relay_flows >= s->relay_max) ||
           (s->relay_pinned_max > 0 && s->relay_pinned >= s->relay_pinned_max);
+      if (!vol.empty()) {
+        T.add("  ", th.text, th.panel);
+        T.add(vol, th.text, th.panel, true);
+      }
       right_align(&T, streams, saturated ? th.warn : th.text, true);
 
       UiLine content(inner, th.panel, th.color);
@@ -1156,7 +1212,7 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
     switch (row) {
       case 1: {
         focus_bar_row(&L, 3, "TX", fmt_rate_long(up_m), up_m / rate_m,
-                      th.accent, "", left_tail_w, th, gl);
+                      th.accent, 100.0 * up_m / rate_m, "", 0, th, gl);
         if (proto) {
           proto_row(&P, "TCP TX", tcp_up, up_m, th.accent, th, gl);
         }
@@ -1168,7 +1224,7 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
       }
       case 2: {
         focus_bar_row(&L, 3, "RX", fmt_rate_long(down_m), down_m / rate_m,
-                      th.blue, "", left_tail_w, th, gl);
+                      th.blue, 100.0 * down_m / rate_m, "", 0, th, gl);
         if (proto) {
           proto_row(&P, "TCP RX", tcp_down, down_m, th.blue, th, gl);
         }
@@ -1186,7 +1242,7 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
                                      : "";
         focus_bar_row(&L, 3, "RTT", fmt_rtt_long(rtt),
                       thr > 0.0 ? rtt / thr : 0.0, rtt_color(rtt, thr, th),
-                      tail, left_tail_w, th, gl);
+                      -1.0, tail, text_cols(tail), th, gl);
         if (proto) {
           proto_row(&P, "UDP TX", udp_up, up_m, th.accent, th, gl);
         }
@@ -1237,11 +1293,11 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
 
 // ── CHART 面板 ──────────────────────────────────────────────────────────────
 
-void build_chart(std::vector<std::string>* out, const RenderCtx& ctx,
-                 int plot_h) {
+void build_chart_panel(std::vector<std::string>* out, const RenderCtx& ctx,
+                       int plot_h, int width, int metric) {
   const Theme& th = ctx.th;
   const Glyphs& gl = ctx.gl;
-  const int cols = ctx.cols;
+  const int cols = width;
   const int inner = cols - 6;
   const std::vector<Conn>& conns = *ctx.conns;
   const std::size_t n = conns.size();
@@ -1249,7 +1305,6 @@ void build_chart(std::vector<std::string>* out, const RenderCtx& ctx,
   const Conn& c = conns[sel];
   const std::size_t total_slots = slot_count(c);
   const std::size_t w = std::min(ctx.sel_worker, total_slots - 1);
-  const int metric = ctx.metric;
   const int series_color = metric_color(metric, th);
   const bool rate_metric = metric <= 3;
   const int dec = rate_metric ? 2 : 1;
@@ -1457,6 +1512,89 @@ void build_chart(std::vector<std::string>* out, const RenderCtx& ctx,
   panel_body(out, th, gl, cols,
              [&](UiLine* l) { l->raw(x.finish(th.text, th.panel), inner); });
   panel_bottom(out, th, gl, cols);
+}
+
+void build_chart(std::vector<std::string>* out, const RenderCtx& ctx,
+                 int plot_h) {
+  build_chart_panel(out, ctx, plot_h, ctx.cols, ctx.metric);
+}
+
+// 去掉 ANSI 行的首/末一个可见列 (连同其前面的 SGR 序列), 用于把左右两张
+// 平铺图各自外侧的 1 列页边距替换成中间的共享背景.
+std::string strip_first_col(const std::string& s) {
+  std::size_t i = 0;
+  while (i < s.size()) {
+    if (s[i] == '\x1b') {
+      const std::size_t end = s.find('m', i);
+      if (end == std::string::npos) {
+        return {};
+      }
+      i = end + 1;
+      continue;
+    }
+    std::size_t len = utf8_char_len(static_cast<unsigned char>(s[i]));
+    if (i + len > s.size()) {
+      len = s.size() - i;
+    }
+    return s.substr(i + len);
+  }
+  return {};
+}
+
+std::string strip_last_col(const std::string& s) {
+  std::size_t i = 0;
+  std::size_t last = std::string::npos;
+  while (i < s.size()) {
+    if (s[i] == '\x1b') {
+      const std::size_t end = s.find('m', i);
+      if (end == std::string::npos) {
+        break;
+      }
+      i = end + 1;
+      continue;
+    }
+    std::size_t len = utf8_char_len(static_cast<unsigned char>(s[i]));
+    if (i + len > s.size()) {
+      len = s.size() - i;
+    }
+    last = i;
+    i += len;
+  }
+  if (last == std::string::npos) {
+    return {};
+  }
+  return s.substr(0, last);
+}
+
+// 宽终端: 6 个指标按 2 列 x 3 行平铺, 省得用 c/C 逐页翻.
+void build_chart_tiles(std::vector<std::string>* out, const RenderCtx& ctx,
+                       int plot_h) {
+  const Theme& th = ctx.th;
+  const int cols = ctx.cols;
+  const int left_w = cols / 2;
+  const int right_w = cols - left_w;
+  UiLine gap_line(2, th.panel, th.color);
+  gap_line.repeat(" ", 2, th.text, th.panel);
+  const std::string gap = gap_line.finish(th.text, th.panel);
+  for (int row = 0; row < 3; ++row) {
+    std::vector<std::string> left;
+    std::vector<std::string> right;
+    build_chart_panel(&left, ctx, plot_h, left_w, row * 2);
+    build_chart_panel(&right, ctx, plot_h, right_w, row * 2 + 1);
+    const std::size_t lines = std::min(left.size(), right.size());
+    for (std::size_t i = 0; i < lines; ++i) {
+      // 两张图各自的外侧页边距(2 列)换成 2 列面板底色, 中间不再出现暗带.
+      out->push_back(strip_last_col(left[i]) + gap + strip_first_col(right[i]));
+    }
+  }
+}
+
+// 窄而高的终端: 单列继续往下排, 从当前选中指标开始循环, 最多 6 张.
+void build_chart_stack(std::vector<std::string>* out, const RenderCtx& ctx,
+                       int plot_h, int rows) {
+  for (int r = 0; r < rows; ++r) {
+    build_chart_panel(out, ctx, plot_h, ctx.cols, (ctx.metric + r) % 6);
+  }
 }
 
 // ── DETAIL 三列面板 ─────────────────────────────────────────────────────────
@@ -1701,7 +1839,23 @@ std::vector<std::string> render_tui(const RenderCtx& ctx) {
   const int rem = ctx.rows - fixed_no_plot;
   bool show_detail = false;
   int plot_h = 1;
-  if (ctx.cols >= 110 && rem >= 12) {  // plot >= 3 + 装饰 3 + detail 6
+  int chart_stack = 0;
+  const bool tile_charts = ctx.cols >= 160 && rem >= 18;
+  if (tile_charts) {
+    if (rem >= 24) {  // 3 行图 (每格 >=3) + detail 6
+      show_detail = true;
+      plot_h = std::clamp((rem - 6) / 3 - 3, 3, 10);
+    } else {
+      plot_h = std::clamp(rem / 3 - 3, 3, 10);
+    }
+  } else if (rem >= 12 && (ctx.cols < 110 || rem >= 18)) {
+    // 高度足够但不够两列: 单列纵向继续堆, 每张至少 3 行图 (总高 6).
+    // 宽终端 (>=110) 优先保住 6 行 DETAIL, 只有余量 >=12 时才叠第二张.
+    show_detail = ctx.cols >= 110;
+    const int usable = rem - (show_detail ? 6 : 0);
+    chart_stack = std::clamp(usable / 6, 2, 6);
+    plot_h = std::clamp(usable / chart_stack - 3, 3, 10);
+  } else if (ctx.cols >= 110 && rem >= 12) {
     show_detail = true;
     plot_h = std::clamp(rem - 9, 3, 10);
   } else {
@@ -1710,7 +1864,13 @@ std::vector<std::string> render_tui(const RenderCtx& ctx) {
 
   build_overview(&lines, ctx, disp_n, win_start);
   build_focus(&lines, ctx);
-  build_chart(&lines, ctx, plot_h);
+  if (tile_charts) {
+    build_chart_tiles(&lines, ctx, plot_h);
+  } else if (chart_stack > 0) {
+    build_chart_stack(&lines, ctx, plot_h, chart_stack);
+  } else {
+    build_chart(&lines, ctx, plot_h);
+  }
   if (show_detail) {
     build_detail(&lines, ctx);
   }

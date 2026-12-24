@@ -118,7 +118,7 @@ ctest --test-dir build --output-on-failure
 `up`/`down` 是最近一个 `--log-ms` 窗口 (默认 10s) 的平均线速, 按底层 IP 包计: 含 IP 与
 传输层头, 含 FEC 副本, ACK 和模拟重传, 不是应用载荷速率; 低于 1 Mbps 自动换成 Kbps.
 上行 = 客户端→服务端, 下行相反; 客户端与服务端面板看到的方向一致. `vol` 是自进程启动
-以来上行/下行的累计底层 IP 包字节 (重启清零).
+以来上行/下行的累计底层 IP 包字节 (重启清零), 按 1024 进制自动换算 `B/KB/MB/GB/TB/PB`.
 
 ### 块层 `[FEC]`
 
@@ -254,16 +254,22 @@ ga watch --refresh-ms 1000             # 刷新周期 100..5000, 默认 500
 推送一帧; 周期日志的 `--log-ms` 默认 10000, 两者解耦, 实时面板不会因此变慢. 界面是四区仪表盘, 窄终端/矮终端自动收列或隐藏 `DETAIL`:
 
 - **顶栏**: 所有监控实例的标签页 (高亮当前实例, 后缀状态点), 右侧 `LIVE`/`PAUSED` 与本地时钟.
-- **`OVERVIEW`**: 每个实例一行, `ROLE` `STATE` `TX` `RX` `RTT` `LOSS` `LINK` `TCP` `UDP` `PIN` `WIN`;
-  选中行高亮, 数字右对齐, 按阈值着色 (RTT/丢包/表满等). `LINK` 是探测速率 R;
-  `TCP` / `UDP` / `PIN` 分别是 TCP 活跃流, UDP 流表, 静态 UDP 映射流的 `当前/上限`
-  (未启用时写 `-`), 速率预算看 `FOCUS` 的 `LINK BUDGET`.
+- **`OVERVIEW`**: 每个实例一行, `# INSTANCE ROLE STATE TX RX TX VOL RX VOL RTT LOSS LINK FLOWS WIN`;
+  选中行高亮, 数字右对齐, 按阈值着色 (RTT/丢包/表满等). `TX`/`RX` 是实测速率, `TX VOL`/`RX VOL`
+  是连接内按逻辑方向累计的底层 IP 字节数 (1024 进制自动换算 `B/KB/MB/GB/TB/PB`, 含外层
+  IP/UDP/TCP 头); `LINK` 是探测速率 R; `FLOWS` 是 TCP 活跃流与 UDP relay 流之和 (只显示总数,
+  `PIN` 已含在 UDP 流内不重复计), 各协议上限看 `FOCUS` 的 `TRAFFIC` 标题行. 终端过窄时按
+  `WIN → ROLE → LOSS → RTT → FLOWS → TX/RX VOL` 顺序收列; 终端够宽时 `INSTANCE` 列吃满
+  剩余宽度, `ROLE` 起的字段全部右对齐贴住右边框.
 - **`FOCUS`**: 当前实例/worker 的 `TRAFFIC` 与 `LINK BUDGET` 两张卡.
   `TRAFFIC` 标题行按 `TCP 2/64  UDP 3/64  PIN 1/16` 展示连接数 (TCP 活跃流/上限,
-  UDP 流表/上限, 静态 UDP 映射流/上限); TCP 未启用时写 `TCP -`, 后两项位置不变;
+  UDP 流表/上限, 静态 UDP 映射流/上限), 左侧带 `TX VOL <累计>  RX VOL <累计>` 显示两个方向
+  连接内累计的底层 IP 字节数 (1024 进制自动换算 `B/KB/MB/GB/TB/PB`, 命名与 `OVERVIEW` 一致,
+  宽度不够时先缩成 `TX/RX VOL <up>/<down>`, 再不够则省略); TCP 未启用时写 `TCP -`, 后两项位置不变;
   窄终端降级为 `T <n/m> U <n/m> P <n/m>`. `PIN` 是 UDP 流表里的静态映射子集, 不对 TCP 定义.
   宽屏下 `TRAFFIC` 内部再分两列: 左列 `TX`/`RX`/`RTT`/`LOSS` 保留条形 (相对探测速率或
-  阈值, `LOSS` 行带 BO/暂停/拥塞), 右列是本地→隧道逐协议实测吞吐 `TCP TX`/`TCP RX`/`UDP TX`/
+  阈值, `LOSS` 行带 BO/暂停/拥塞), `TX`/`RX` 末尾是相对探测速率 R 的占比 (条形最多画满,
+  真实值可超过 100%, 此时百分比标黄), 宽度足够时左右两列平分宽度, 右列是本地→隧道逐协议实测吞吐 `TCP TX`/`TCP RX`/`UDP TX`/
   `UDP RX` (按逻辑方向映射, TX=上行), 数值后跟小条与占该方向总吞吐的百分比 (控制帧/FEC 等
   开销不计入协议字节, 各项之和可能略低于 100%). 终端过窄时先收起右列, 只留四行主列的
   `TRAFFIC`, 再窄则整体退化为单栏. `LINK BUDGET` 固定 24 列纯文字, 三行 `probe R`, 
@@ -271,7 +277,11 @@ ga watch --refresh-ms 1000             # 刷新周期 100..5000, 默认 500
 - **`CHART`**: 当前指标的最近 120 个采样 (默认约 60 秒), 带纵轴刻度 / 网格与 `-Ns`/`now` 标尺,
   标题右侧显示 `min/avg/max/now`. 第一个指标 `link + TX/RX` 同时画两条序列: 黄色横线是探测
   速率 R (上限), 柱体取该采样 `TX`/`RX` 中较大的方向 (TX 色与 `FOCUS` 一致, RX 同色), 右侧
-  报 `R` 当前值与吞吐峰值/当前值及方向; 其余指标仍为单序列.
+  报 `R` 当前值与吞吐峰值/当前值及方向; 其余指标仍为单序列. 终端宽度 >=160 列且高度
+  足够时, 6 个指标按 2 列 x 3 行平铺显示, 不再需要 `c`/`C` 切换 (左右两图之间的间隔
+  用面板底色填充); 宽度不够但高度足够时改为单列纵向连续排图 (每张最少 3 行图高, 最多
+  6 张, `c`/`C` 选择起始指标), 但 >=110 列时优先保住 6 行 `DETAIL`, 只有余量够叠第
+  二张图时才叠; 高度放不下多张时才回到单图模式.
 - **`DETAIL`**: `RELAY` / `TCP` / `CARRIER` 三列完整计数 (仅终端足够宽且高时显示);
   `RELAY` 行给出 `flows`/`pin` 的当前值/上限.
 - **页脚**: 左侧按键提示, 右下角显示当前终端尺寸与刷新周期 (如 `118x40  refresh 500ms`).
@@ -495,7 +505,7 @@ src/wire/send_pacer.*        发送侧整形: 有界优先级队列 + stream 令
 src/wire/fec_negotiation.*   会话选项: 客户端的 FEC 请求 / 服务端的校验与夹住 / 定长编解码
 src/tools/fec_tools.*        FEC 自检 + `ga fec-sim` 离线验证台
 src/tools/cli.*              隧道两端的参数表: 解析、角色过滤 (client/server) 与 `--help` 同源
-src/tools/format.h           速率文本自动单位 (Kbps/Mbps), 日志与离线工具共用
+src/tools/format.h           速率文本自动单位 (Kbps/Mbps) 与累计流量单位 (B..PB), 日志与 watch 共用
 src/monitor/monitor.*        本地监控快照结构, GAW1 线格式与编解码 (同版本)
 src/monitor/hub.*            进程内槽位快照 hub + 只读 Unix socket 推送线程
 src/tools/watch.*            `ga watch` 客户端: 自动发现, 仪表盘 TUI (overview/focus/chart/detail) 与 --once
