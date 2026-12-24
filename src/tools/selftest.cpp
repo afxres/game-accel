@@ -46,7 +46,7 @@
 #include "proxy/socks5.h"
 #include "proxy/tcp_protocol.h"
 #include "tools/cli.h"
-#include "tools/fec_tools.h"
+#include "tools/fec_selftest.h"
 #include "tools/format.h"
 #include "tunnel/exit_relay.h"
 #include "tunnel/link_metrics.h"

@@ -431,7 +431,9 @@ src/tunnel/monitor_slot.*    把运行时计数装进 SlotSnapshot (watch 数据
 src/tunnel/runtime.*         隧道两端共用: 块层配置翻译, PSK 读取, 丢片模拟, 事件等待, 帧拼接
 src/tunnel/server.*          `ga tunnel-server`: worker 池与 serve_one_client
 src/tunnel/client.*          `ga tunnel-client`: 握手/重连/本地入口/主循环
-src/tools/fec_tools.*        FEC 自检 + `ga fec-sim` 离线验证台
+src/tools/fec_selftest.*     FEC 层自检项 (`ga selftest` 调用)
+src/tools/fec_sim.*          `ga fec-sim` 离线验证台
+src/tools/fec_test_util.h    自检与 fec-sim 共用的内存会话对/线上片解析
 src/tools/selftest.*         `ga selftest` 纯函数检查 (crypto/carrier/fec/relay/面板格式)
 src/tools/raw_diag.*         `ga raw-*` / `ga tcp-*` fakeTCP 诊断命令
 src/tools/socks_probe.*      `ga socks-probe probe/echo`
@@ -443,7 +445,9 @@ src/tools/format.h           速率文本自动单位 (Kbps/Mbps), 累计流量�
 src/monitor/monitor.*        本地监控快照结构, GAW1 线格式与编解码 (同版本)
 src/monitor/hub.*            进程内槽位快照 hub + 只读 Unix socket 推送线程
 src/tools/watch.*            `ga watch` 客户端: 自动发现, 仪表盘 TUI (overview/focus/chart/detail) 与 --once
-src/tools/watch_render.*     面板纯渲染 (布局/尺寸断点/ASCII/颜色), 单测直接构造快照覆盖
+src/tools/watch_render.*     面板渲染入口 (render_tui / render_once)
+src/tools/watch_render_common.* 面板共用: 行缓冲/边框/数值格式/指标映射
+src/tools/watch_render_overview.cpp / _focus.cpp / _chart.cpp / _detail.cpp  各面板块 (单测直接构造快照覆盖)
 src/proxy/socks5.*           SOCKS5 控制状态机 (UDP ASSOCIATE + CONNECT 移交) + 隧道载荷信封
 src/proxy/tcp_protocol.*     TCP 流代理帧编解码与收发窗口/乱序/FIN 纯状态机
 src/proxy/tcp_stream.*       TCP 流表: SOCKS CONNECT / 静态 TCP 映射 / 出口目标桥接, 流上限/空闲回收/令牌桶

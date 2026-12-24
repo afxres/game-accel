@@ -2,7 +2,7 @@
 #include <vector>
 
 #include "doctest.h"
-#include "tools/fec_tools.h"
+#include "tools/fec_sim.h"
 
 // `ga fec-sim` 的离线验证台.
 //
@@ -24,7 +24,7 @@ int sim(const std::vector<std::string>& args) {
 
 }  // namespace
 
-TEST_SUITE("fec_tools") {
+TEST_SUITE("fec_sim") {
   TEST_CASE("cmd_sim rejects an impossible geometry before running") {
     // k=0: 编码器没有数据片可编.
     CHECK(sim({"--k", "0", "--seconds", "0.02"}) == 2);

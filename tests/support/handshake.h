@@ -10,7 +10,7 @@
 
 // 单测专用: 在内存里跑一遍握手, 拿到两端可用的 Session.
 //
-// 流程与 `fec_tools.cpp` 里的 make_session_pair 相同, 但刻意不引用它 —
+// 流程与 `tools/fec_test_util.h` 的 make_session_pair 相同, 但刻意不引用它 —
 // 那份在匿名命名空间里, 属于 `ga` 的内部结构; 测试一旦依赖它, 改工具层就会
 // 连带改测试, 而这两者本该无关.
 namespace ga::test {

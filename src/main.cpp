@@ -7,7 +7,7 @@
 #include <string>
 
 #include "tools/cli.h"
-#include "tools/fec_tools.h"
+#include "tools/fec_sim.h"
 #include "tools/keygen.h"
 #include "tools/raw_diag.h"
 #include "tools/selftest.h"
