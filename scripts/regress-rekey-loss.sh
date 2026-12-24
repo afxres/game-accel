@@ -9,8 +9,9 @@
 # 业务片一起被丢. 这才是"高丢包率场景"的真实形状.
 #
 # 断言:
-#   · 业务包 ≥90% 回程 (20% 丢包; 副本数从 0 起步, 前 1~2 秒还没有副本,
-#     那一段约丢 5 个, 实测 94%; 不开 FEC 时只剩 (1-20%)² ≈ 64%)
+#   · 业务包 ≥90% 回程 (20% 丢包; 副本数从 0 起步, 前 1~2 秒还没有副本;
+#     120 包时这段固定损失占比大, 统计上会偶发跌破 90%, 因此用 240 包把
+#     启动期摊薄; 不开 FEC 时只剩 (1-20%)² ≈ 64%)
 #   · 至少 3 次 rekey 成功提升, 且 fallback = 0 (重传窗口 3s 足够)
 #   · 两端都不报密钥确认失败 (换代期间旧代仍在收, 不该出现 auth 失败)
 #   · 两端进程都活着
@@ -34,7 +35,7 @@ ECHO_PORT=${GA_RKL_ECHO:-9098}
 FWD_PORT=${GA_RKL_FWD:-27017}
 LOSS=${GA_RKL_LOSS:-20}
 REKEY_MS=${GA_RKL_MS:-2000}
-PACKETS=${GA_RKL_PACKETS:-120}
+PACKETS=${GA_RKL_PACKETS:-240}
 IP_SRV=${IP_SRV:-10.99.0.1}
 IP_CLI=${IP_CLI:-10.99.0.2}
 NS_SRV=${GA_NS_SRV:-ga-srv}
@@ -76,7 +77,7 @@ GA_PORT="$PORT" "$LAB" rstdrop both >/dev/null
 "$BIN" keygen --out "$RUNDIR/psk" >/dev/null || exit 2
 
 ip netns exec "$NS_SRV" "$BIN" socks-probe echo --bind "$IP_SRV" \
-  --port "$ECHO_PORT" --seconds 60 >"$RUNDIR/echo.log" 2>&1 &
+  --port "$ECHO_PORT" --seconds 120 >"$RUNDIR/echo.log" 2>&1 &
 ECHO_PID=$!
 ip netns exec "$NS_SRV" "$BIN" tunnel-server --listen "$PORT" --bind 0.0.0.0 \
   --relay --relay-bind 127.0.0.1 --psk-file "$RUNDIR/psk" \
@@ -109,7 +110,7 @@ fi
 ip netns exec "$NS_SRV" tc qdisc add dev gsrv0 root netem loss "${LOSS}%"
 ip netns exec "$NS_CLI" tc qdisc add dev gcli0 root netem loss "${LOSS}%"
 
-# 120 个包 × 100ms ≈ 12s, 足够 5 次以上 rekey.
+# 240 个包给足时间让 FEC 控制环收敛, 并产生十几次 rekey.
 read -r SENT ECHOED < <(
   ip netns exec "$NS_CLI" python3 - \
     "$FWD_PORT" "$PACKETS" <<'PY'
