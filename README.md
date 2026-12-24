@@ -416,8 +416,11 @@ src/crypto/session_set.*     多代会话集 (cur/staged/retired), rekey 提升�
 src/fec/gf256.*              GF(2^8) 表, Cauchy 行, 求逆 (纯数学, 无任何依赖)
 src/fec/block_codec.*        系统化 (k,m) RS: 编码 / 从任意 k 片重组
 src/fec/shard.h              片头 11 字节 (内层校验, 线上被外层掩码覆盖), 块级 AAD, 块号→nonce
-src/wire/block_link.*        攒块 → 加密 → 切片 → 校验 → 交织 → 发; 收侧槽位, 交付, 观测结算;
-                             分层 (`LayeredSender`: 关键流副本 / 连续流块编码, 共用一条块号序列)
+src/wire/block_link.h        块层公共配置/统计与 BlockSender/BlockReceiver/LayeredSender 接口
+src/wire/block_sender.cpp    发送侧攒块 → 加密 → 切片 → 校验 → 交织 → 发, 反馈对账
+src/wire/block_receiver.cpp  接收侧槽位, 重组, 交付, 观测结算与反馈
+src/wire/critical_parity.cpp 关键类自适应副本控制环 (m 升档/退回判据)
+src/wire/layered_sender.cpp  分层发送器 (关键流副本 / 连续流块编码, 共用一条块号序列)
 src/wire/feedback.*          接收侧观测回传 (44 字节累计计数器, 含分类交付数), 发送侧据差值定倍率
 src/wire/send_pacer.*        发送侧整形: 有界优先级队列 + stream 令牌桶 (critical 直发) + RTT 退让
 src/wire/link_budget.*       路径共享预算: 探测速率, UDP/TCP 分配与丢包折扣, `[link]` 快照同源
