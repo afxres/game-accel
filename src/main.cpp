@@ -521,8 +521,8 @@ std::uint64_t delivered_of(std::uint64_t total, double loss) {
 // loss 丢包 (pre-FEC) amp 倍率 red 冗余 blkmiss 对账失块 crit 关键
 // blk 出块 shard 片 fb 反馈 mchg 改 m rxblk 回向收到块 lost 丢块
 // auth 认证失败 simdrop 模拟丢片 assoc 关联 flows 流 up/down 上行/下行
-// noflow 无流 nores 解析失败 txfail 发送失败 hold 流攒批 gap 流间隔
-// retx 被标成重传的帧 retxB 这些帧的载荷字节 dup 收到的不推进高水位的段
+// noflow 无流 unresolved 解析失败 txfail/sendfail 发送失败 hold 流攒批 gap
+// 流间隔 retx 被标成重传的帧 retxB 这些帧的载荷字节 dup 收到的不推进高水位的段
 //
 // 用户真正要的那块面板: 丢包率, FEC 倍率, 以及"倍率为什么是这个值".
 // 全部取自累计计数器与平滑后的观测, 没有一个数是本地猜的瞬时值.
@@ -2661,7 +2661,7 @@ ServeResult serve_one_client(
     // 在游戏里都是"卡住不动".
     std::printf(
         "[srv%d] relay: flows %zu  up %llu  down %llu  bad %llu  trunc %llu  "
-        "nores %llu  txfail %llu\n",
+        "unresolved %llu  sendfail %llu\n",
         wid, relay->flows.size(), static_cast<unsigned long long>(relay->up),
         static_cast<unsigned long long>(relay->down),
         static_cast<unsigned long long>(relay->malformed),

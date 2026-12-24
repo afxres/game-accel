@@ -108,6 +108,7 @@ Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-
 传输层头, 含 FEC 副本, ACK 和模拟重传, 不是应用载荷速率; 低于 1 Mbps 自动换成 Kbps.
 上行 = 客户端→服务端, 下行相反; 客户端与服务端面板看到的方向一致. `vol` 是自进程启动
 以来上行/下行的累计底层 IP 包字节 (重启清零), 按 1024 进制自动换算 `B/KB/MB/GB/TB/PB`.
+UDP 线缆没有 `rx` / `bad` / `gso` 三个字段 (没有 raw socket 层), 其余字段两种线缆共用.
 
 ### 块层 `[FEC]`
 
@@ -152,16 +153,29 @@ Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-
 | 缩写 | 含义 | 缩写 | 含义 |
 |---|---|---|---|
 | `assoc` | 关联 | `maps` | 静态映射条数 |
-| `flows` | 流 | `up` / `down` | 上行 / 下行 |
-| `noflow` | 无流 | `nores` | 解析失败 |
-| `over` | 超出静态流上限被丢的本地源 | `outer` | 外层头解不开 |
-| `pad` | 控制帧填充字节 | `expired` | 空闲超时回收的流 |
-| `accepted` | 静态 TCP 映射 accept 到的本地连接数 | `acceptfail` | accept 真错误次数 |
+| `flows` | 流 | `up` / `down` | 上行 / 下行包数 |
+| `noflow` | 无流 | `over` | 超出静态流上限被丢的本地源 |
+| `outer` | 外层头解不开 | `pad` | 控制帧填充字节 |
+| `expired` | 空闲超时回收的流 | `accepted` | 静态 TCP 映射 accept 到的本地连接数 |
+| `acceptfail` | accept 真错误次数 | | |
 
 `bad` / `trunc` 在入口行也出现, `dlv` 在块层行也出现, 含义不变. `[tcp-forward]` 只报
 监听入口 (`maps` / `accepted` / `acceptfail`), 每条连接的 open/fail/full/idle 与流量都记在同一条
 `[tcp]` 面板里. `[rekey]` 行的 `init` / `promoted` / `failed` (服务端) 与 `started` /
 `promoted` / `fallback` (客户端) 是次数, 不是缩写.
+
+### 出口中继 `[relay]` (服务端)
+
+| 字段 | 含义 | 字段 | 含义 |
+|---|---|---|---|
+| `flows` | 当前 UDP 流/上限 (64) | `pinned` | 静态映射流/上限 (16) |
+| `up` / `down` | 客户端→目标 / 目标→客户端的包数 | `bad` / `trunc` | 信封解不开 / 回包超长被丢 |
+| `unresolved` | 域名解析失败 | `sendfail` | 出口 sendto 失败 |
+| `bindfail` | 出口 socket 建不出来 | `expired` | 空闲超时回收的流 |
+
+会话结束时服务端还会打两行摘要: `[srvN] relay:` 用同一批计数 (`flows` / `up` / `down` / `bad` /
+`trunc` / `unresolved` / `sendfail`); `[srvN] server done:` 报 `frames out`/`in` (线缆发/收帧),
+`ping` (PONG/PING 次数) 与 `rtt` (最近往返, 无样本写 `n/a`).
 
 ### TCP 代理 `[tcp]`
 
