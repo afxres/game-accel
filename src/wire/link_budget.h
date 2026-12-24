@@ -20,7 +20,7 @@ namespace ga::wire {
 
 // 一条路径的共享预算快照, 只给日志/面板看, 不携带可变状态. 单独抽出来是
 // 为了把 `[link]` 行的字段口径钉在一个地方, 也让阈值/剩余暂停时间这些私有
-// 状态不必在 main.cpp 里重复推导.
+// 状态不必在调用方重复推导.
 struct LinkBudgetStats {
   double rate_bps = 0.0;
   double udp_cap_bps = 0.0;

@@ -21,6 +21,25 @@ inline void bitrate(double mbps, char* out, std::size_t size) {
   }
 }
 
+// 日志 RTT: 只输出日志窗口平均值 (窗口 = --log-ms); instant 只作新鲜度闸门,
+// 5 秒没有 PONG 时整段写 -, 不展示窗口里的旧值.
+inline void rtt_ms(double instant, double avg, char* out, std::size_t size) {
+  if (instant < 0.0 || avg < 0.0) {
+    std::snprintf(out, size, "-");
+    return;
+  }
+  std::snprintf(out, size, "%.1fms", avg);
+}
+
+// 单值百分比: 没有样本写 -, 有样本保留两位.
+inline void pct(bool known, double value, char* out, std::size_t size) {
+  if (!known) {
+    std::snprintf(out, size, "-");
+    return;
+  }
+  std::snprintf(out, size, "%.2f%%", value);
+}
+
 // 累计流量格式化: 1024 进制, B/KB/MB/GB/TB/PB 六档自动换算.
 // 周期日志的 vol 与 `ga watch` 的累计字节共用, 避免两端口径漂移.
 inline void bytes(std::uint64_t n, char* out, std::size_t size) {

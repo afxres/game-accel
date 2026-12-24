@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include "carrier/tcp_state.h"
+
 namespace ga::carrier {
 namespace {
 
@@ -405,6 +407,20 @@ bool RawTcpSocket::recv(ParsedSegment* out, int timeout_ms) {
     }
     pending_ = true;
   }
+}
+
+bool send_pending_segment(RawTcpSocket& sock, TcpMinState& sm,
+                          std::string* err) {
+  std::array<uint8_t, 2048> out{};
+  const size_t n = sm.emit_pending(out);
+  if (n == 0) {
+    if (err != nullptr) {
+      *err = "emit_pending returned 0";
+    }
+    return false;
+  }
+  return sock.send_wire({out.data(), n}, sm.ep().dst_addr, sm.ep().dst_port,
+                        err);
 }
 
 }  // namespace ga::carrier

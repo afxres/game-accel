@@ -88,7 +88,7 @@ inline constexpr bool flow_id_is_pinned(std::uint32_t id) {
   return (id & kFlowIdPinned) != 0;
 }
 
-// 流表上限 (64) 不属于线上格式, 放在 main.cpp 的 relay 一侧: 两端各自淘汰,
+// 流表上限 (64) 不属于线上格式, 放在 tunnel/exit_relay.* 一侧: 两端各自淘汰,
 // 但格式本身对上限无感 — 把它写在这里会诱使别人以为它是协议常量.
 
 struct FlowEnvelope {

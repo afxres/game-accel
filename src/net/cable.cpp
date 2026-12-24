@@ -14,29 +14,14 @@
 #include "carrier/raw_tcp_socket.h"
 #include "carrier/tcp_header.h"
 #include "carrier/tcp_state.h"
+#include "net/addr.h"
 #include "net/udp_socket.h"
+#include "util/clock.h"
 
 namespace ga::net {
 namespace {
 
 using Clock = std::chrono::steady_clock;
-
-uint64_t mono_ns() {
-  return static_cast<uint64_t>(
-      std::chrono::duration_cast<std::chrono::nanoseconds>(
-          Clock::now().time_since_epoch())
-          .count());
-}
-
-std::string ip_str(uint32_t addr) {
-  char buf[16];
-  std::snprintf(buf, sizeof(buf), "%u.%u.%u.%u",
-                static_cast<unsigned>((addr >> 24) & 0xffu),
-                static_cast<unsigned>((addr >> 16) & 0xffu),
-                static_cast<unsigned>((addr >> 8) & 0xffu),
-                static_cast<unsigned>(addr & 0xffu));
-  return buf;
-}
 
 uint32_t addr_of(const sockaddr_storage& ss) {
   const auto* in = reinterpret_cast<const sockaddr_in*>(&ss);
@@ -55,32 +40,6 @@ sockaddr_storage make_addr(uint32_t ip, uint16_t port) {
   in->sin_addr.s_addr = htonl(ip);
   in->sin_port = htons(port);
   return ss;
-}
-
-// 源地址选择: connect 一个 UDP socket 到目标, 读 getsockname. 只做路由查询,
-// 不发包. DNS 会拖进 getaddrinfo/NSS, 破坏全静态构建, 所以只吃点分十进制.
-uint32_t local_ipv4_for(uint32_t dst) {
-  if ((dst >> 24) == 127u) {
-    return 0x7f000001u;
-  }
-  const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-  if (fd < 0) {
-    return 0;
-  }
-  sockaddr_in d{};
-  d.sin_family = AF_INET;
-  d.sin_port = htons(9);
-  d.sin_addr.s_addr = htonl(dst);
-  uint32_t out = 0;
-  if (::connect(fd, reinterpret_cast<const sockaddr*>(&d), sizeof(d)) == 0) {
-    sockaddr_in self{};
-    socklen_t len = sizeof(self);
-    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&self), &len) == 0) {
-      out = ntohl(self.sin_addr.s_addr);
-    }
-  }
-  ::close(fd);
-  return out;
 }
 
 // 密码学安全随机数. 失败必须让调用方知道: ISN 的 secret 不能悄悄退化成
@@ -104,37 +63,13 @@ int syn_retry_delay_ms(int attempt) {
   if (!random_u64(&jitter)) {
     // 重传抖动不是安全参数: 允许退回单调时钟. ISN 的 secret 是 fail-closed
     // 的 (RAND 失败时 open() 直接 kEnvBroken), 这里不会把可预测性带进 ISN.
-    jitter = mono_ns();
+    jitter = ga::util::steady_ns_u64();
   }
   return base + static_cast<int>(jitter % 401ULL);
 }
 
-bool send_pending(ga::carrier::RawTcpSocket& sock, ga::carrier::TcpMinState& sm,
-                  std::string* err) {
-  std::array<uint8_t, 2048> out{};
-  const size_t n = sm.emit_pending(out);
-  if (n == 0) {
-    *err = "emit_pending returned 0";
-    return false;
-  }
-  return sock.send_wire({out.data(), n}, sm.ep().dst_addr, sm.ep().dst_port,
-                        err);
-}
-
-const char* step_name(ga::carrier::TcpStep s) {
-  switch (s) {
-    case ga::carrier::TcpStep::kSendSyn:
-      return "SYN";
-    case ga::carrier::TcpStep::kSendSynAck:
-      return "SYN|ACK";
-    case ga::carrier::TcpStep::kSendAck:
-      return "ACK";
-    case ga::carrier::TcpStep::kSendRst:
-      return "RST";
-    default:
-      return "";
-  }
-}
+using ga::carrier::send_pending_segment;
+using ga::carrier::tcp_step_name;
 
 // ── UDP 线缆 ────────────────────────────────────────────────────────────────
 
@@ -350,14 +285,15 @@ class FakeTcpCable final : public Cable {
       // 一次仍落在主流通告延迟 ACK/大接收卸载的可观察形状内.
       tc.ack_every_bytes = 8 * kMtuPayload;
       sm_ = std::make_unique<ga::carrier::TcpMinState>(
-          false, tc, ga::carrier::generate_isn(ep, secret, mono_ns()),
-          mono_ns());
+          false, tc,
+          ga::carrier::generate_isn(ep, secret, ga::util::steady_ns_u64()),
+          ga::util::steady_ns_u64());
       // 这一个 SYN 已经在上面被读走了. 状态机必须看到它才会发 SYN|ACK —
       // 不喂进去的话, 被动端会一直等"下一个 SYN", 而客户端要等 300-700ms
       // 的重传才把 TCP 握手走完 (实测冷启动 540-640ms 全花在这里).
-      const auto syn_step = sm_->on_inbound(syn, mono_ns());
+      const auto syn_step = sm_->on_inbound(syn, ga::util::steady_ns_u64());
       if (syn_step != ga::carrier::TcpStep::kSendSynAck ||
-          !send_pending(sock_, *sm_, err)) {
+          !send_pending_segment(sock_, *sm_, err)) {
         *err = "cannot answer the claimed SYN";
         return OpenStatus::kNoPeer;
       }
@@ -380,10 +316,11 @@ class FakeTcpCable final : public Cable {
       tc.mss = kMtuPayload;
       tc.ack_every_bytes = 8 * kMtuPayload;
       sm_ = std::make_unique<ga::carrier::TcpMinState>(
-          true, tc, ga::carrier::generate_isn(ep, secret, mono_ns()),
-          mono_ns());
+          true, tc,
+          ga::carrier::generate_isn(ep, secret, ga::util::steady_ns_u64()),
+          ga::util::steady_ns_u64());
       if (sm_->begin() != ga::carrier::TcpStep::kSendSyn ||
-          !send_pending(sock_, *sm_, err)) {
+          !send_pending_segment(sock_, *sm_, err)) {
         return OpenStatus::kEnvBroken;
       }
     }
@@ -410,7 +347,7 @@ class FakeTcpCable final : public Cable {
         if (!cfg.server && !sm_->established() && Clock::now() >= next_syn &&
             retries < 4) {
           ++retries;
-          if (!send_pending(sock_, *sm_, err)) {
+          if (!send_pending_segment(sock_, *sm_, err)) {
             return OpenStatus::kEnvBroken;
           }
           next_syn = Clock::now() +
@@ -452,13 +389,13 @@ class FakeTcpCable final : public Cable {
         *err = "peer restarted TCP handshake with a new SYN";
         return OpenStatus::kNoPeer;
       }
-      const auto step = sm_->on_inbound(seg, mono_ns());
+      const auto step = sm_->on_inbound(seg, ga::util::steady_ns_u64());
       if (step != ga::carrier::TcpStep::kNone) {
-        if (!send_pending(sock_, *sm_, err)) {
+        if (!send_pending_segment(sock_, *sm_, err)) {
           return OpenStatus::kEnvBroken;
         }
         hs_steps_++;
-        (void)step_name(step);  // 保留可读的名字给将来诊断用
+        (void)tcp_step_name(step);  // 保留可读的名字给将来诊断用
       }
     }
     if (!sm_->established()) {
@@ -548,10 +485,10 @@ class FakeTcpCable final : public Cable {
                 .count();
         if (attempted && remain_us <= 0) {
           // 收不到包也要推进延迟 ACK: 1pps 心跳下对端的 ack 字段会冻住几分钟.
-          const auto step = sm_->poll(mono_ns());
+          const auto step = sm_->poll(ga::util::steady_ns_u64());
           if (step != ga::carrier::TcpStep::kNone) {
             std::string err;
-            send_pending(sock_, *sm_, &err);
+            send_pending_segment(sock_, *sm_, &err);
           }
           errno = EAGAIN;
           return -1;
@@ -560,10 +497,10 @@ class FakeTcpCable final : public Cable {
         // 一次探测, 并不等待, 循环就会空转.
         wait = remain_us <= 0 ? 0 : static_cast<int>((remain_us + 999) / 1000);
       } else if (attempted) {
-        const auto step = sm_->poll(mono_ns());
+        const auto step = sm_->poll(ga::util::steady_ns_u64());
         if (step != ga::carrier::TcpStep::kNone) {
           std::string err;
-          send_pending(sock_, *sm_, &err);
+          send_pending_segment(sock_, *sm_, &err);
         }
         errno = EAGAIN;
         return -1;
@@ -573,10 +510,10 @@ class FakeTcpCable final : public Cable {
       attempted = true;
       if (!got_one) {
         if (!timed) {
-          const auto step = sm_->poll(mono_ns());
+          const auto step = sm_->poll(ga::util::steady_ns_u64());
           if (step != ga::carrier::TcpStep::kNone) {
             std::string err;
-            send_pending(sock_, *sm_, &err);
+            send_pending_segment(sock_, *sm_, &err);
           }
           errno = EAGAIN;
           return -1;
@@ -615,10 +552,10 @@ class FakeTcpCable final : public Cable {
           !seg.payload.empty() && seg.payload.size() <= kMtuPayload;
       const uint32_t seg_seq = seg.seq;
 
-      const auto step = sm_->on_inbound(seg, mono_ns());
+      const auto step = sm_->on_inbound(seg, ga::util::steady_ns_u64());
       if (step != ga::carrier::TcpStep::kNone) {
         std::string err;
-        send_pending(sock_, *sm_, &err);
+        send_pending_segment(sock_, *sm_, &err);
       }
       if (!has_payload) {
         continue;  // 纯 ACK, 或超长畸形段
@@ -677,8 +614,9 @@ class FakeTcpCable final : public Cable {
 
   std::string describe() const override {
     const uint16_t local_port = sm_ ? sm_->ep().src_port : cfg_.port;
-    return "faketcp " + ip_str(local_addr_) + ":" + std::to_string(local_port) +
-           " <-> " + ip_str(peer_addr_) + ":" + std::to_string(peer_port_);
+    return "faketcp " + format_ipv4(local_addr_) + ":" +
+           std::to_string(local_port) + " <-> " + format_ipv4(peer_addr_) +
+           ":" + std::to_string(peer_port_);
   }
 
  private:

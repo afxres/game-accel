@@ -150,4 +150,11 @@ class RawTcpSocket {
   uint64_t rx_gro_split_ = 0;
 };
 
+class TcpMinState;
+
+// 把状态机刚生成的 pending 段序列化并发出去. 线缆与 raw/tcp 诊断命令共用,
+// 避免两处各自再拼一次 send_wire 的参数.
+bool send_pending_segment(RawTcpSocket& sock, TcpMinState& sm,
+                          std::string* err);
+
 }  // namespace ga::carrier

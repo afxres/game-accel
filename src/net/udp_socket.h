@@ -3,11 +3,16 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string>
 
 namespace ga::net {
+
+// 单次接收缓冲上限 (与 MTU 对齐): 超过的 datagram 按 MSG_TRUNC 计数丢弃,
+// 不截断转发. 命令行错误文案与主循环缓冲共用这一份.
+inline constexpr std::size_t kMaxDatagram = 1500;
 
 // Thin wrapper over a non-blocking UDP socket.
 //

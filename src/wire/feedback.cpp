@@ -1,31 +1,14 @@
 #include "wire/feedback.h"
 
+#include "util/bytes.h"
+
 namespace ga::wire {
 namespace {
 
-void put_u16(std::uint8_t* p, std::uint16_t v) {
-  p[0] = static_cast<std::uint8_t>((v >> 8) & 0xffu);
-  p[1] = static_cast<std::uint8_t>(v & 0xffu);
-}
-
-std::uint16_t get_u16(const std::uint8_t* p) {
-  return static_cast<std::uint16_t>((static_cast<std::uint16_t>(p[0]) << 8) |
-                                    static_cast<std::uint16_t>(p[1]));
-}
-
-void put_u32(std::uint8_t* p, std::uint32_t v) {
-  p[0] = static_cast<std::uint8_t>((v >> 24) & 0xffu);
-  p[1] = static_cast<std::uint8_t>((v >> 16) & 0xffu);
-  p[2] = static_cast<std::uint8_t>((v >> 8) & 0xffu);
-  p[3] = static_cast<std::uint8_t>(v & 0xffu);
-}
-
-std::uint32_t get_u32(const std::uint8_t* p) {
-  return (static_cast<std::uint32_t>(p[0]) << 24) |
-         (static_cast<std::uint32_t>(p[1]) << 16) |
-         (static_cast<std::uint32_t>(p[2]) << 8) |
-         static_cast<std::uint32_t>(p[3]);
-}
+using ga::util::get_u16;
+using ga::util::get_u32;
+using ga::util::put_u16;
+using ga::util::put_u32;
 
 }  // namespace
 

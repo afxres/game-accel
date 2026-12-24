@@ -15,23 +15,13 @@
 // 一个错误的值上. 配置夹取更安静 — 夹住是对的, 但夹了不留痕迹就等于参数
 // 错了一直没人知道.
 
+using ga::test::SessionPair;
 using ga::wire::BlockConfig;
 using ga::wire::BlockSender;
 using ga::wire::Feedback;
 using ga::wire::LayeredSender;
 
 namespace {
-
-struct Fixture {
-  std::unique_ptr<ga::crypto::Session> tx;
-  std::unique_ptr<ga::crypto::Session> rx;
-  bool ready = false;
-
-  Fixture() {
-    ga::crypto::Psk psk{};
-    ready = ga::test::make_session_pair(psk, &tx, &rx);
-  }
-};
 
 BlockConfig base_cfg() {
   BlockConfig cfg;
@@ -86,7 +76,7 @@ void setup_adaptive_loss(LayeredSender& snd, double p, std::int64_t now_ns) {
 
 TEST_SUITE("block_link") {
   TEST_CASE("首份反馈只建基线, 不算擦除率") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockSender snd(f.tx.get(), base_cfg());
     snd.on_feedback(baseline(), 0);
@@ -100,7 +90,7 @@ TEST_SUITE("block_link") {
   }
 
   TEST_CASE("反馈块计数倒退 → fb_stale 自增且决策不动") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockSender snd(f.tx.get(), base_cfg());
     snd.on_feedback(baseline(), 0);
@@ -113,7 +103,7 @@ TEST_SUITE("block_link") {
   }
 
   TEST_CASE("累计量做差: 跳过的反馈不影响区间擦除率") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockSender snd(f.tx.get(), base_cfg());
     snd.on_feedback(baseline(), 0);
@@ -129,7 +119,7 @@ TEST_SUITE("block_link") {
   }
 
   TEST_CASE("对端擦除率上升 → parity 上调且 parity_changes 自增") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockSender snd(f.tx.get(), base_cfg());
     snd.on_feedback(baseline(), 0);
@@ -145,7 +135,7 @@ TEST_SUITE("block_link") {
   }
 
   TEST_CASE("反馈里没有新片 → fb_stale, 而不是当成 0% 擦除") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockSender snd(f.tx.get(), base_cfg());
     snd.on_feedback(baseline(), 0);
@@ -156,7 +146,7 @@ TEST_SUITE("block_link") {
   }
 
   TEST_CASE("反馈的游程差值进入 burst_ratio") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockSender snd(f.tx.get(), base_cfg());
     snd.on_feedback(baseline(), 0);
@@ -173,7 +163,7 @@ TEST_SUITE("block_link") {
   }
 
   TEST_CASE("shard_min=0 夹到 1") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig cfg = base_cfg();
     cfg.shard_min = 0;
@@ -182,7 +172,7 @@ TEST_SUITE("block_link") {
   }
 
   TEST_CASE("shard_max 小于 shard_min 时夹到 shard_min") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig cfg = base_cfg();
     cfg.shard_min = 100;
@@ -192,7 +182,7 @@ TEST_SUITE("block_link") {
   }
 
   TEST_CASE("shard_max 超线缆上限 → 夹到 kMaxShardBody 且计数") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig cfg = base_cfg();
     cfg.shard_max = ga::wire::kMaxShardBody + 1;
@@ -203,7 +193,7 @@ TEST_SUITE("block_link") {
   }
 
   TEST_CASE("interleave=0 夹到 1, 超 8 夹到 8 (两端都夹)") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig zero = base_cfg();
     zero.interleave = 0;
@@ -217,7 +207,7 @@ TEST_SUITE("block_link") {
   }
 
   TEST_CASE("garbage datagram bumps rx_shards_malformed") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     ga::wire::BlockReceiver rx(f.rx.get(), base_cfg());
     const std::array<std::uint8_t, 8> junk{};
@@ -226,7 +216,7 @@ TEST_SUITE("block_link") {
   }
 
   TEST_CASE("a record frame on the shard path is counted as outer_bad") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     ga::wire::BlockReceiver rx(f.rx.get(), base_cfg());
     const std::array<std::uint8_t, 8> payload{'x', 0, 0, 0, 0, 0, 0, 0};
@@ -240,7 +230,7 @@ TEST_SUITE("block_link") {
   }
 
   TEST_CASE("shard body longer than shard_max bumps malformed") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig tx_cfg = base_cfg();
     tx_cfg.shard_max = 1200;
@@ -259,7 +249,7 @@ TEST_SUITE("block_link") {
   }
 
   TEST_CASE("duplicate shard bumps rx_shards_dup") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig cfg = base_cfg();
     cfg.shard_max = 1200;
@@ -282,7 +272,7 @@ TEST_SUITE("block_link") {
   // 独立实现. 两边一旦分叉, 症状是"块比配置的死线晚半拍"— 不报错, 只是
   // 延迟悄悄变差. 所以这里钉的是契约本身: 睡到它给的时刻, poll 必须出块.
   TEST_CASE("发送侧死线 = 开块时刻 + 攒批上限, 睡到点再 poll 一定出块") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig cfg = base_cfg();
     cfg.block_delay_ns = 12'000'000;
@@ -304,7 +294,7 @@ TEST_SUITE("block_link") {
   }
 
   TEST_CASE("接收侧死线 = 半块开槽时刻 + 重组死线, 到期 poll 才记超时") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig cfg = base_cfg();
     cfg.shard_max = 1200;
@@ -334,7 +324,7 @@ TEST_SUITE("block_link") {
   }
 
   TEST_CASE("重组死线从最近一片到达起算, 整形拉开的片不会把块判死") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig cfg = base_cfg();
     cfg.shard_max = 1200;
@@ -363,7 +353,7 @@ TEST_SUITE("block_link") {
   }
 
   TEST_CASE("宽限期过期后的历史单片重放不建槽, 不驱逐活跃块, 不污染反馈") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig cfg = base_cfg();
     cfg.k = 3;
@@ -431,7 +421,7 @@ TEST_SUITE("block_link") {
   }
 
   TEST_CASE("peer_m_stream 只在整块通过 AEAD 认证交付后才更新") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig cfg = base_cfg();
     cfg.k = 2;
@@ -456,7 +446,7 @@ TEST_SUITE("block_link") {
   }
 
   TEST_CASE("宽限期内的迟到尾片仍可落回已交付槽位") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig cfg = base_cfg();
     cfg.k = 2;
@@ -496,7 +486,7 @@ TEST_SUITE("block_link") {
 namespace {
 
 struct CritRig {
-  Fixture f;
+  SessionPair f;
   std::unique_ptr<ga::wire::LayeredSender> snd;
   std::vector<std::vector<std::uint8_t>> out;
   std::array<std::uint8_t, 8> pkt{};
@@ -637,7 +627,7 @@ TEST_SUITE("critical adaptive parity") {
 // 每片只在 due_ns 之后放行; 死线与实际放行一一对应; flush 收尾不被间隔拖住.
 TEST_SUITE("critical parity gap") {
   TEST_CASE("校验片按 1ms 依次发出, 死线逐个推进") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig sc;
     sc.k = 6;
@@ -670,7 +660,7 @@ TEST_SUITE("critical parity gap") {
   }
 
   TEST_CASE("后封出的关键块数据片不被前一块的校验片堵住") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig sc;
     sc.k = 6;
@@ -691,7 +681,7 @@ TEST_SUITE("critical parity gap") {
   }
 
   TEST_CASE("flush 收尾绕过间隔, 一次吐出剩余副本") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig sc;
     sc.k = 6;
@@ -707,7 +697,7 @@ TEST_SUITE("critical parity gap") {
   }
 
   TEST_CASE("间隔为 0 时仍一次全吐") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig sc;
     sc.k = 6;
@@ -728,7 +718,7 @@ TEST_SUITE("critical parity gap") {
 // ── 空输入, 畸形片头, 退化配置 ─────────────────────────────────────────────
 TEST_SUITE("block link malformed") {
   TEST_CASE("空载荷 / 空出口 / 不存在的块号都是无害的") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig cfg = base_cfg();
     cfg.block_delay_ns = 0;  // 走 effective_hold_ns 的 <=0 分支
@@ -754,7 +744,7 @@ TEST_SUITE("block link malformed") {
   }
 
   TEST_CASE("参数自相矛盾装不下时丢包并计入 dropped_oversize") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig cfg = base_cfg();
     cfg.k = 1;
@@ -772,7 +762,7 @@ TEST_SUITE("block link malformed") {
   }
 
   TEST_CASE("流式交织凑不够组时按 hold 上限退化放行") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig cfg = base_cfg();
     cfg.block_delay_ns = 12'000'000;
@@ -801,7 +791,7 @@ TEST_SUITE("block link malformed") {
   }
 
   TEST_CASE("畸形片头全部计入 rx_shards_malformed 且不产出数据") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig cfg = base_cfg();
     cfg.k = 2;
@@ -868,7 +858,7 @@ TEST_SUITE("block link malformed") {
 
 TEST_SUITE("adaptive relay sender") {
   TEST_CASE("干净稀疏 60Hz: 直通 k=1 m=0, 不攒批") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig sc;
     sc.k = 6;
@@ -894,7 +884,7 @@ TEST_SUITE("adaptive relay sender") {
   }
 
   TEST_CASE("密集流在丢包反馈后加冗余, 不再裸发") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig sc;
     sc.k = 6;
@@ -947,7 +937,7 @@ TEST_SUITE("adaptive relay sender") {
   }
 
   TEST_CASE("低丢包密集流同样直发: 不进池、不加副本") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig sc = adaptive_cfg();
     auto snd = std::make_unique<LayeredSender>(
@@ -972,7 +962,7 @@ TEST_SUITE("adaptive relay sender") {
   }
 
   TEST_CASE("密集池到期 flush 走块编码并暴露死线") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig sc = adaptive_cfg();
     auto snd = std::make_unique<LayeredSender>(
@@ -1002,7 +992,7 @@ TEST_SUITE("adaptive relay sender") {
   }
 
   TEST_CASE("池满在死线之前触发 flush") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig sc = adaptive_cfg(8000, 128);
     sc.k = 2;
@@ -1028,7 +1018,7 @@ TEST_SUITE("adaptive relay sender") {
   }
 
   TEST_CASE("多个 flow 各自成块, 不混进同一个 FEC 块") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig sc = adaptive_cfg();
     BlockConfig rx_cfg = sc;
@@ -1097,7 +1087,7 @@ TEST_SUITE("adaptive relay sender") {
   }
 
   TEST_CASE("stream 实测残损超目标时退回 k=1 副本") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig sc = adaptive_cfg();
     auto snd = std::make_unique<LayeredSender>(
@@ -1127,7 +1117,7 @@ TEST_SUITE("adaptive relay sender") {
   }
 
   TEST_CASE("高丢包密集池直接选 k=1 副本而非块编码") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig sc = adaptive_cfg();
     auto snd = std::make_unique<LayeredSender>(
@@ -1154,7 +1144,7 @@ TEST_SUITE("adaptive relay sender") {
   }
 
   TEST_CASE("低丢包直发路径的超大帧降级并计数") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig sc = adaptive_cfg();
     auto snd = std::make_unique<LayeredSender>(
@@ -1173,7 +1163,7 @@ TEST_SUITE("adaptive relay sender") {
   }
 
   TEST_CASE("稀疏丢包路径的超大帧同样降级") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig sc = adaptive_cfg();
     auto snd = std::make_unique<LayeredSender>(
@@ -1191,7 +1181,7 @@ TEST_SUITE("adaptive relay sender") {
   }
 
   TEST_CASE("池内超大帧无法副本编码时改走块编码") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig sc = adaptive_cfg();
     auto snd = std::make_unique<LayeredSender>(
@@ -1214,7 +1204,7 @@ TEST_SUITE("adaptive relay sender") {
   }
 
   TEST_CASE("add_deferred 单帧超过块容量时计入 dropped_oversize") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig sc = adaptive_cfg(8000, 128);
     sc.k = 2;  // 块容量 2*128-16 = 240 字节
@@ -1227,7 +1217,7 @@ TEST_SUITE("adaptive relay sender") {
   }
 
   TEST_CASE("同一轮 poll 里 critical 片排在 stream 片之前") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig sc = adaptive_cfg();
     auto snd = std::make_unique<LayeredSender>(
@@ -1278,7 +1268,7 @@ TEST_SUITE("adaptive relay sender") {
   }
 
   TEST_CASE("低丢包密集流按 stream 优先级排队, 关键包先出") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig sc = adaptive_cfg();
     auto snd = std::make_unique<LayeredSender>(
@@ -1321,7 +1311,7 @@ TEST_SUITE("adaptive relay sender") {
   }
 
   TEST_CASE("稀疏流单次短间隔不被降级成 stream") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig sc = adaptive_cfg();
     auto snd = std::make_unique<LayeredSender>(
@@ -1362,7 +1352,7 @@ TEST_SUITE("adaptive relay sender") {
   }
 
   TEST_CASE("拥塞期密集流强制块编码且不加副本") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig sc = adaptive_cfg();
     auto snd = std::make_unique<LayeredSender>(
@@ -1392,7 +1382,7 @@ TEST_SUITE("adaptive relay sender") {
   }
 
   TEST_CASE("密集流偶发长间隔不抢关键流优先级") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig sc = adaptive_cfg();
     auto snd = std::make_unique<LayeredSender>(
@@ -1433,7 +1423,7 @@ TEST_SUITE("adaptive relay sender") {
   }
 
   TEST_CASE("自适应流状态表有界, 超出上限后淘汰最旧条目") {
-    Fixture f;
+    SessionPair f;
     REQUIRE(f.ready);
     BlockConfig sc = adaptive_cfg();
     auto snd = std::make_unique<LayeredSender>(

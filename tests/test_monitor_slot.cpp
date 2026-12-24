@@ -1,0 +1,54 @@
+#include <cstdint>
+
+#include "doctest.h"
+#include "net/cable.h"
+#include "tunnel/monitor_slot.h"
+
+// 把运行时计数装进 watch 快照槽位. 字段映射错不会报错, 只会让面板显示
+// 另一个实例/另一个口径的数.
+
+using ga::tunnel::LinkMetrics;
+using ga::tunnel::make_monitor_slot;
+using ga::tunnel::ProtoRates;
+
+TEST_SUITE("monitor_slot") {
+  TEST_CASE("make_monitor_slot maps cable, metrics and per-protocol rates") {
+    auto cable = ga::net::make_cable(ga::net::CableKind::kUdp);
+    REQUIRE(cable != nullptr);
+
+    LinkMetrics m;
+    m.tx_mbps = 1.5;
+    m.rx_mbps = 2.5;
+    m.rtt_ms = 10.0;
+    m.rtt_10s_ms = 12.0;
+    m.closs_10s_known = true;
+    m.closs_10s = 1.25;
+    m.ploss_10s_known = false;
+
+    ProtoRates proto;
+    proto.tcp_tx_mbps = 3.0;
+    proto.tcp_rx_mbps = 4.0;
+    proto.udp_tx_mbps = 5.0;
+    proto.udp_rx_mbps = 6.0;
+
+    const ga::monitor::SlotSnapshot s = make_monitor_slot(
+        *cable, m, nullptr, false, 64, nullptr, nullptr, nullptr, proto, 12345);
+    CHECK(s.active == 1);
+    CHECK(s.sampled_ns == 12345);
+    CHECK(s.cable_kind == 0);
+    CHECK(s.tx_mbps == doctest::Approx(1.5));
+    CHECK(s.rx_mbps == doctest::Approx(2.5));
+    CHECK(s.rtt_ms == doctest::Approx(10.0));
+    CHECK(s.rtt_10s_ms == doctest::Approx(12.0));
+    CHECK(s.closs_pct == doctest::Approx(1.25));
+    CHECK(s.ploss_pct == doctest::Approx(-1.0));
+    CHECK(s.rloss_pct == doctest::Approx(-1.0));
+    CHECK(s.hbloss_pct == doctest::Approx(-1.0));
+    CHECK(s.tcp_tx_mbps == doctest::Approx(3.0));
+    CHECK(s.tcp_rx_mbps == doctest::Approx(4.0));
+    CHECK(s.udp_tx_mbps == doctest::Approx(5.0));
+    CHECK(s.udp_rx_mbps == doctest::Approx(6.0));
+    CHECK(s.tcp_active == 0);
+    CHECK(s.fec_enabled == 0);
+  }
+}

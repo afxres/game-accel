@@ -46,4 +46,23 @@ inline bool make_session_pair(const crypto::Psk& psk,
   return true;
 }
 
+// 测试里常用的固定字节 PSK.
+inline crypto::Psk psk_filled(std::uint8_t b) {
+  crypto::Psk psk{};
+  psk.fill(b);
+  return psk;
+}
+
+// 一对已握手完成的 Session; 构造失败时 ready 为 false.
+struct SessionPair {
+  std::unique_ptr<crypto::Session> tx;  // 发起方, 发
+  std::unique_ptr<crypto::Session> rx;  // 响应方, 收
+  bool ready = false;
+
+  SessionPair() {
+    crypto::Psk psk{};
+    ready = make_session_pair(psk, &tx, &rx);
+  }
+};
+
 }  // namespace ga::test

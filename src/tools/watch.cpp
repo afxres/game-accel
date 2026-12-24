@@ -28,6 +28,7 @@
 
 #include "monitor/monitor.h"
 #include "tools/watch_render.h"
+#include "util/clock.h"
 
 namespace ga::watch {
 namespace {
@@ -35,12 +36,6 @@ namespace {
 volatile sig_atomic_t g_quit = 0;
 
 void on_signal(int /*sig*/) { g_quit = 1; }
-
-std::int64_t now_ns() {
-  return std::chrono::duration_cast<std::chrono::nanoseconds>(
-             std::chrono::steady_clock::now().time_since_epoch())
-      .count();
-}
 
 std::string base_name(const std::string& path) {
   std::string p = path;
@@ -119,9 +114,9 @@ bool read_exact_timeout(int fd, std::uint8_t* dst, std::size_t n,
                         int timeout_ms) {
   std::size_t off = 0;
   const std::int64_t deadline =
-      now_ns() + static_cast<std::int64_t>(timeout_ms) * 1'000'000;
+      ga::util::steady_ns() + static_cast<std::int64_t>(timeout_ms) * 1'000'000;
   while (off < n) {
-    const std::int64_t left = deadline - now_ns();
+    const std::int64_t left = deadline - ga::util::steady_ns();
     if (left <= 0) {
       return false;
     }
@@ -181,7 +176,7 @@ void apply_snapshot(Conn* c, const monitor::Snapshot& snap, bool paused) {
   }
   c->snap = snap;
   c->have = true;
-  c->last_rx_ns = now_ns();
+  c->last_rx_ns = ga::util::steady_ns();
   const std::size_t n =
       std::min<std::size_t>(snap.slots.size(), c->history.size());
   for (std::size_t i = 0; i < n; ++i) {
@@ -283,7 +278,7 @@ void pump_conn(Conn* c, const char* watch_build, bool paused) {
 }
 
 void try_reconnect(Conn* c, const char* watch_build, bool paused) {
-  const std::int64_t now = now_ns();
+  const std::int64_t now = ga::util::steady_ns();
   if (c->fd >= 0 || now < c->next_retry_ns) {
     return;
   }
@@ -423,7 +418,7 @@ int run_once(const std::vector<std::string>& paths, const char* build) {
     }
     c.snap = snap;
     c.have = true;
-    c.last_rx_ns = now_ns();
+    c.last_rx_ns = ga::util::steady_ns();
     conns.push_back(std::move(c));
   }
   const int loaded = static_cast<int>(std::count_if(
@@ -548,7 +543,7 @@ int cmd_watch(int argc, char** argv, const char* build) {
   std::int64_t next_retry_scan_ns = 0;
 
   while (g_quit == 0) {
-    const std::int64_t now = now_ns();
+    const std::int64_t now = ga::util::steady_ns();
     if (now >= next_retry_scan_ns) {
       for (Conn& c : conns) {
         if (c.fd < 0 && now >= c.next_retry_ns) {
@@ -698,7 +693,7 @@ int cmd_watch(int argc, char** argv, const char* build) {
       }
     }
 
-    const std::int64_t after = now_ns();
+    const std::int64_t after = ga::util::steady_ns();
     int cols = 0;
     int rows = 0;
     term_size(&cols, &rows);

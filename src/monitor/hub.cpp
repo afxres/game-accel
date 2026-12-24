@@ -14,14 +14,10 @@
 #include <limits>
 #include <vector>
 
+#include "util/clock.h"
+
 namespace ga::monitor {
 namespace {
-
-std::int64_t now_ns() {
-  return std::chrono::duration_cast<std::chrono::nanoseconds>(
-             std::chrono::steady_clock::now().time_since_epoch())
-      .count();
-}
 
 bool send_all(int fd, const std::vector<std::uint8_t>& data) {
   std::size_t off = 0;
@@ -52,7 +48,7 @@ MonitorHub::MonitorHub(Role role, std::uint32_t workers, const char* build) {
   header_.role = static_cast<std::uint32_t>(role);
   header_.workers = workers;
   header_.pid = static_cast<std::int32_t>(::getpid());
-  header_.start_ns = now_ns();
+  header_.start_ns = ga::util::steady_ns();
   header_.sampled_ns = header_.start_ns;
   if (build != nullptr) {
     std::snprintf(header_.build, sizeof(header_.build), "%s", build);
@@ -70,10 +66,10 @@ void MonitorHub::publish(std::uint32_t slot,
   next.active = 1;
   next.seq = ++slots_[slot].seq;
   if (next.sampled_ns <= 0) {
-    next.sampled_ns = now_ns();
+    next.sampled_ns = ga::util::steady_ns();
   }
   slots_[slot] = next;
-  header_.sampled_ns = now_ns();
+  header_.sampled_ns = ga::util::steady_ns();
   ++header_.epoch;
 }
 
@@ -83,7 +79,7 @@ void MonitorHub::clear(std::uint32_t slot) {
     return;
   }
   slots_[slot] = SlotSnapshot{};
-  header_.sampled_ns = now_ns();
+  header_.sampled_ns = ga::util::steady_ns();
   ++header_.epoch;
 }
 

@@ -396,7 +396,10 @@ capabilities, `ExecStart=run.sh` + `ExecStopPost=teardown.sh`). 客户端只有*
 ## 目录
 
 ```
-src/main.cpp                 子命令入口 (version / selftest / keygen / tunnel-* / udp-echo / socks-probe / raw-* / tcp-* / watch / stats-sim)
+src/main.cpp                 子命令入口 (参数分派, usage, version 与覆盖率钩子)
+src/util/bytes.h             大端编解码原语 (put/get u16/u32/u64), 握手/反馈/流帧/选项共用
+src/util/clock.h             单调/墙钟时间换算 (纳秒与毫秒), 主循环/线缆/监控共用
+src/net/addr.*               IPv4 文本格式化, 路由源地址查询, 回环判定
 src/net/udp_socket.*         非阻塞 UDP 封装 (喂字节/吐字节, 不带协议状态)
 src/net/tcp_listener.*       非阻塞 TCP 监听/accept 封装 (只持 fd, 供 --tcp-forward 用)
 src/net/forward_spec.h       静态 UDP/TCP 端口映射 spec 解析 (同一语法)
@@ -407,8 +410,8 @@ src/net/cable.*              线缆抽象: UdpCable (透传)/ FakeTcpCable (握�
 src/metrics/loss_monitor.*   观测层: 四个丢包率, 游程聚集度, 倍率控制环 (不依赖网络对象)
 src/crypto/keys.*            EVP 原语封装: HKDF-SHA256, ChaCha20-Poly1305, X25519, PSK 编解码
 src/crypto/record.*          外层头 seed|masked, 帧格式, nonce 推导, 8192 位重放窗口 (先查后提交)
-src/crypto/handshake.*       三帧随机定长握手 (128–255 B), 转录哈希, 四把密钥的派生
-src/crypto/session.*         握手状态机 + 记录层 (外层头 unwrap, seal/open, 填充帧, 块模式, 统计)
+src/crypto/handshake.*       三帧随机定长握手 (128–255 B), 转录哈希, 四把密钥的派生, 握手状态机
+src/crypto/session.*         记录层 (外层头 unwrap, seal/open, 填充帧, 块模式, 统计)
 src/crypto/session_set.*     多代会话集 (cur/staged/retired), rekey 提升判据与按代试解
 src/fec/gf256.*              GF(2^8) 表, Cauchy 行, 求逆 (纯数学, 无任何依赖)
 src/fec/block_codec.*        系统化 (k,m) RS: 编码 / 从任意 k 片重组
@@ -420,9 +423,23 @@ src/wire/send_pacer.*        发送侧整形: 有界优先级队列 + stream 令
 src/wire/link_budget.*       路径共享预算: 探测速率, UDP/TCP 分配与丢包折扣, `[link]` 快照同源
 src/wire/rate_probe.*        速率探测环: 积压且 RTT 干净才抬速, 越线暂停/退让/冷却
 src/wire/fec_negotiation.*   会话选项: 客户端的 FEC 请求 / 服务端的校验与夹住 / 定长编解码
+src/tunnel/probe.*           PING/PONG 探活载荷编解码与发送
+src/tunnel/exit_relay.*      出口中继流表 / DNS 缓存 / 目标解析 (一条流一个 UDP socket)
+src/tunnel/link_metrics.*    链路观测窗口: rtt / 丢包率 / 线速与对账
+src/tunnel/panels.*          [FEC]/[CABLE]/[link]/[tcp] 周期面板打印
+src/tunnel/monitor_slot.*    把运行时计数装进 SlotSnapshot (watch 数据源)
+src/tunnel/runtime.*         隧道两端共用: 块层配置翻译, PSK 读取, 丢片模拟, 事件等待, 帧拼接
+src/tunnel/server.*          `ga tunnel-server`: worker 池与 serve_one_client
+src/tunnel/client.*          `ga tunnel-client`: 握手/重连/本地入口/主循环
 src/tools/fec_tools.*        FEC 自检 + `ga fec-sim` 离线验证台
+src/tools/selftest.*         `ga selftest` 纯函数检查 (crypto/carrier/fec/relay/面板格式)
+src/tools/raw_diag.*         `ga raw-*` / `ga tcp-*` fakeTCP 诊断命令
+src/tools/socks_probe.*      `ga socks-probe probe/echo`
+src/tools/stats_sim.*        `ga stats-sim` 离线核算
+src/tools/udp_echo.*         `ga udp-echo` loopback 冒烟
+src/tools/keygen.*           `ga keygen` PSK 生成
 src/tools/cli.*              隧道两端的参数表: 解析、角色过滤 (client/server) 与 `--help` 同源
-src/tools/format.h           速率文本自动单位 (Kbps/Mbps) 与累计流量单位 (B..PB), 日志与 watch 共用
+src/tools/format.h           速率文本自动单位 (Kbps/Mbps), 累计流量单位 (B..PB), 日志与 watch 共用
 src/monitor/monitor.*        本地监控快照结构, GAW1 线格式与编解码 (同版本)
 src/monitor/hub.*            进程内槽位快照 hub + 只读 Unix socket 推送线程
 src/tools/watch.*            `ga watch` 客户端: 自动发现, 仪表盘 TUI (overview/focus/chart/detail) 与 --once
@@ -434,7 +451,7 @@ src/carrier/tcp_header.*     fakeTCP 的 IPv4+TCP 头构造/解析, seq 回绕�
 src/carrier/tcp_state.*      最小 TCP 状态机 (三次握手 + seq/ack 推进; 无重传, 无流控)
 src/carrier/raw_tcp_socket.* raw socket + BPF 过滤 + GRO 拆包
 scripts/netns-lab.sh         双 namespace 测试台 (用法见 docs/OPERATIONS.md)
-scripts/                     其余为开发脚本: 提交前体检 (check-*.sh)、回归 (regress-*.sh) 与老发行版构建 (build-trixie.sh)
+scripts/                     其余为开发脚本: 提交前体检 (check-*.sh)、回归 (regress-*.sh, 共用 regress-lib.sh) 与老发行版构建 (build-trixie.sh)
                              体检与回归的选跑/断言/root 要求见 AGENTS.md 的"提交前检查"一节与各脚本头部; 构建用法见 docs/OPERATIONS.md
 deploy/install.sh            自包含安装: 二进制/配置/PSK/服务单元 (不覆盖已有配置与密钥; --profile 装多实例之一)
 deploy/run.sh                读 ga.conf → 装 RST 抑制规则 (nft / iptables) → exec bin/ga; GA_DRY_RUN=1 只打印命令行; 带 profile 时锚到 profiles/<name>/

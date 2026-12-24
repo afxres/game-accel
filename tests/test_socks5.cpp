@@ -11,6 +11,7 @@
 
 #include "doctest.h"
 #include "proxy/socks5.h"
+#include "support/net.h"
 
 // SOCKS5 控制连接与信封的单元覆盖.
 //
@@ -24,31 +25,8 @@
 namespace {
 
 using ga::proxy::Socks5Server;
-
-int tcp_connect(std::uint16_t port) {
-  const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (fd < 0) {
-    return -1;
-  }
-  sockaddr_in a{};
-  a.sin_family = AF_INET;
-  a.sin_port = htons(port);
-  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  if (::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
-    ::close(fd);
-    return -1;
-  }
-  return fd;
-}
-
-sockaddr_storage loopback(std::uint16_t port) {
-  sockaddr_storage ss{};
-  auto* in = reinterpret_cast<sockaddr_in*>(&ss);
-  in->sin_family = AF_INET;
-  in->sin_port = htons(port);
-  in->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  return ss;
-}
+using ga::test::connect_loopback;
+using ga::test::loopback_addr;
 
 // 一边推进服务端状态机, 一边收它写回来的字节.
 //
@@ -132,9 +110,9 @@ TEST_CASE("socks5: UDP ASSOCIATE 成功, BND 是 relay 端点") {
   std::string err;
   REQUIRE(srv.listen(0, "127.0.0.1", &err));
   constexpr std::uint16_t kRelayPort = 40000;
-  srv.set_relay_endpoint(loopback(kRelayPort));
+  srv.set_relay_endpoint(loopback_addr(kRelayPort));
 
-  const int c = tcp_connect(srv.port());
+  const int c = connect_loopback(srv.port());
   REQUIRE(c >= 0);
   REQUIRE(greet(&srv, c));
 
@@ -168,7 +146,7 @@ TEST_CASE("socks5: CONNECT 被明确拒绝(rep=0x07)") {
   Socks5Server srv;
   std::string err;
   REQUIRE(srv.listen(0, "127.0.0.1", &err));
-  const int c = tcp_connect(srv.port());
+  const int c = connect_loopback(srv.port());
   REQUIRE(c >= 0);
   REQUIRE(greet(&srv, c));
 
@@ -197,7 +175,7 @@ TEST_CASE("socks5: CONNECT 移交给回调, fd 与目标原样交出") {
         got_fd = req.fd;
         got_target = std::move(req.target);
       });
-  const int c = tcp_connect(srv.port());
+  const int c = connect_loopback(srv.port());
   REQUIRE(c >= 0);
   REQUIRE(greet(&srv, c));
 
@@ -235,7 +213,7 @@ TEST_CASE("socks5: 未知 ATYP 回 0x08") {
   Socks5Server srv;
   std::string err;
   REQUIRE(srv.listen(0, "127.0.0.1", &err));
-  const int c = tcp_connect(srv.port());
+  const int c = connect_loopback(srv.port());
   REQUIRE(c >= 0);
   REQUIRE(greet(&srv, c));
 
@@ -254,7 +232,7 @@ TEST_CASE("socks5: 没有可接受的认证方式时回 0xFF 并关闭") {
   Socks5Server srv;
   std::string err;
   REQUIRE(srv.listen(0, "127.0.0.1", &err));
-  const int c = tcp_connect(srv.port());
+  const int c = connect_loopback(srv.port());
   REQUIRE(c >= 0);
 
   // 只提供 GSSAPI(0x01). 我们不支持任何需要认证的方法, 必须直接拒绝,
@@ -274,7 +252,7 @@ TEST_CASE("socks5: 版本号不对就直接断开, 不回任何字节") {
   Socks5Server srv;
   std::string err;
   REQUIRE(srv.listen(0, "127.0.0.1", &err));
-  const int c = tcp_connect(srv.port());
+  const int c = connect_loopback(srv.port());
   REQUIRE(c >= 0);
 
   const std::uint8_t g[3] = {0x04, 1, 0x00};  // SOCKS4 的 greeting
@@ -290,7 +268,7 @@ TEST_CASE("socks5: 分片到达的 greeting 要等齐再处理") {
   Socks5Server srv;
   std::string err;
   REQUIRE(srv.listen(0, "127.0.0.1", &err));
-  const int c = tcp_connect(srv.port());
+  const int c = connect_loopback(srv.port());
   REQUIRE(c >= 0);
 
   // 只发 VER 一个字节. 服务端必须留着连接等 (半包是 TCP 的常态, 不是错误),
@@ -317,7 +295,7 @@ TEST_CASE("socks5: 控制连接超过上限时拒绝新连接而不是拖垮自�
 
   std::vector<int> fds;
   for (int i = 0; i < 33; ++i) {  // kMaxConns = 32
-    const int fd = tcp_connect(srv.port());
+    const int fd = connect_loopback(srv.port());
     REQUIRE(fd >= 0);
     fds.push_back(fd);
   }
@@ -369,7 +347,7 @@ TEST_CASE("socks5: 信封与 sockaddr 的双向转换") {
   using ga::proxy::envelope_addr_to_sockaddr;
   using ga::proxy::write_envelope;
 
-  const sockaddr_storage v4 = loopback(4042);
+  const sockaddr_storage v4 = loopback_addr(4042);
   std::vector<std::uint8_t> buf;
   const std::uint8_t payload[3] = {1, 2, 3};
   REQUIRE(write_envelope(v4, payload, &buf));
@@ -408,7 +386,7 @@ TEST_CASE("socks5: 流前缀 isolate 内层信封") {
 
   std::vector<std::uint8_t> buf;
   const std::uint8_t payload[2] = {0xAA, 0xBB};
-  REQUIRE(write_flow_envelope(7, loopback(53), payload, &buf));
+  REQUIRE(write_flow_envelope(7, loopback_addr(53), payload, &buf));
   CHECK(buf.size() == 4 + 1 + 4 + 2 + 2);
 
   FlowEnvelope fe;
@@ -418,14 +396,14 @@ TEST_CASE("socks5: 流前缀 isolate 内层信封") {
   CHECK(fe.env.data.size() == 2);
 
   // 静态映射标记位不影响解析, 只影响淘汰策略
-  REQUIRE(write_flow_envelope(ga::proxy::kFlowIdPinned | 3, loopback(53),
+  REQUIRE(write_flow_envelope(ga::proxy::kFlowIdPinned | 3, loopback_addr(53),
                               payload, &buf));
   REQUIRE(parse_flow_envelope(buf, &fe));
   CHECK(ga::proxy::flow_id_is_pinned(fe.flow_id));
   CHECK(ga::proxy::flow_id_base(fe.flow_id) == 3);
 
   // flow_id 0 是"没有流"的哨兵: 写和读都必须拒绝
-  CHECK_FALSE(write_flow_envelope(0, loopback(53), payload, &buf));
+  CHECK_FALSE(write_flow_envelope(0, loopback_addr(53), payload, &buf));
   const std::uint8_t zero[11] = {0, 0, 0, 0, ga::proxy::kAtypIpv4, 1, 2,
                                  3, 4, 0, 53};
   CHECK_FALSE(parse_flow_envelope(zero, &fe));
@@ -443,7 +421,7 @@ TEST_CASE("socks5: UDP 请求头剥离与 FRAG 拒绝") {
 
   std::vector<std::uint8_t> req;
   const std::uint8_t payload[2] = {'o', 'k'};
-  REQUIRE(write_udp_request(loopback(53), payload, &req));
+  REQUIRE(write_udp_request(loopback_addr(53), payload, &req));
   CHECK(req.size() == 3 + 1 + 4 + 2 + 2);
 
   std::span<const std::uint8_t> env;
@@ -511,7 +489,7 @@ TEST_CASE("socks5: 控制连接的各种畸形输入") {
     Socks5Server srv;
     std::string err;
     REQUIRE(srv.listen(0, "127.0.0.1", &err));
-    const int c = tcp_connect(srv.port());
+    const int c = connect_loopback(srv.port());
     REQUIRE(c >= 0);
     const std::uint8_t partial[3] = {ga::proxy::kSocksVersion, 2,
                                      ga::proxy::kMethodNoAuth};
@@ -533,7 +511,7 @@ TEST_CASE("socks5: 控制连接的各种畸形输入") {
     Socks5Server srv;
     std::string err;
     REQUIRE(srv.listen(0, "127.0.0.1", &err));
-    const int c = tcp_connect(srv.port());
+    const int c = connect_loopback(srv.port());
     REQUIRE(c >= 0);
     REQUIRE(greet(&srv, c));
     const std::uint8_t req[10] = {0x04, ga::proxy::kCmdUdpAssociate, 0,
@@ -550,8 +528,8 @@ TEST_CASE("socks5: 控制连接的各种畸形输入") {
     Socks5Server srv;
     std::string err;
     REQUIRE(srv.listen(0, "127.0.0.1", &err));
-    srv.set_relay_endpoint(loopback(40001));
-    const int c = tcp_connect(srv.port());
+    srv.set_relay_endpoint(loopback_addr(40001));
+    const int c = connect_loopback(srv.port());
     REQUIRE(c >= 0);
     REQUIRE(greet(&srv, c));
     const std::uint8_t head[5] = {ga::proxy::kSocksVersion,
@@ -576,8 +554,8 @@ TEST_CASE("socks5: 控制连接的各种畸形输入") {
     Socks5Server srv;
     std::string err;
     REQUIRE(srv.listen(0, "127.0.0.1", &err));
-    srv.set_relay_endpoint(loopback(40002));
-    const int c = tcp_connect(srv.port());
+    srv.set_relay_endpoint(loopback_addr(40002));
+    const int c = connect_loopback(srv.port());
     REQUIRE(c >= 0);
     REQUIRE(greet(&srv, c));
     std::uint8_t req[22] = {ga::proxy::kSocksVersion,
@@ -597,10 +575,10 @@ TEST_CASE("socks5: 控制连接的各种畸形输入") {
     Socks5Server srv;
     std::string err;
     REQUIRE(srv.listen(0, "127.0.0.1", &err));
-    sockaddr_storage any = loopback(40003);
+    sockaddr_storage any = loopback_addr(40003);
     reinterpret_cast<sockaddr_in*>(&any)->sin_addr.s_addr = htonl(INADDR_ANY);
     srv.set_relay_endpoint(any);
-    const int c = tcp_connect(srv.port());
+    const int c = connect_loopback(srv.port());
     REQUIRE(c >= 0);
     REQUIRE(greet(&srv, c));
     const std::uint8_t req[10] = {ga::proxy::kSocksVersion,
@@ -633,7 +611,7 @@ TEST_CASE("socks5: 控制连接的各种畸形输入") {
     sockaddr_storage bad_ep{};
     bad_ep.ss_family = AF_UNIX;
     srv.set_relay_endpoint(bad_ep);
-    const int c = tcp_connect(srv.port());
+    const int c = connect_loopback(srv.port());
     REQUIRE(c >= 0);
     REQUIRE(greet(&srv, c));
     const std::uint8_t req[10] = {ga::proxy::kSocksVersion,

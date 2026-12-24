@@ -1,22 +1,24 @@
 #include "proxy/tcp_protocol.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
+
+#include "util/bytes.h"
 
 namespace ga::proxy::tcp {
 namespace {
 
 void put_u32(std::vector<std::uint8_t>* out, std::uint32_t v) {
-  out->push_back(static_cast<std::uint8_t>((v >> 24) & 0xffu));
-  out->push_back(static_cast<std::uint8_t>((v >> 16) & 0xffu));
-  out->push_back(static_cast<std::uint8_t>((v >> 8) & 0xffu));
-  out->push_back(static_cast<std::uint8_t>(v & 0xffu));
+  std::array<std::uint8_t, 4> buf{};
+  ga::util::put_u32(buf.data(), v);
+  out->insert(out->end(), buf.begin(), buf.end());
 }
 
 void put_u64(std::vector<std::uint8_t>* out, std::uint64_t v) {
-  for (int i = 7; i >= 0; --i) {
-    out->push_back(static_cast<std::uint8_t>((v >> (i * 8)) & 0xffu));
-  }
+  std::array<std::uint8_t, 8> buf{};
+  ga::util::put_u64(buf.data(), v);
+  out->insert(out->end(), buf.begin(), buf.end());
 }
 
 bool get_u32(std::span<const std::uint8_t> in, std::size_t off,
@@ -24,10 +26,7 @@ bool get_u32(std::span<const std::uint8_t> in, std::size_t off,
   if (off + 4 > in.size()) {
     return false;
   }
-  *out = (static_cast<std::uint32_t>(in[off]) << 24) |
-         (static_cast<std::uint32_t>(in[off + 1]) << 16) |
-         (static_cast<std::uint32_t>(in[off + 2]) << 8) |
-         static_cast<std::uint32_t>(in[off + 3]);
+  *out = ga::util::get_u32(in.data() + off);
   return true;
 }
 
@@ -36,11 +35,7 @@ bool get_u64(std::span<const std::uint8_t> in, std::size_t off,
   if (off + 8 > in.size()) {
     return false;
   }
-  std::uint64_t v = 0;
-  for (std::size_t i = 0; i < 8; ++i) {
-    v = (v << 8) | static_cast<std::uint64_t>(in[off + i]);
-  }
-  *out = v;
+  *out = ga::util::get_u64(in.data() + off);
   return true;
 }
 

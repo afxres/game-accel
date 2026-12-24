@@ -19,8 +19,9 @@ namespace ga::net {
 // 分层理由见 docs/DESIGN.md 的"分层与边界"一节.
 //
 // 两条线不是双栈竞速: 同一时刻只用一条. 服务端多客户端靠每个 worker 各持
-// 一根线缆 (见 main.cpp 的 AcceptGate). UDP 仅作 loopback 调试对照 (单机
-// 上 raw socket 会被内核 RST 掉, 见 docs/OPERATIONS.md 的"netns 测试台"一节).
+// 一根线缆 (见 net/accept_gate.h 的 AcceptGate). UDP 仅作 loopback 调试对照
+// (单机 上 raw socket 会被内核 RST 掉, 见 docs/OPERATIONS.md 的"netns
+// 测试台"一节).
 
 enum class CableKind { kUdp, kFakeTcp };
 

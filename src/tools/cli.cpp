@@ -23,10 +23,6 @@
 namespace ga::cli {
 namespace {
 
-// 接收缓冲上限 (同 main.cpp). 只在 --shard-max 的错误文案里用到: 它要解释
-// 上限的来处, 而不是给这个数当第二份定义.
-constexpr int kMaxDatagram = 1500;
-
 bool parse_int_value(const char* name, const char* value, int* out,
                      std::string* err) {
   int v = 0;
@@ -813,8 +809,9 @@ bool validate_tunnel_args(const TunnelArgs& args, std::string* err) {
       args.shard_max > static_cast<int>(ga::wire::kMaxShardBody)) {
     std::snprintf(
         buf, sizeof(buf),
-        "--shard-max must be in 64..%zu (outer header %zu B, datagram %d)",
-        ga::wire::kMaxShardBody, ga::crypto::kOuterHdrLen, kMaxDatagram);
+        "--shard-max must be in 64..%zu (outer header %zu B, datagram %zu)",
+        ga::wire::kMaxShardBody, ga::crypto::kOuterHdrLen,
+        ga::net::kMaxDatagram);
     *err = buf;
     return false;
   }

@@ -20,8 +20,9 @@ namespace ga::net {
 // - 同源 IP 最多 kMaxPendingPerIp 个未认证槽位; 分布式伪造源 IP 靠部署侧
 //   nftables SYN 限速 (见 README.md 的"防火墙"一节).
 //
-// 拆成独立文件是为了能直接单测 (原先在 main.cpp 里够不着, 只能进 selftest).
-// 背景与理由见 docs/DESIGN.md 的"claim_peer 认领 + 必须比较源端口"一节.
+// 拆成独立文件是为了能直接单测 (原先是 main.cpp 的内部类型, 单测够不着, 只能进
+// selftest). 背景与理由见 docs/DESIGN.md 的"claim_peer 认领 +
+// 必须比较源端口"一节.
 inline constexpr std::int64_t kPreemptUnauthGraceNs = 2'000'000'000;
 inline constexpr std::int64_t kPreemptAuthGraceNs = 3'000'000'000;
 inline constexpr std::size_t kMaxPendingPerIp = 2;

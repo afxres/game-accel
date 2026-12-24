@@ -83,7 +83,7 @@ socks-udp 同时比对面板与 netem 设定, 两边都在骗人的时候才会�
 - `src/carrier/` 是冻结层 (理由见 `docs/DESIGN.md` 硬约束 1). 想改它, 先说明为什么载荷层或调度层做不到.
 - 依赖只有 `libcrypto`. 不引 `libssl`, 不引第三方网络库. 这条**只约束 `ga` 的依赖面**:
   测试目标可以用 vendored 的单头 doctest (`tests/third_party/`, MIT), 它只被 `ga_tests`
-  链接, `ga` 一行都不沾. 纯函数的轻量断言仍优先写 `main.cpp` 的 `check(名称, 条件)`;
+  链接, `ga` 一行都不沾. 纯函数的轻量断言仍优先写 `tools/selftest.cpp` 的 `check(名称, 条件)`;
   需要构造对象, 喂畸形字节的, 写进 `tests/`, 别把 selftest 撑成第二个测试框架.
 - **新增一条路径, 先问"它失败时哪个计数器会动".** 这个仓库最贵的 bug 全是静默失败:
   截断, `seal()` 返回 false, `send` 返回值没人看, 面板整段被 `if` 关掉. 要么计数, 要么打印,

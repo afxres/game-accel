@@ -41,6 +41,22 @@ enum class TcpStep : uint8_t {
   kSendRst,
 };
 
+// 诊断输出用的步骤名; kNone 返回空串.
+inline const char* tcp_step_name(TcpStep step) {
+  switch (step) {
+    case TcpStep::kSendSyn:
+      return "SYN";
+    case TcpStep::kSendSynAck:
+      return "SYN|ACK";
+    case TcpStep::kSendAck:
+      return "ACK";
+    case TcpStep::kSendRst:
+      return "RST";
+    default:
+      return "";
+  }
+}
+
 struct TcpMinConfig {
   Endpoints ep;  // src_* = us, dst_* = peer
   uint16_t mss = 1400;

@@ -1,0 +1,22 @@
+#pragma once
+
+#include <sys/socket.h>
+
+#include <cstdint>
+#include <string>
+
+// IPv4 地址文本与路由查询. 从 main 的 raw 诊断与 net/cable 里重复的两份
+// 实现收敛到这里; 不做 DNS (会拖进 getaddrinfo/NSS, 破坏全静态构建).
+namespace ga::net {
+
+// host byte order 的 IPv4 → 点分十进制.
+std::string format_ipv4(std::uint32_t addr);
+
+// 内核去往 dst 时会选的源地址. 用 connect 过的 UDP socket 做路由查询,
+// 不发包; 只接受 IPv4 字面量.
+std::uint32_t local_ipv4_for(std::uint32_t dst);
+
+// 是否回环目标 (仅 IPv4 127.0.0.0/8).
+bool is_loopback_addr(const sockaddr_storage& ss);
+
+}  // namespace ga::net

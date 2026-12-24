@@ -18,6 +18,18 @@ std::string bitrate_str(double mbps) {
   return buf;
 }
 
+std::string rtt_str(double instant, double avg) {
+  char buf[24];
+  ga::fmt::rtt_ms(instant, avg, buf, sizeof(buf));
+  return buf;
+}
+
+std::string pct_str(bool known, double pct) {
+  char buf[24];
+  ga::fmt::pct(known, pct, buf, sizeof(buf));
+  return buf;
+}
+
 }  // namespace
 
 TEST_SUITE("format") {
@@ -33,6 +45,14 @@ TEST_SUITE("format") {
     CHECK(bytes_str(1024ull * 1024 * 1024 * 1024) == "1.00TB");
     CHECK(bytes_str(1024ull * 1024 * 1024 * 1024 * 1024) == "1.00PB");
     CHECK(bytes_str(2ull * 1024 * 1024 * 1024 * 1024 * 1024) == "2.00PB");
+  }
+
+  TEST_CASE("rtt_ms / pct: 无样本写 -, 有样本保留固定小数") {
+    CHECK(rtt_str(-1.0, -1.0) == "-");
+    CHECK(rtt_str(96.8, -1.0) == "-");
+    CHECK(rtt_str(96.8, 107.6) == "107.6ms");
+    CHECK(pct_str(false, 0.0) == "-");
+    CHECK(pct_str(true, 12.5) == "12.50%");
   }
 
   TEST_CASE("bitrate: Kbps/Mbps 两档与两位小数") {

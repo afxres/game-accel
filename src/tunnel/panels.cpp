@@ -1,0 +1,273 @@
+#include "tunnel/panels.h"
+
+#include <cstdio>
+#include <cstring>
+
+#include "tools/format.h"
+
+namespace ga::tunnel {
+
+// 面板字段缩写 (日志全英文, 靠缩写压宽度; 对照表见 README.md 的"日志字段"一节):
+// rx 收包 dlv 交付 tx 发帧 bad 畸形 gso GRO 拆
+// loss 丢包 (pre-FEC) amp 倍率 red 冗余 blkmiss 对账失块 crit 关键
+// blk 出块 shard 片 fb 反馈 mchg 改 m rxblk 回向收到块 lost 丢块
+// auth 认证失败 simdrop 模拟丢片 assoc 关联 flows 流 up/down 上行/下行
+// noflow 无流 unresolved 解析失败 txfail/sendfail 发送失败 hold 流攒批 gap
+// 流间隔 retx 被标成重传的帧 retxB 这些帧的载荷字节 dup 收到的不推进高水位的段
+//
+// 用户真正要的那块面板: 丢包率, FEC 倍率, 以及"倍率为什么是这个值".
+// 全部取自累计计数器与平滑后的观测, 没有一个数是本地猜的瞬时值.
+void print_block_panel(const char* who, double elapsed_s,
+                       ga::wire::LayeredSender* tx, ga::wire::BlockReceiver* rx,
+                       const LinkSim& sim, std::int64_t tns) {
+  const auto& st = tx->stream().stats();
+  const auto& cr = tx->critical().stats();
+  const auto& snap = tx->stream().snapshot(tns);
+  const auto& obs = tx->observed();
+  const auto& rs = rx->stats();
+  // 实测倍率直接从 BlockStats 算: 它是封块时累加的"真上线字节 / 载荷字节",
+  // 含片头, tag, 填充与校验片, 不依赖观测层窗口滚动的时机.
+  //
+  // 必须**两类合计**. 只算连续流的话, --critical 下所有包都走关键流, 面板
+  // 会显示 0.00x — 开着 4 副本却看不见倍率, 正好把用户要的那个数藏起来,
+  // 而且不报任何错. 出块/片数同理, 否则纯关键流会显示 0/0.
+  const std::uint64_t payload_bytes = st.payload + cr.payload;
+  const std::uint64_t wire_bytes = st.wire + cr.wire;
+  const double amp = payload_bytes > 0 ? static_cast<double>(wire_bytes) /
+                                             static_cast<double>(payload_bytes)
+                                       : 0.0;
+  const std::uint8_t k = tx->stream().target_k();
+  const std::uint8_t m = tx->stream().parity();
+  // 关键类的档位与上限是两个数, 必须分开打: m=0/3 表示"上限够用, 现在不需要
+  // 副本", 而 m=3/3 表示"已经在满档跑". 只看一个数会把这两种状态读成一样.
+  const auto& ctl = tx->critical_ctl();
+  const std::uint8_t cm = tx->critical().parity();
+  const std::uint64_t st_ok = delivered_of(st.blocks, obs.stream_loss);
+  // 关键类按"已定论"报: 块号被对端交付前沿覆盖的那些块. 用它做分母, 分子
+  // 就是交付数, 差值恰好是整块全丢 — 不再有"封了还在路上"的虚账.
+  const std::uint64_t cr_total = tx->critical_settled();
+  const std::uint64_t cr_ok =
+      obs.crit_delivered < cr_total ? obs.crit_delivered : cr_total;
+
+  // pre-FEC 是**连续流控制环**从反馈里学到的估计. 纯 --critical 时连续流一块
+  // 都没有, 这个数会是 0.00% — 不是"没丢包", 是"这条口径没有样本". 显示
+  // n/a 而不是 0, 避免把"没测"读成"测出来是零". 关键流的擦除要看下面那行
+  // 的\"关键 X/Y\"对账与模拟丢片数.
+  char loss_str[32];
+  if (st.blocks > 0) {
+    std::snprintf(loss_str, sizeof(loss_str), "%5.2f%%",
+                  snap.pre_fec_loss_slow * 100.0);
+  } else if (tx->adaptive() && ctl.have_sample()) {
+    std::snprintf(loss_str, sizeof(loss_str), "%5.2f%%",
+                  ctl.loss_estimate() * 100.0);
+  } else {
+    std::snprintf(loss_str, sizeof(loss_str), "  n/a ");
+  }
+
+  // 两行面板的前缀必须等宽: 第一行带耗时, 第二行只补空格. 别手写空格数 —
+  // 耗时过 999.9s 后 %5.1f 会变成 6 列, 手写的第二行立刻错位.
+  char head1[64];
+  char head2[64];
+  std::snprintf(head1, sizeof(head1), "[%s FEC %5.1fs]", who, elapsed_s);
+  std::snprintf(head2, sizeof(head2), "[%s FEC", who);
+  const std::size_t head_used = std::strlen(head2);
+  const std::size_t head_width = std::strlen(head1);
+  if (head_width > head_used + 1 && head_width < sizeof(head2)) {
+    std::memset(head2 + head_used, ' ', head_width - head_used - 1);
+    head2[head_width - 1] = ']';
+    head2[head_width] = '\0';
+  }
+  std::printf(
+      "%s loss %s  amp %.2fx  red m=%u/%u (%.0f%%)  crit m=%u/%u  "
+      "dlv %llu/%llu (blkmiss %5.2f%%)  crit %llu/%llu  hold %.2fms / gap "
+      "%.2fms\n",
+      head1, loss_str, amp, static_cast<unsigned>(m), static_cast<unsigned>(k),
+      k > 0 ? 100.0 * static_cast<double>(m) / static_cast<double>(k) : 0.0,
+      static_cast<unsigned>(cm), static_cast<unsigned>(ctl.max_parity()),
+      static_cast<unsigned long long>(st_ok),
+      static_cast<unsigned long long>(st.blocks), obs.stream_loss * 100.0,
+      static_cast<unsigned long long>(cr_ok),
+      static_cast<unsigned long long>(cr_total),
+      static_cast<double>(tx->stream().hold_limit_ns()) / 1e6,
+      static_cast<double>(st.gap_ns) / 1e6);
+  // 第二行的 mchg 是"流/关键"两个控制环各自改了几次; rxm 是**对端**在本方向
+  // 实际发的校验片数 (从片头读), 也就是面板上的下行 m.
+  const auto& ps = tx->pace_stats();
+  char pace_buf[24];
+  ga::fmt::bitrate(ps.rate_bps / 1e6, pace_buf, sizeof(pace_buf));
+  std::printf(
+      "%s blk %llu / %llu shard  fb %llu (mchg %llu+%llu)  rxm %u/%u  "
+      "rxblk %llu (lost %llu)  auth %llu  simdrop %llu/%llu (%.1f%%)  "
+      "pace %s q %llu drop %llu/%llu bko %llu\n",
+      head2, static_cast<unsigned long long>(st.blocks + cr.blocks),
+      static_cast<unsigned long long>(st.shards + cr.shards),
+      static_cast<unsigned long long>(st.fb_received),
+      static_cast<unsigned long long>(st.parity_changes),
+      static_cast<unsigned long long>(cr.parity_changes + ctl.changes()),
+      static_cast<unsigned>(rs.peer_m_stream),
+      static_cast<unsigned>(rs.peer_m_crit),
+      static_cast<unsigned long long>(rs.rx_blocks_ok),
+      static_cast<unsigned long long>(rs.rx_blocks_lost),
+      static_cast<unsigned long long>(rs.rx_auth_fail),
+      static_cast<unsigned long long>(sim.dropped),
+      static_cast<unsigned long long>(sim.offered),
+      sim.offered > 0 ? 100.0 * static_cast<double>(sim.dropped) /
+                            static_cast<double>(sim.offered)
+                      : 0.0,
+      pace_buf, static_cast<unsigned long long>(ps.queued_bytes),
+      static_cast<unsigned long long>(ps.dropped_stream),
+      static_cast<unsigned long long>(ps.dropped_critical),
+      static_cast<unsigned long long>(ps.backed_off));
+  std::fflush(stdout);
+}
+
+// 线缆层单独一行. 和块面板分开打印: 块面板只在"块/片有变化"时才刷,
+// 而链路卡死时恰恰是块数不再变化的时候 — 把线缆计数绑在块面板上,
+// 正好会在最需要它的那一刻沉默.
+void print_cable_panel(const char* who, const ga::net::Cable& cable,
+                       const LinkMetrics& m, bool client_side) {
+  // UDP 没有 raw socket 这一层, "收包/畸形/GRO 拆"三个数在那边恒为 0.
+  // 打出来只会让人以为"一个包都没到", 所以按线缆类型分两种口径.
+  if (cable.kind() == ga::net::CableKind::kFakeTcp) {
+    std::printf(
+        "[%s CABLE] rx %llu  dlv %llu  tx %llu  txfail %llu  bad %llu  gso "
+        "%llu",
+        who, static_cast<unsigned long long>(cable.rx_packets()),
+        static_cast<unsigned long long>(cable.rx_frames()),
+        static_cast<unsigned long long>(cable.tx_frames()),
+        static_cast<unsigned long long>(cable.tx_failed()),
+        static_cast<unsigned long long>(cable.rx_malformed()),
+        static_cast<unsigned long long>(cable.rx_gro_split()));
+  } else {
+    std::printf("[%s CABLE] dlv %llu  tx %llu  txfail %llu  trunc %llu", who,
+                static_cast<unsigned long long>(cable.rx_frames()),
+                static_cast<unsigned long long>(cable.tx_frames()),
+                static_cast<unsigned long long>(cable.tx_failed()),
+                static_cast<unsigned long long>(cable.rx_truncated()));
+  }
+  // 上行 = 客户端→服务端, 下行 = 服务端→客户端; 服务端面板的 tx/rx 与客户端
+  // 相反, 所以按角色映射, 两个面板看到的方向一致. 日志用日志窗口平均值.
+  const double up_mbps = client_side ? m.tx_avg_mbps : m.rx_avg_mbps;
+  const double down_mbps = client_side ? m.rx_avg_mbps : m.tx_avg_mbps;
+  char up_rate[24];
+  char down_rate[24];
+  ga::fmt::bitrate(up_mbps, up_rate, sizeof(up_rate));
+  ga::fmt::bitrate(down_mbps, down_rate, sizeof(down_rate));
+  std::printf("  up %s  down %s", up_rate, down_rate);
+  char up_vol[24];
+  char down_vol[24];
+  ga::fmt::bytes(client_side ? cable.tx_ip_bytes() : cable.rx_ip_bytes(),
+                 up_vol, sizeof(up_vol));
+  ga::fmt::bytes(client_side ? cable.rx_ip_bytes() : cable.tx_ip_bytes(),
+                 down_vol, sizeof(down_vol));
+  std::printf("  vol %s/%s", up_vol, down_vol);
+  // 延迟和丢包放在同一条"链路健康"行里, log_ms 周期必打 (块面板只在计数
+  // 变化时刷, 链路卡死时反而沉默). 所有平均值都按日志窗口 (--log-ms) 统计;
+  // 没有样本写 -:
+  //   closs 关键流交付丢包 (post-FEC)
+  //   rloss 关键流片级丢包 (pre-FEC, 只含接收侧看见过的块)
+  //   ploss 严格全量外层包丢失率 (pre-FEC, 含整块全丢)
+  //   hbloss 心跳丢包 (PING/PONG 对账; 直通模式下前三个没有口径, 看这个)
+  // rtt 只打日志窗口平均值; 瞬时与窗口明细在 `ga watch`.
+  char rtt[32];
+  ga::fmt::rtt_ms(m.rtt_ms, m.rtt_10s_ms, rtt, sizeof(rtt));
+  std::printf("  rtt %s", rtt);
+  char closs[48];
+  char rloss[48];
+  char ploss[48];
+  char hbloss[48];
+  ga::fmt::pct(m.closs_10s_known, m.closs_10s, closs, sizeof(closs));
+  ga::fmt::pct(m.rloss_10s_known, m.rloss_10s, rloss, sizeof(rloss));
+  ga::fmt::pct(m.ploss_10s_known, m.ploss_10s, ploss, sizeof(ploss));
+  ga::fmt::pct(m.hbloss_10s_known, m.hbloss_10s, hbloss, sizeof(hbloss));
+  std::printf("  closs %s  rloss %s  ploss %s  hbloss %s", closs, rloss, ploss,
+              hbloss);
+  // 模拟重传只在真的发生过时出现. tx_retx 与对端的 rx_dups 应当接近相等
+  // (差值就是重传那一帧自己又丢了); 差得远说明标签位置或高水位逻辑有问题.
+  if (cable.tx_retx() != 0 || cable.rx_dups() != 0) {
+    std::printf("  retx %llu  retxB %llu  dup %llu",
+                static_cast<unsigned long long>(cable.tx_retx()),
+                static_cast<unsigned long long>(cable.tx_retx_bytes()),
+                static_cast<unsigned long long>(cable.rx_dups()));
+  }
+  std::printf("\n");
+  std::fflush(stdout);
+}
+
+// 共享预算自己的面板: `g` 只在 `[tcp]` 出现, `pace` 只在 `[FEC]` 出现, 且
+// 两者命名与单位不同, "这条路径探测到多少, 分给谁"没有一个统一的家. 这行只
+// 在确实有消费方 (开了 FEC 整形或 --tcp) 时打印, 避免直通模式每拍输出一条
+// 永远停在初始值的 4 Mbps.
+void print_link_panel(const char* who, const ga::wire::LinkBudget& budget,
+                      std::int64_t now_ns) {
+  const ga::wire::LinkBudgetStats s = budget.stats(now_ns);
+  char rtt_base[32] = "-";
+  char thr[32] = "-";
+  if (s.have_rtt) {
+    std::snprintf(rtt_base, sizeof(rtt_base), "%.2fms", s.rtt_base_ms);
+    std::snprintf(thr, sizeof(thr), "%.2fms", s.rtt_threshold_ms);
+  }
+  char loss[24] = "-";
+  if (s.loss >= 0.0) {
+    std::snprintf(loss, sizeof(loss), "%.1f%%", s.loss * 100.0);
+  }
+  const std::int64_t paused_ms = (s.paused_remaining_ns + 999'999) / 1'000'000;
+  const std::int64_t cong_ms = (s.congested_remaining_ns + 999'999) / 1'000'000;
+  char rate_buf[24];
+  char udp_cap_buf[24];
+  char udp_tx_buf[24];
+  char tcp_buf[24];
+  ga::fmt::bitrate(s.rate_bps / 1e6, rate_buf, sizeof(rate_buf));
+  ga::fmt::bitrate(s.udp_cap_bps / 1e6, udp_cap_buf, sizeof(udp_cap_buf));
+  ga::fmt::bitrate(s.udp_recent_bps / 1e6, udp_tx_buf, sizeof(udp_tx_buf));
+  ga::fmt::bitrate(s.tcp_budget_bps / 1e6, tcp_buf, sizeof(tcp_buf));
+  std::printf(
+      "[%s][link] rate %s  bo %llu  rtt_base %s  thr %s  udp_cap %s  "
+      "udp_tx %s  tcp %s  loss %s  paused %lldms  cong %lldms\n",
+      who, rate_buf, static_cast<unsigned long long>(s.backed_off), rtt_base,
+      thr, udp_cap_buf, udp_tx_buf, tcp_buf, loss,
+      static_cast<long long>(paused_ms), static_cast<long long>(cong_ms));
+  std::fflush(stdout);
+}
+
+void print_tcp_panel(const char* who,
+                     const ga::proxy::TcpStreamManager::Stats& s,
+                     std::size_t active, int max_streams, double rate_kbps,
+                     std::uint64_t backoffs, double global_kbps,
+                     std::size_t window_bytes) {
+  char rate_buf[24];
+  char global_buf[24];
+  ga::fmt::bitrate(rate_kbps / 1000.0, rate_buf, sizeof(rate_buf));
+  ga::fmt::bitrate(global_kbps / 1000.0, global_buf, sizeof(global_buf));
+  std::printf(
+      "[%s][tcp] streams %zu/%d  tx %llu  rx %llu  open %llu  fail %llu  "
+      "timeout %llu  connfail %llu  full %llu  idle %llu  retx %llu/%llu  "
+      "ack %llu  rst %llu/%llu  unk %llu  bad %llu  txsfail %llu  fderr %llu  "
+      "thr %llu  rate %s  bo %llu  g %s  win %zu  fast %llu  "
+      "wlim %llu\n",
+      who, active, max_streams,
+      static_cast<unsigned long long>(s.tx_data_bytes),
+      static_cast<unsigned long long>(s.rx_data_bytes),
+      static_cast<unsigned long long>(s.open_ok),
+      static_cast<unsigned long long>(s.open_fail),
+      static_cast<unsigned long long>(s.open_timeout),
+      static_cast<unsigned long long>(s.connect_fail),
+      static_cast<unsigned long long>(s.rejected_full),
+      static_cast<unsigned long long>(s.idle_close),
+      static_cast<unsigned long long>(s.retx_frames),
+      static_cast<unsigned long long>(s.retx_bytes),
+      static_cast<unsigned long long>(s.acks_sent),
+      static_cast<unsigned long long>(s.reset_sent),
+      static_cast<unsigned long long>(s.reset_recv),
+      static_cast<unsigned long long>(s.unknown_stream),
+      static_cast<unsigned long long>(s.bad_frames),
+      static_cast<unsigned long long>(s.send_fail),
+      static_cast<unsigned long long>(s.fd_errors),
+      static_cast<unsigned long long>(s.throttle_waits), rate_buf,
+      static_cast<unsigned long long>(backoffs), global_buf, window_bytes,
+      static_cast<unsigned long long>(s.fast_retx),
+      static_cast<unsigned long long>(s.window_limited));
+  std::fflush(stdout);
+}
+
+}  // namespace ga::tunnel

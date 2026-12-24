@@ -1,0 +1,51 @@
+#include "net/addr.h"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <unistd.h>
+
+#include <cstdio>
+
+namespace ga::net {
+
+std::string format_ipv4(std::uint32_t addr) {
+  char buf[16];
+  std::snprintf(buf, sizeof(buf), "%u.%u.%u.%u",
+                static_cast<unsigned>((addr >> 24) & 0xffu),
+                static_cast<unsigned>((addr >> 16) & 0xffu),
+                static_cast<unsigned>((addr >> 8) & 0xffu),
+                static_cast<unsigned>(addr & 0xffu));
+  return buf;
+}
+
+std::uint32_t local_ipv4_for(std::uint32_t dst) {
+  if ((dst >> 24) == 127u) {
+    return 0x7f000001u;
+  }
+  const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    return 0;
+  }
+  sockaddr_in d{};
+  d.sin_family = AF_INET;
+  d.sin_port = htons(9);
+  d.sin_addr.s_addr = htonl(dst);
+  std::uint32_t out = 0;
+  if (::connect(fd, reinterpret_cast<const sockaddr*>(&d), sizeof(d)) == 0) {
+    sockaddr_in self{};
+    socklen_t len = sizeof(self);
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&self), &len) == 0) {
+      out = ntohl(self.sin_addr.s_addr);
+    }
+  }
+  ::close(fd);
+  return out;
+}
+
+bool is_loopback_addr(const sockaddr_storage& ss) {
+  const auto* v4 = reinterpret_cast<const sockaddr_in*>(&ss);
+  return v4->sin_family == AF_INET &&
+         (ntohl(v4->sin_addr.s_addr) & 0xff000000u) == 0x7f000000u;
+}
+
+}  // namespace ga::net

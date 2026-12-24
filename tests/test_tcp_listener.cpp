@@ -11,6 +11,7 @@
 
 #include "doctest.h"
 #include "net/tcp_listener.h"
+#include "support/net.h"
 
 using ga::net::TcpListener;
 
@@ -22,14 +23,8 @@ TEST_CASE("TcpListener: bind, accept, and nonblocking empty accept") {
   const std::uint16_t port = listener.local_port();
   REQUIRE(port != 0);
 
-  const int c =
-      ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  const int c = ga::test::connect_loopback(port);
   REQUIRE(c >= 0);
-  sockaddr_in v4{};
-  v4.sin_family = AF_INET;
-  v4.sin_port = htons(port);
-  v4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  REQUIRE(::connect(c, reinterpret_cast<sockaddr*>(&v4), sizeof(v4)) == 0);
 
   const int a = listener.accept_one();
   REQUIRE(a >= 0);
@@ -112,11 +107,8 @@ TEST_CASE("TcpListener: move transfers fd and closes overwritten fd") {
 
   const int probe = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
   REQUIRE(probe >= 0);
-  sockaddr_in v4{};
-  v4.sin_family = AF_INET;
-  v4.sin_port = htons(pb);
-  v4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  CHECK(::bind(probe, reinterpret_cast<sockaddr*>(&v4), sizeof(v4)) == 0);
+  const sockaddr_storage v4 = ga::test::loopback_addr(pb);
+  CHECK(::bind(probe, reinterpret_cast<const sockaddr*>(&v4), sizeof(v4)) == 0);
   ::close(probe);
 }
 
