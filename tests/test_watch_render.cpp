@@ -180,13 +180,14 @@ bool line_widths_ok(const std::vector<std::string>& lines, int cols) {
   return true;
 }
 
-// 读 ANSI 行里第 target 个可见字符 (ASCII 回退模式, 每列 1 字节) 及其背景色,
-// 可选取前景色.
+// 读 ANSI 行里第 target 个可见字符 (ASCII 回退模式, 每列 1 字节) 及其
+// 背景色, 可选取前景色与粗体状态.
 bool cell_at(const std::string& line, int target, char* ch, int* bg,
-             int* fg = nullptr) {
+             int* fg = nullptr, bool* bold = nullptr) {
   int col = 0;
   int cur_bg = -1;
   int cur_fg = -1;
+  bool cur_bold = false;
   std::size_t i = 0;
   while (i < line.size()) {
     if (line[i] == '\x1b') {
@@ -198,7 +199,13 @@ bool cell_at(const std::string& line, int target, char* ch, int* bg,
       if (seq == "0" || seq.empty()) {
         cur_bg = -1;
         cur_fg = -1;
+        cur_bold = false;
+      } else if (seq == "1") {
+        cur_bold = true;
       } else {
+        if (seq.rfind("0;", 0) == 0) {
+          cur_bold = false;
+        }
         const std::size_t p = seq.rfind("48;5;");
         if (p != std::string::npos) {
           cur_bg = std::stoi(seq.substr(p + 5));
@@ -216,6 +223,9 @@ bool cell_at(const std::string& line, int target, char* ch, int* bg,
       *bg = cur_bg;
       if (fg != nullptr) {
         *fg = cur_fg;
+      }
+      if (bold != nullptr) {
+        *bold = cur_bold;
       }
       return true;
     }
@@ -242,6 +252,23 @@ int visible_col(const std::string& line, std::size_t byte_pos) {
     ++i;
   }
   return col;
+}
+
+struct CellStyle {
+  char ch = 0;
+  int fg = -1;
+  int bg = -1;
+  bool bold = false;
+};
+
+bool style_at(const std::string& line, const std::string& needle,
+              std::size_t from, CellStyle* out) {
+  const std::size_t pos = line.find(needle, from);
+  if (pos == std::string::npos) {
+    return false;
+  }
+  return cell_at(line, visible_col(line, pos), &out->ch, &out->bg, &out->fg,
+                 &out->bold);
 }
 
 const std::string* find_line(const std::vector<std::string>& lines,
@@ -565,14 +592,16 @@ TEST_CASE("watch render: link budget discount and long sigma colors") {
   char ch = 0;
   int bg = -1;
   int fg = -1;
+  bool bold = false;
   const auto clean = render(conns, 118, 40, 0, 0, 0, false, true, false);
   const std::string* title = find_line(clean, "LINK BUDGET");
   REQUIRE(title != nullptr);
   const std::size_t p = title->find("x1.00");
   REQUIRE(p != std::string::npos);
-  REQUIRE(cell_at(*title, visible_col(*title, p), &ch, &bg, &fg));
+  REQUIRE(cell_at(*title, visible_col(*title, p), &ch, &bg, &fg, &bold));
   CHECK(ch == 'x');
   CHECK(fg == 255);
+  CHECK(bold);
 
   conns[0].snap.slots[0].loss_scale = 0.90;
   const auto discounted = render(conns, 118, 40, 0, 0, 0, false, true, false);
@@ -580,23 +609,26 @@ TEST_CASE("watch render: link budget discount and long sigma colors") {
   REQUIRE(dtitle != nullptr);
   const std::size_t dp = dtitle->find("x0.90");
   REQUIRE(dp != std::string::npos);
-  REQUIRE(cell_at(*dtitle, visible_col(*dtitle, dp), &ch, &bg, &fg));
+  REQUIRE(cell_at(*dtitle, visible_col(*dtitle, dp), &ch, &bg, &fg, &bold));
   CHECK(ch == 'x');
   CHECK(fg == 220);
+  CHECK(bold);
 
   // σL 标签 muted, 值 bright; 样本不足时的 - 也用 muted.
   const std::string* sig = find_line(discounted, "sigL");
   REQUIRE(sig != nullptr);
   const std::size_t sp = sig->find("sigL");
   REQUIRE(sp != std::string::npos);
-  REQUIRE(cell_at(*sig, visible_col(*sig, sp), &ch, &bg, &fg));
+  REQUIRE(cell_at(*sig, visible_col(*sig, sp), &ch, &bg, &fg, &bold));
   CHECK(ch == 's');
   CHECK(fg == 244);
+  CHECK_FALSE(bold);
   const std::size_t vp = sig->find("4.2ms", sp);
   REQUIRE(vp != std::string::npos);
-  REQUIRE(cell_at(*sig, visible_col(*sig, vp), &ch, &bg, &fg));
+  REQUIRE(cell_at(*sig, visible_col(*sig, vp), &ch, &bg, &fg, &bold));
   CHECK(ch == '4');
   CHECK(fg == 255);
+  CHECK_FALSE(bold);
 
   conns[0].snap.slots[0].rtt_long_sigma_ms = -1.0;
   const auto missing = render(conns, 118, 40, 0, 0, 0, false, true, false);
@@ -609,6 +641,107 @@ TEST_CASE("watch render: link budget discount and long sigma colors") {
   REQUIRE(cell_at(*msig, visible_col(*msig, dash), &ch, &bg, &fg));
   CHECK(ch == '-');
   CHECK(fg == 244);
+}
+
+TEST_CASE("watch render: semantic colors and weights follow TUI language") {
+  std::vector<Conn> conns;
+  conns.push_back(make_server_multi("eq-srv-multi"));
+  conns.push_back(make_client("cli-game"));
+  const auto lines = render(conns, 118, 40, 0, 0, 0, false, true, false);
+
+  CellStyle st;
+  // 分组标题: accent 青蓝 + 粗体.
+  const std::string* title = find_line(lines, "LINK BUDGET");
+  REQUIRE(title != nullptr);
+  REQUIRE(style_at(*title, "LINK BUDGET", 0, &st));
+  CHECK(st.fg == 45);
+  CHECK(st.bold);
+
+  // 字段名灰, 主值白且粗, 次值百分比灰且不粗.
+  const std::string* probe = find_line(lines, "135.00 Mbps");
+  REQUIRE(probe != nullptr);
+  REQUIRE(style_at(*probe, "probe R", 0, &st));
+  CHECK(st.fg == 244);
+  CHECK_FALSE(st.bold);
+  REQUIRE(style_at(*probe, "135.00 Mbps", 0, &st));
+  CHECK(st.fg == 255);
+  CHECK(st.bold);
+  REQUIRE(style_at(*probe, "100%", 0, &st));
+  CHECK(st.fg == 244);
+  CHECK_FALSE(st.bold);
+
+  // RTT 特殊值用语义色; base/thr 属于主行数值, 保持白色不加粗.
+  const std::string* rtt_row = find_line(lines, "base");
+  REQUIRE(rtt_row != nullptr);
+  REQUIRE(style_at(*rtt_row, "RTT", 0, &st));
+  CHECK(st.fg == 244);
+  CHECK_FALSE(st.bold);
+  REQUIRE(style_at(*rtt_row, "12ms", 0, &st));
+  CHECK(st.fg == 78);
+  CHECK(st.bold);
+  REQUIRE(style_at(*rtt_row, "base", 0, &st));
+  CHECK(st.fg == 244);
+  CHECK_FALSE(st.bold);
+  REQUIRE(style_at(*rtt_row, "2.0ms", 0, &st));
+  CHECK(st.fg == 255);
+  CHECK_FALSE(st.bold);
+
+  // LOSS 正常为绿; 0 值不触发警告.
+  const std::string* loss_row = find_line(lines, "paused");
+  REQUIRE(loss_row != nullptr);
+  REQUIRE(style_at(*loss_row, "LOSS", 0, &st));
+  CHECK(st.fg == 244);
+  CHECK_FALSE(st.bold);
+  REQUIRE(style_at(*loss_row, "0.0%", 0, &st));
+  CHECK(st.fg == 78);
+  CHECK(st.bold);
+
+  // OVERVIEW 选中行粗体白, 未选中行普通白.
+  const std::string* srv_row = nullptr;
+  const std::string* cli_row = nullptr;
+  for (const auto& l : lines) {
+    if (srv_row == nullptr &&
+        l.find("eq-srv-multi") != std::string::npos &&
+        l.find("server") != std::string::npos) {
+      srv_row = &l;
+    }
+    if (cli_row == nullptr && l.find("cli-game") != std::string::npos &&
+        l.find("client") != std::string::npos) {
+      cli_row = &l;
+    }
+  }
+  REQUIRE(srv_row != nullptr);
+  REQUIRE(cli_row != nullptr);
+  REQUIRE(style_at(*srv_row, "eq-srv-multi", 0, &st));
+  CHECK(st.fg == 255);
+  CHECK(st.bold);
+  REQUIRE(style_at(*cli_row, "cli-game", 0, &st));
+  CHECK(st.fg == 252);
+  CHECK_FALSE(st.bold);
+
+  // CARRIER 的 FEC: on 绿, off 白 (不是故障红, 也不再是占位灰).
+  const std::string* carrier = find_line(lines, "CARRIER");
+  REQUIRE(carrier != nullptr);
+  const std::size_t fec_off_pos = carrier->find("FEC");
+  REQUIRE(fec_off_pos != std::string::npos);
+  REQUIRE(style_at(*carrier, "FEC", 0, &st));
+  CHECK(st.fg == 244);
+  CHECK_FALSE(st.bold);
+  REQUIRE(style_at(*carrier, "off", fec_off_pos, &st));
+  CHECK(st.ch == 'o');
+  CHECK(st.fg == 252);
+  CHECK_FALSE(st.bold);
+
+  conns[0].snap.slots[0].fec_enabled = 1;
+  const auto on_lines = render(conns, 118, 40, 0, 0, 0, false, true, false);
+  const std::string* carrier_on = find_line(on_lines, "CARRIER");
+  REQUIRE(carrier_on != nullptr);
+  const std::size_t fec_on_pos = carrier_on->find("FEC");
+  REQUIRE(fec_on_pos != std::string::npos);
+  REQUIRE(style_at(*carrier_on, "on", fec_on_pos, &st));
+  CHECK(st.ch == 'o');
+  CHECK(st.fg == 78);
+  CHECK_FALSE(st.bold);
 }
 
 TEST_CASE("watch render: multi-worker selection and idle hint") {

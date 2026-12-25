@@ -272,7 +272,7 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
         char disc[24];
         std::snprintf(disc, sizeof(disc), "%s%.2f", gl.times, s->loss_scale);
         const bool discounted = s->loss_scale < 0.999;
-        right_align(&R, disc, discounted ? th.warn : th.bright);
+        right_align(&R, disc, discounted ? th.warn : th.bright, true);
         content.raw(R.finish(th.text, th.panel), link_w);
       }
       panel_body(out, th, gl, cols, [&](UiLine* l) {

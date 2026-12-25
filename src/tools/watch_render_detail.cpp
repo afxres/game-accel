@@ -81,7 +81,7 @@ void build_detail(std::vector<std::string>* out, const RenderCtx& ctx) {
         d.add("  " + std::string(s->cable_kind == 1 ? "faketcp" : "udp"),
               th.bright, th.panel, true);
         add_kv(&d, "  FEC ", s->fec_enabled ? "on" : "off",
-               s->fec_enabled ? th.good : th.muted, th);
+               s->fec_enabled ? th.good : th.text, th);
         if (s->rtt_jitter_ms >= 0.0) {
           add_kv(&d, " jit ", fmt_rtt_short(s->rtt_jitter_ms), th.text, th);
         } else {
