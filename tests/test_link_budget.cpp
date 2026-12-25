@@ -169,6 +169,24 @@ TEST_CASE("LinkBudget: stats snapshot reports shares, threshold and remaining pa
   CHECK(s.congested_remaining_ns == 0);
 }
 
+TEST_CASE("LinkBudget: RTT 抖动计入阈值并出现在快照里") {
+  LinkBudget b;
+  LinkBudgetConfig c = LinkBudget::default_config();
+  c.probe.initial_bps = 4'000'000.0;
+  c.probe.min_bps = 1'000'000.0;
+  b.configure(c, 0);
+  b.note_backlog(kMs);
+  b.on_rtt_sample(200 * kMs, kMs);
+  b.note_backlog(101 * kMs);
+  b.on_rtt_sample(215 * kMs, 101 * kMs);
+  const LinkBudgetStats s = b.stats(101 * kMs);
+  CHECK(s.have_rtt);
+  CHECK(s.rtt_jitter_ms == doctest::Approx(15.0));
+  CHECK(s.rtt_mdev_ms == doctest::Approx(7.5));
+  // base 200ms + 4*15ms 抖动余量 = 260ms, 而不是固定余量的 220ms.
+  CHECK(s.rtt_threshold_ms > 250.0);
+}
+
 TEST_CASE("LinkBudget: 同一 (now, rtt) 样本去重") {
   LinkBudget b;
   b.configure(LinkBudget::default_config(), 0);

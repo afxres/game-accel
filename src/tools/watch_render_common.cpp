@@ -90,6 +90,7 @@ Glyphs make_glyphs(bool utf8) {
     g.axis_v = "|";
     g.bullet = "-";
     g.ellipsis = "~";
+    g.pm = "+-";
   }
   return g;
 }

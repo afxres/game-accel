@@ -29,6 +29,9 @@ SlotSnapshot make_active_slot() {
   s.rtt_10s_ms = 11.0;
   s.rtt_base_ms = 2.0;
   s.rtt_thr_ms = 22.0;
+  s.rtt_jitter_ms = 3.5;
+  s.rtt_mdev_ms = 4.3;
+  s.rtt_mdev_avg_ms = 4.6;
   s.loss_pct = 0.0;
   s.hbloss_pct = 0.0;
   s.rx_frames = 12345;
@@ -316,8 +319,13 @@ TEST_CASE("watch render: rtt tail keeps unit suffix at 3-digit values") {
     const auto lines = render(conns, cols, 40);
     CHECK(line_widths_ok(lines, cols));
     const std::string all = join_lines(lines);
-    CHECK(all.find("base 134ms thr 167ms") != std::string::npos);
+    CHECK(all.find("thr 167ms") != std::string::npos);
     CHECK(all.find("thr 167m ") == std::string::npos);
+    if (cols >= 118) {
+      CHECK(all.find("base 134ms +-4.3ms thr 167ms") != std::string::npos);
+    } else {
+      CHECK(all.find("base 134ms thr 167ms") != std::string::npos);
+    }
   }
 }
 
@@ -381,12 +389,16 @@ TEST_CASE("watch render: focus rates keep 2 decimals and right-align") {
   CHECK(cap->find("LINK BUDGET") == std::string::npos);
   const std::string* cap_row = find_line(lines, "LINK BUDGET");
   REQUIRE(cap_row != nullptr);
-  CHECK(cap_row->find("LINK BUDGET    loss 0.0%") != std::string::npos);
+  CHECK(cap_row->find("LINK BUDGET") != std::string::npos);
+  CHECK(cap_row->find("loss") == std::string::npos);
   const std::size_t cap_pos = cap->find("UDP cap");
   REQUIRE(cap_pos != std::string::npos);
   CHECK(cap->find('#', cap_pos) == std::string::npos);
   REQUIRE(find_line(lines, "121.50 Mbps") != nullptr);
   REQUIRE(find_line(lines, "500.00 Kbps") != nullptr);
+  CHECK(all.find("RTT  12ms base 2.0ms +-4.3ms thr 22ms") != std::string::npos);
+  CHECK(all.find("CARRIER") != std::string::npos);
+  CHECK(all.find("jit 3.5ms") != std::string::npos);
 
   // TX/RX 只带相对 probe R 的占比 (真实占比可超过 100%); vol 在标题/OVERVIEW.
   const std::string* tx_row = find_line(lines, "3.00 Mbps");
@@ -590,6 +602,7 @@ TEST_CASE("watch render: ascii and color fallbacks") {
   const auto utf8 = render(conns, 118, 40, 0, 0, 0, false, false, true);
   const std::string uni = join_lines(utf8);
   CHECK(uni.find("╭") != std::string::npos);
+  CHECK(uni.find("±4.3ms") != std::string::npos);
   CHECK(uni.find('\x1b') == std::string::npos);
   CHECK(line_widths_ok(utf8, 118));
 }
@@ -743,4 +756,6 @@ TEST_CASE("watch render: once text renderer still reports both ends") {
   CHECK(all.find("cli-game") != std::string::npos);
   CHECK(all.find("relay flows 3/64 pin 1/16") != std::string::npos);
   CHECK(all.find("tcp open 4") != std::string::npos);
+  CHECK(all.find("jit 3.5 ms") != std::string::npos);
+  CHECK(all.find("mdev 4.6ms") != std::string::npos);
 }

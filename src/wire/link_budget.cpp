@@ -19,9 +19,10 @@ LinkBudgetConfig LinkBudget::default_config() {
   c.probe.backoff = 0.65;
   // 余量设 20ms: 1Mbit 之类小瓶颈上, 35ms 容忍会让 stream 在退让前把队列
   // 堆到百毫秒级; 20ms 仍能容忍 WiFi 常态抖动, 同时让 critical 延迟留在
-  // 可玩范围. 单次越线只削速/暂停, 连续两次或严重越线才乘性退让.
+  // 可玩范围. 不按 base 比例放大: 基础延迟高的链路 (100ms+) 按比例会把
+  // 允许排队量抬到几十毫秒, 把真实排队盖掉. 单次越线只削速/暂停, 连续
+  // 两次或严重越线才乘性退让.
   c.probe.rtt_slack_ns = 20'000'000;
-  c.probe.rtt_ratio = 0.25;
   c.probe.frame_ser_cap_ns = 6'000'000;
   c.probe.congestion_hold_ns = 1'000'000'000;
   c.probe.backoff_min_gap_ns = 250'000'000;
@@ -64,9 +65,6 @@ void LinkBudget::reset_state(std::int64_t now_ns, bool keep_rate) {
   last_backlog_ns_ = 0;
   udp_tx_pending_bytes_ = 0.0;
   udp_recent_bps_ = 0.0;
-  srtt_ns_ = 0;
-  rttvar_ns_ = 0;
-  last_rtt_ns_ = 0;
   last_input_rtt_ns_ = -1;
   last_input_now_ns_ = -1;
   last_tick_ns_ = now_ns;
@@ -128,16 +126,6 @@ void LinkBudget::on_rtt_sample(std::int64_t rtt_ns, std::int64_t now_ns) {
   const bool active = last_backlog_ns_ != 0 &&
                       now_ns - last_backlog_ns_ <= cfg_.backlog_hold_ns;
   probe_.on_rtt_sample(rtt_ns, now_ns, active);
-  last_rtt_ns_ = rtt_ns;
-  if (srtt_ns_ <= 0) {
-    srtt_ns_ = rtt_ns;
-    rttvar_ns_ = rtt_ns / 2;
-  } else {
-    const std::int64_t err =
-        rtt_ns > srtt_ns_ ? rtt_ns - srtt_ns_ : srtt_ns_ - rtt_ns;
-    rttvar_ns_ = (3 * rttvar_ns_ + err) / 4;
-    srtt_ns_ = (7 * srtt_ns_ + rtt_ns) / 8;
-  }
   last_seen_ns_ = now_ns;
 }
 
@@ -219,6 +207,8 @@ LinkBudgetStats LinkBudget::stats(std::int64_t now_ns) const {
   s.backed_off = ps.backed_off;
   s.have_rtt = ps.have_rtt;
   s.rtt_base_ms = ps.rtt_base_ms;
+  s.rtt_jitter_ms = ps.rtt_jitter_ms;
+  s.rtt_mdev_ms = ps.rtt_mdev_ms;
   s.rtt_threshold_ms =
       static_cast<double>(probe_.rtt_threshold_ns()) / 1'000'000.0;
   s.paused_remaining_ns =

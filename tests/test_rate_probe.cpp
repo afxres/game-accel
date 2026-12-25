@@ -89,7 +89,7 @@ TEST_CASE("RateProbe: RTT 越线先暂停/削速, 连续或严重才退让, 空�
   CHECK(p.rate_bps() == doctest::Approx(2'000'000.0));
 }
 
-TEST_CASE("RateProbe: RTT 样本断流且仍有流量时退让, 同一段只退一次") {
+TEST_CASE("RateProbe: 高丢包空窗不退让, 断流只退一次") {
   RateProbe p;
   RateProbeConfig c;
   c.initial_bps = 2'000'000.0;
@@ -97,10 +97,66 @@ TEST_CASE("RateProbe: RTT 样本断流且仍有流量时退让, 同一段只退�
   c.max_bps = 0.0;
   p.configure(c, 0);
   p.on_rtt_sample(10 * kMs, 0, true);
-  p.on_feedback(1000 * kMs, true, true, false, 0.0, 0, 0);
+  // 400ms 的 PONG 空窗在高丢包链路上很常见: 只冻结抬速, 不能乘性退让.
+  p.on_feedback(500 * kMs, true, true, false, 0.0, 0, 0);
+  CHECK(p.stats().backed_off == 0);
+  CHECK(p.rate_bps() == doctest::Approx(2'000'000.0));
+  // 超过 rtt_lost_ns (1.5s) 仍无样本才退让一次; 同一段无样本期不重复退让.
+  p.on_feedback(1'600 * kMs, true, true, false, 0.0, 0, 0);
   CHECK(p.stats().backed_off == 1);
   CHECK(p.rate_bps() == doctest::Approx(1'000'000.0));
-  // 同一次断流在恢复前不应每个 feedback 都退让.
-  p.on_feedback(1200 * kMs, true, true, false, 0.0, 0, 0);
+  p.on_feedback(1'800 * kMs, true, true, false, 0.0, 0, 0);
+  p.on_feedback(3'500 * kMs, true, true, false, 0.0, 0, 0);
   CHECK(p.stats().backed_off == 1);
+  // 新样本恢复后再断流是新的一段, 应重新允许退让.
+  p.on_rtt_sample(10 * kMs, 4'000 * kMs, true);
+  p.on_feedback(5'600 * kMs, true, true, false, 0.0, 0, 0);
+  CHECK(p.stats().backed_off == 2);
+}
+
+TEST_CASE("RateProbe: 路径抖动计入阈值, 不把常态摆动当拥塞") {
+  RateProbe p;
+  RateProbeConfig c;
+  c.initial_bps = 4'000'000.0;
+  c.min_bps = 100'000.0;
+  c.max_bps = 0.0;
+  c.rtt_slack_ns = 20 * kMs;
+  p.configure(c, 0);
+  // 100ms 基线 + 20ms 抖动: 固定余量会把 140ms 判成越线; 先由一个干净样本
+  // 对学到 20ms 抖动, 阈值应放宽到 180ms, 后续 140ms 不再越线.
+  p.on_rtt_sample(100 * kMs, 0, true);
+  p.on_rtt_sample(120 * kMs, 100 * kMs, true);
+  CHECK(p.stats().backed_off == 0);
+  CHECK(p.stats().rtt_jitter_ms == doctest::Approx(20.0));
+  CHECK(p.stats().rtt_mdev_ms == doctest::Approx(10.0));
+  CHECK(p.rtt_threshold_ns() > 150 * kMs);
+  const double after_learn = p.rate_bps();
+  for (int i = 0; i < 10; ++i) {
+    const std::int64_t t = (200 + i * 100) * kMs;
+    p.on_rtt_sample(((i % 2) == 0 ? 100 : 140) * kMs, t, true);
+  }
+  CHECK(p.stats().backed_off == 0);
+  CHECK(p.rate_bps() >= after_learn);
+  // 高出抖动包络的持续排队仍然会乘性退让.
+  p.on_rtt_sample(400 * kMs, 1'500 * kMs, true);
+  p.on_rtt_sample(400 * kMs, 1'600 * kMs, true);
+  CHECK(p.stats().backed_off >= 1);
+}
+
+TEST_CASE("RateProbe: 空载 RTT 越线不暂停也不阻塞抬速") {
+  RateProbe p;
+  RateProbeConfig c;
+  c.initial_bps = 4'000'000.0;
+  c.min_bps = 100'000.0;
+  c.max_bps = 0.0;
+  p.configure(c, 0);
+  p.on_rtt_sample(10 * kMs, 0, false);
+  p.on_rtt_sample(300 * kMs, 100 * kMs, false);
+  CHECK(p.stats().backed_off == 0);
+  CHECK_FALSE(p.paused(100 * kMs));
+  CHECK_FALSE(p.congested(100 * kMs));
+  // 空载尖刺不更新 last_high: 紧接着的干净样本 + 有积压的反馈应能抬速.
+  p.on_rtt_sample(10 * kMs, 200 * kMs, true);
+  p.on_feedback(250 * kMs, true, true, false, 0.0, 0, 0);
+  CHECK(p.rate_bps() > 4'000'000.0);
 }

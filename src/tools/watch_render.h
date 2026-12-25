@@ -108,6 +108,7 @@ struct Glyphs {
   const char* axis_v = "\xE2\x94\x82";    // │
   const char* bullet = "\xC2\xB7";        // ·
   const char* ellipsis = "\xE2\x80\xA6";  // three dots
+  const char* pm = "\xC2\xB1";            // ± (jitter)
   bool utf8 = true;
 };
 

@@ -9,6 +9,7 @@
 using ga::tunnel::delivered_of;
 using ga::tunnel::LinkMetrics;
 using ga::tunnel::LinkWindow;
+using ga::tunnel::RttMdev;
 using ga::tunnel::update_link_metrics;
 
 TEST_SUITE("link_metrics") {
@@ -53,5 +54,22 @@ TEST_SUITE("link_metrics") {
                         1'000'000'000, &m);
     CHECK_FALSE(win.has_span());
     CHECK_FALSE(m.hbloss_10s_known);
+  }
+
+  TEST_CASE("RttMdev 按 log 窗口算标准差并忽略过期样本") {
+    RttMdev d;
+    d.configure(1000);
+    const std::int64_t ms = 1'000'000;
+    d.add(0, 100 * ms);
+    d.add(100 * ms, 120 * ms);
+    double out = -1.0;
+    CHECK(d.mdev_ms(200 * ms, &out));
+    CHECK(out == doctest::Approx(10.0));
+    // 1000ms 窗口滑过后只剩 1 个样本, 不发布.
+    d.add(2000 * ms, 140 * ms);
+    CHECK_FALSE(d.mdev_ms(2000 * ms, &out));
+    d.add(2100 * ms, 160 * ms);
+    CHECK(d.mdev_ms(2100 * ms, &out));
+    CHECK(out == doctest::Approx(10.0));
   }
 }

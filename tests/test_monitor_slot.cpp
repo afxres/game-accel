@@ -1,8 +1,10 @@
 #include <cstdint>
+#include <memory>
 
 #include "doctest.h"
 #include "net/cable.h"
 #include "tunnel/monitor_slot.h"
+#include "wire/link_budget.h"
 
 // 把运行时计数装进 watch 快照槽位. 字段映射错不会报错, 只会让面板显示
 // 另一个实例/另一个口径的数.
@@ -21,6 +23,7 @@ TEST_SUITE("monitor_slot") {
     m.rx_mbps = 2.5;
     m.rtt_ms = 10.0;
     m.rtt_10s_ms = 12.0;
+    m.rtt_mdev_ms = 4.25;
     m.closs_10s_known = true;
     m.closs_10s = 1.25;
     m.ploss_10s_known = false;
@@ -40,6 +43,8 @@ TEST_SUITE("monitor_slot") {
     CHECK(s.rx_mbps == doctest::Approx(2.5));
     CHECK(s.rtt_ms == doctest::Approx(10.0));
     CHECK(s.rtt_10s_ms == doctest::Approx(12.0));
+    CHECK(s.rtt_mdev_avg_ms == doctest::Approx(4.25));
+    CHECK(s.rtt_mdev_ms == doctest::Approx(-1.0));
     CHECK(s.closs_pct == doctest::Approx(1.25));
     CHECK(s.ploss_pct == doctest::Approx(-1.0));
     CHECK(s.rloss_pct == doctest::Approx(-1.0));
@@ -50,5 +55,24 @@ TEST_SUITE("monitor_slot") {
     CHECK(s.udp_rx_mbps == doctest::Approx(6.0));
     CHECK(s.tcp_active == 0);
     CHECK(s.fec_enabled == 0);
+    CHECK(s.rtt_jitter_ms == doctest::Approx(-1.0));
+  }
+
+  TEST_CASE("make_monitor_slot maps LinkBudget rtt jitter") {
+    auto cable = ga::net::make_cable(ga::net::CableKind::kUdp);
+    REQUIRE(cable != nullptr);
+    auto budget = std::make_shared<ga::wire::LinkBudget>();
+    budget->configure(ga::wire::LinkBudget::default_config(), 0);
+    budget->note_backlog(1'000'000);
+    budget->on_rtt_sample(200'000'000, 1'000'000);
+    budget->note_backlog(2'000'000);
+    budget->on_rtt_sample(215'000'000, 2'000'000);
+
+    ProtoRates proto;
+    const ga::monitor::SlotSnapshot s = make_monitor_slot(
+        *cable, LinkMetrics{}, nullptr, false, 64, budget.get(), nullptr,
+        nullptr, proto, 2'000'000);
+    CHECK(s.rtt_jitter_ms == doctest::Approx(15.0));
+    CHECK(s.rtt_mdev_ms == doctest::Approx(7.5));
   }
 }

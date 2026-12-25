@@ -33,6 +33,7 @@ ga::monitor::SlotSnapshot make_monitor_slot(
   s.rx_mbps = m.rx_mbps;
   s.rtt_ms = m.rtt_ms;
   s.rtt_10s_ms = m.rtt_10s_ms;
+  s.rtt_mdev_avg_ms = m.rtt_mdev_ms;
   s.closs_pct = m.closs_10s_known ? m.closs_10s : -1.0;
   s.rloss_pct = m.rloss_10s_known ? m.rloss_10s : -1.0;
   s.ploss_pct = m.ploss_10s_known ? m.ploss_10s : -1.0;
@@ -76,6 +77,8 @@ ga::monitor::SlotSnapshot make_monitor_slot(
     s.tcp_budget_bps = lb.tcp_budget_bps;
     s.rtt_base_ms = lb.have_rtt ? lb.rtt_base_ms : -1.0;
     s.rtt_thr_ms = lb.have_rtt ? lb.rtt_threshold_ms : -1.0;
+    s.rtt_jitter_ms = lb.have_rtt ? lb.rtt_jitter_ms : -1.0;
+    s.rtt_mdev_ms = lb.have_rtt ? lb.rtt_mdev_ms : -1.0;
     s.loss_pct = lb.loss >= 0.0 ? lb.loss * 100.0 : -1.0;
     s.link_bo = lb.backed_off;
     s.paused_ms = (lb.paused_remaining_ns + 999'999) / 1'000'000;

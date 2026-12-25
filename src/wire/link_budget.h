@@ -32,6 +32,10 @@ struct LinkBudgetStats {
   // 最近 16 个 PING/PONG 样本的最小值, 用作越线阈值的基线; 原始最新样本
   // 只在 CABLE 面板的 rtt 瞬时值里展示, 这里不再重复.
   double rtt_base_ms = 0.0;
+  // 相邻 RTT 样本差绝对值的 EWMA (ms), 阈值用它给路径抖动留余量.
+  double rtt_jitter_ms = 0.0;
+  // 最近 16 个 RTT 样本的标准差 (ms), 至少 2 个样本才有值.
+  double rtt_mdev_ms = -1.0;
   double rtt_threshold_ms = 0.0;
   std::int64_t paused_remaining_ns = 0;
   std::int64_t congested_remaining_ns = 0;
@@ -75,7 +79,7 @@ class LinkBudget {
   double loss_scale() const;
 
   // PONG RTT 样本. 同一时刻同一 RTT 的重复调用会被去重 (UDP/TCP 两边可能
-  // 都转发同一个样本). 10Hz 采样, 同时维护 srtt/rttvar 给窗口和 RTO 用.
+  // 都转发同一个样本), 再转给 RateProbe 更新基线, 抖动与阈值.
   void on_rtt_sample(std::int64_t rtt_ns, std::int64_t now_ns);
 
   // 有发送积压 (UDP stream 队列非空, TCP 可读数据被令牌/窗口卡住).
@@ -99,9 +103,6 @@ class LinkBudget {
   // 当前预算/探测状态快照 (now_ns 用来算暂停与拥塞保持的剩余时间).
   LinkBudgetStats stats(std::int64_t now_ns) const;
 
-  std::int64_t srtt_ns() const { return srtt_ns_; }
-  std::int64_t rtt_var_ns() const { return rttvar_ns_; }
-  std::int64_t last_rtt_ns() const { return last_rtt_ns_; }
   const RateProbeStats& probe_stats() const { return probe_.stats(); }
   std::int64_t next_deadline_ns() const;
 
@@ -119,9 +120,6 @@ class LinkBudget {
   double udp_tx_pending_bytes_ = 0.0;
   double udp_recent_bps_ = 0.0;
   double loss_ = -1.0;
-  std::int64_t srtt_ns_ = 0;
-  std::int64_t rttvar_ns_ = 0;
-  std::int64_t last_rtt_ns_ = 0;
   std::int64_t last_input_rtt_ns_ = -1;
   std::int64_t last_input_now_ns_ = -1;
 };

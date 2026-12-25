@@ -36,6 +36,9 @@ struct LinkMetrics {
   // 最近一个日志窗口的平均线速 (Mbps), 日志面板的 up/down 用这一组.
   double tx_avg_mbps = 0.0;
   double rx_avg_mbps = 0.0;
+  // 最近一个日志窗口 (--log-ms) 内所有 PONG 样本的 RTT 标准差 (ms),
+  // 至少 2 个样本才有值; 体感延迟近似, 供 [CABLE] / --once 展示.
+  double rtt_mdev_ms = -1.0;
 };
 
 // 日志窗口滑动窗口: 采样按 stats_ms 节拍, 窗口按 log_ms 长度. span 是
@@ -110,6 +113,28 @@ class LinkWindow {
   int head_ = 0;
   int count_ = 0;
   int span_ = 5;
+};
+
+// 最近 log_ms 窗口内 RTT 的标准差 (体感延迟近似). 按每个 PONG 样本入环,
+// 只统计 [now - window, now] 内的样本; 至少 2 个样本才发布.
+class RttMdev {
+ public:
+  void configure(int window_ms);
+  void reset();
+  void add(std::int64_t now_ns, std::int64_t rtt_ns);
+  bool mdev_ms(std::int64_t now_ns, double* out_ms) const;
+
+ private:
+  struct Sample {
+    std::int64_t ns = 0;
+    std::int64_t rtt_ns = 0;
+  };
+  // log_ms 上限 60000 / PING 100ms = 600 个样本, 留一倍余量.
+  static constexpr int kMax = 1024;
+  Sample ring_[kMax]{};
+  int head_ = 0;
+  int count_ = 0;
+  std::int64_t window_ns_ = 10'000'000'000;
 };
 
 // 严格全量外层包丢失率. 接收侧的片级计数器看不见"一片都没到"的块, 所以除了

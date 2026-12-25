@@ -77,6 +77,7 @@ Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-
 | `closs` | 4 份副本之后仍未交付的关键块 | post-FEC | 对端交付块 / 本端封块数 | `-` |
 | `hbloss` | PING/PONG 回收失败率 | 不经过块层 | 本端发 PING, 收 PONG 对账 | 有值 |
 | `rtt` | 隧道往返 (日志窗口平均, 默认 10s) | — | PING/PONG | 有值 |
+| `mdev` | 日志窗口内 RTT 标准差 (体感延迟近似) | `--log-ms` 窗口 | 本端 PONG 样本 | 有值 |
 
 恒有 `ploss ≥ rloss`: `rloss` 看不见"整块一片都没到"的块, `ploss` 用发送侧封块数把它
 补回分子和分母. `closs` 是 post-FEC 的残余丢包, 才是用户感知的那个数; FEC 正常时它远
@@ -138,15 +139,22 @@ UDP 线缆没有 `rx` / `bad` / `gso` 三个字段 (没有 raw socket 层), 其�
 | 字段 | 含义 | 字段 | 含义 |
 |---|---|---|---|
 | `rate` | 全局探测速率 R (自动 Kbps/Mbps) | `bo` | 探测环乘性退让次数 |
-| `rtt_base` | RTT 基线 (最近 16 个样本最小值, ms; `-` 为尚无样本) | `thr` | 当前 RTT 越线阈值 (ms) |
-| `udp_cap` | UDP stream 速率上限 0.70R (自动) | `udp_tx` | 最近 UDP stream 发送速率 EWMA (自动) |
-| `tcp` | TCP 当前预算 (自动, 含共享分配与丢包折扣) | `loss` | 最近丢包样本 (无则 `-`) |
-| `paused` | 距解除暂停剩余 (ms) | `cong` | 距拥塞保持结束剩余 (ms) |
+| `rtt_base` | RTT 基线 (最近 16 个样本最小值, ms; `-` 为尚无样本) | `thr` | 当前 RTT 越线阈值 (ms, 含抖动余量) |
+| `jit` | 探测抖动 (相邻样本差绝对值的 EWMA, ms; `-` 为尚无样本) | `udp_cap` | UDP stream 速率上限 0.70R (自动) |
+| `udp_tx` | 最近 UDP stream 发送速率 EWMA (自动) | `tcp` | TCP 当前预算 (自动, 含共享分配与丢包折扣) |
+| `loss` | 最近丢包样本 (无则 `-`) | `paused` | 距解除暂停剩余 (ms) |
+| `cong` | 距拥塞保持结束剩余 (ms) | | |
 
 `[tcp]` 的 `g` 与这里 `rate` 是同一份探测速率, `[FEC]` 的 `pace` 是同一值 (同样自动选单位).
 `[tcp]` 的 `rate` 是 TCP 实际预算, `[link]` 的 `tcp` 是同一口径, 加上 `udp_cap`/`udp_tx`
 就能看出预算为什么是这个数. RTT 原始样本只在 `[CABLE]` 的 `rtt` (日志窗口平均) 展示;
-`[link]` 只保留阈值计算用的 16 样本最小基线 `rtt_base`, 不再重复最新样本.
+`[link]` 只保留阈值计算用的 16 样本最小基线 `rtt_base` 与探测抖动 `jit`, 不再重复最新样本.
+`thr` 的余量取固定余量 `rtt_slack` 与 `4 * jit` 最大, 抖动项封顶 `3 * base`, 不再按
+`base` 比例放大 (高基础延迟链路上固定比例会把允许排队量放到几十上百毫秒);
+`jit` 只用空载样本或活跃期基础阈值内的干净样本对更新, 排队造成的高 RTT 不会把阈值
+自己撑大. 高丢包链路上 PONG 连续缺席 1.5s 才按失联退让一次, 短空窗只冻结抬速, 不触发
+乘性退让. `[CABLE]` 的 `mdev` 是同一 `--log-ms` 窗口内所有 PONG 样本的 RTT 标准差
+(体感延迟近似), 和 `rtt` 窗口平均并列.
 
 ### 本地入口 `[socks5]` / `[forward]` / `[tcp-forward]`
 
@@ -275,8 +283,13 @@ ga watch --refresh-ms 1000             # 刷新周期 100..5000, 默认 500
   真实值可超过 100%, 此时百分比标黄), 宽度足够时左右两列平分宽度, 右列是本地→隧道逐协议实测吞吐 `TCP TX`/`TCP RX`/`UDP TX`/
   `UDP RX` (按逻辑方向映射, TX=上行), 数值后跟小条与占该方向总吞吐的百分比 (控制帧/FEC 等
   开销不计入协议字节, 各项之和可能略低于 100%). 终端过窄时先收起右列, 只留四行主列的
-  `TRAFFIC`, 再窄则整体退化为单栏. `LINK BUDGET` 固定 24 列纯文字, 三行 `probe R`, 
+  `TRAFFIC`, 再窄则整体退化为单栏. `LINK BUDGET` 固定 24 列纯文字, 三行 `probe R`,
   `UDP cap` (70%), `TCP bud` (0.9R 扣 UDP 用量/丢包折扣), 数值与百分比之间不留大段空白.
+  `RTT` 行去掉横条, 左对齐显示 `RTT  136ms base 134ms ±4.3ms thr 167ms` (标签列宽 4, 值和
+  `LOSS`/`RX` 同列; RTT 值按阈值着色, `±` 是最近 16 个 RTT 样本的 `mdev` 标准差, ASCII 模式
+  回退为 `+-`, 窄屏放不下时省略 `±` 段). `DETAIL` 的 `CARRIER` 列显示探测抖动 `jit` (短名,
+  与 `[link]` 同源). `ga watch --once` 的 `link` 行带 `jit`, `cable` 行的 `mdev` 跟随 `rtt`
+  用 `--log-ms` 窗口均值.
 - **`CHART`**: 当前指标的最近 120 个采样 (默认 `--stats-ms 2000` 约 4 分钟, `--stats-ms 500` 时约 60 秒), 带纵轴刻度 / 网格与 `-Ns`/`now` 标尺,
   标题右侧显示 `min/avg/max/now`. 第一个指标 `link + TX/RX` 同时画两条序列: 黄色横线是探测
   速率 R (上限), 柱体取该采样 `TX`/`RX` 中较大的方向 (TX 色与 `FOCUS` 一致, RX 同色), 右侧

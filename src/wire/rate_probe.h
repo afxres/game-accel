@@ -25,10 +25,13 @@ struct RateProbeConfig {
   double growth = 1.10;
   double growth_add_bps = 40'000.0;
   double backoff = 0.5;
-  // RTT 超过 base + max(slack, base*ratio) 判为排队拥塞; 阈值由基础余量
-  // 加帧串行化时间组成 (后者按最大帧字节 / 估算速率折算并封顶).
+  // RTT 超过 base + max(slack, jitter_k*jitter) 判为排队拥塞; 阈值由基础
+  // 余量, 帧串行化时间 (按最大帧字节 / 估算速率折算并封顶) 与路径抖动余量
+  // 组成. 不再按 base 比例放大: 高基础延迟链路上固定比例会把允许排队量
+  // 放大到几十上百毫秒, 把真实排队盖掉. 抖动取相邻样本差绝对值的 EWMA.
   std::int64_t rtt_slack_ns = 6'000'000;
-  double rtt_ratio = 0.15;
+  double jitter_k = 4.0;
+  double jitter_cap_ratio = 3.0;
   std::int64_t frame_ser_cap_ns = 12'000'000;
   // 拥塞保持与最短退让间隔: 防止单个窗口里重复乘性退让.
   std::int64_t congestion_hold_ns = 1'000'000'000;
@@ -43,8 +46,13 @@ struct RateProbeConfig {
   double loss_congest_ratio = 0.35;
   double min_probe_bps = 100'000.0;
   int loss_congest_feedback = 2;
-  // 数个 PING 周期: 丢一次 PONG 不该立刻当成拥塞, 连续丢就该退让.
+  // RTT 样本新鲜度: 抬速要求最近这么久内有样本 (10Hz PING 下 4 发);
+  // 独立 SendPacer 也用它判定 stream 最近是否活跃.
   std::int64_t rtt_stale_ns = 400'000'000;
+  // 活跃但这么久没有任何 RTT 样本才按失联退让, 且同一段无样本期只退一次.
+  // 高丢包链路上 PONG 回收率可能只有一半, 400ms 空窗很常见; 10Hz PING 下
+  // 1.5s 允许连续丢 15 发, 真断流仍能在秒级发现. 短空窗只冻结抬速.
+  std::int64_t rtt_lost_ns = 1'500'000'000;
 };
 
 struct RateProbeStats {
@@ -52,6 +60,9 @@ struct RateProbeStats {
   double delivered_bps = 0.0;
   double rtt_base_ms = 0.0;
   double rtt_last_ms = 0.0;
+  double rtt_jitter_ms = 0.0;
+  // 最近 16 个 RTT 样本的标准差 (ms), 至少 2 个样本才有值; 供 watch 显示.
+  double rtt_mdev_ms = -1.0;
   std::uint64_t backed_off = 0;
   bool have_rtt = false;
 };
@@ -103,6 +114,7 @@ class RateProbe {
   double floor_bps() const;
   double ceil_bps() const;
   std::int64_t threshold_ns(std::int64_t base) const;
+  std::int64_t base_threshold_ns(std::int64_t base) const;
   void sync_stats();
 
   RateProbeConfig cfg_{};
@@ -112,7 +124,12 @@ class RateProbe {
   bool have_rtt_ = false;
   std::int64_t rtt_base_ns_ = 0;
   std::int64_t rtt_last_ns_ = 0;
+  // 相邻 RTT 样本差绝对值的 EWMA (alpha 1/8); 跨同路径重连保留.
+  std::int64_t rtt_jitter_ns_ = 0;
+  bool have_jitter_ = false;
+  bool last_jitter_eligible_ = false;
   std::int64_t last_rtt_sample_ns_ = -1;
+  bool rtt_lost_backoff_done_ = false;
   std::int64_t last_fb_ns_ = -1;
   std::uint64_t last_fb_sent_bytes_ = 0;
   std::uint64_t last_fb_dropped_ = 0;

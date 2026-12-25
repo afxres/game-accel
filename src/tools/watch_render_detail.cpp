@@ -82,6 +82,11 @@ void build_detail(std::vector<std::string>* out, const RenderCtx& ctx) {
               th.bright, th.panel, true);
         add_kv(&d, "  FEC ", s->fec_enabled ? "on" : "off",
                s->fec_enabled ? th.good : th.muted, th);
+        if (s->rtt_jitter_ms >= 0.0) {
+          add_kv(&d, " jit ", fmt_rtt_short(s->rtt_jitter_ms), th.text, th);
+        } else {
+          add_kv(&d, " jit ", "-", th.muted, th);
+        }
       } else if (row == 1) {
         add_kv(&a, " up ", fmt_count(s->relay_up) + " pkts", th.text, th);
         add_kv(&a, " down ", fmt_count(s->relay_down) + " pkts", th.text, th);

@@ -194,15 +194,16 @@ std::vector<std::string> render_once_lines(const std::vector<Conn>& conns) {
       std::snprintf(
           l2, sizeof(l2),
           "  link rate %s  udp_cap %s  tcp_bud %s  tcp_tx %s  tcp_rx %s  "
-          "udp_tx %s  udp_rx %s  rtt_base %s  thr %s  loss %s  paused "
-          "%lldms  cong %lldms",
+          "udp_tx %s  udp_rx %s  rtt_base %s  thr %s  jit %s  loss %s  "
+          "paused %lldms  cong %lldms",
           fmt_rate_long(s.link_rate_bps / 1e6).c_str(),
           fmt_rate_long(s.udp_cap_bps / 1e6).c_str(),
           fmt_rate_long(s.tcp_budget_bps / 1e6).c_str(),
           fmt_rate_long(tcp_up).c_str(), fmt_rate_long(tcp_down).c_str(),
           fmt_rate_long(udp_up).c_str(), fmt_rate_long(udp_down).c_str(),
           fmt_rtt_long(s.rtt_base_ms).c_str(),
-          fmt_rtt_long(s.rtt_thr_ms).c_str(), fmt_pct(s.loss_pct).c_str(),
+          fmt_rtt_long(s.rtt_thr_ms).c_str(),
+          fmt_rtt_long(s.rtt_jitter_ms).c_str(), fmt_pct(s.loss_pct).c_str(),
           static_cast<long long>(s.paused_ms),
           static_cast<long long>(s.cong_ms));
       lines.push_back(l2);
@@ -210,7 +211,7 @@ std::vector<std::string> render_once_lines(const std::vector<Conn>& conns) {
       std::snprintf(
           l3, sizeof(l3),
           "  cable %s  rx %llu  tx %llu  txfail %llu  bad %llu  trunc %llu  "
-          "rtt %s/%s  hbloss %s  blk %llu/%llu  pace %s",
+          "rtt %s/%s  mdev %s  hbloss %s  blk %llu/%llu  pace %s",
           s.cable_kind == 1 ? "faketcp" : "udp",
           static_cast<unsigned long long>(s.rx_frames),
           static_cast<unsigned long long>(s.tx_frames),
@@ -218,6 +219,7 @@ std::vector<std::string> render_once_lines(const std::vector<Conn>& conns) {
           static_cast<unsigned long long>(s.rx_malformed),
           static_cast<unsigned long long>(s.rx_truncated),
           fmt_rtt_short(s.rtt_ms).c_str(), fmt_rtt_short(s.rtt_10s_ms).c_str(),
+          fmt_rtt_short(s.rtt_mdev_avg_ms).c_str(),
           fmt_pct(s.hbloss_pct).c_str(),
           static_cast<unsigned long long>(s.blk_tx),
           static_cast<unsigned long long>(s.blk_rx),

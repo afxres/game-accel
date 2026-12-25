@@ -163,7 +163,6 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
       main_w = avail - proto_w;
     }
   }
-  const bool bar_tail = main_w >= 38;
   const double rate_m = std::max(s->link_rate_bps / 1e6, 0.001);
   const double up_m = direction_up(c.snap.header, *s);
   const double down_m = direction_down(c.snap.header, *s);
@@ -270,7 +269,6 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
       if (split) {
         add_divider(&content);
         R.add("LINK BUDGET", th.accent, th.panel, true);
-        right_align(&R, "loss " + fmt_pct(loss), loss_color(loss, th), true);
         content.raw(R.finish(th.text, th.panel), link_w);
       }
       panel_body(out, th, gl, cols, [&](UiLine* l) {
@@ -281,7 +279,7 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
 
     switch (row) {
       case 1: {
-        focus_bar_row(&L, 3, "TX", fmt_rate_long(up_m), up_m / rate_m,
+        focus_bar_row(&L, 4, "TX", fmt_rate_long(up_m), up_m / rate_m,
                       th.accent, 100.0 * up_m / rate_m, "", 0, th, gl);
         if (proto) {
           proto_row(&P, "TCP TX", tcp_up, up_m, th.accent, th, gl);
@@ -293,7 +291,7 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
         break;
       }
       case 2: {
-        focus_bar_row(&L, 3, "RX", fmt_rate_long(down_m), down_m / rate_m,
+        focus_bar_row(&L, 4, "RX", fmt_rate_long(down_m), down_m / rate_m,
                       th.blue, 100.0 * down_m / rate_m, "", 0, th, gl);
         if (proto) {
           proto_row(&P, "TCP RX", tcp_down, down_m, th.blue, th, gl);
@@ -306,13 +304,32 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
       }
       case 3: {
         const double rtt = s->rtt_ms;
-        const std::string tail = bar_tail && thr > 0.0
-                                     ? "base " + fmt_rtt_short(s->rtt_base_ms) +
-                                           " thr " + fmt_rtt_short(thr)
-                                     : "";
-        focus_bar_row(&L, 3, "RTT", fmt_rtt_long(rtt),
-                      thr > 0.0 ? rtt / thr : 0.0, rtt_color(rtt, thr, th),
-                      -1.0, tail, text_cols(tail), th, gl);
+        put(&L, "RTT", 4, false, th.muted, th.panel);
+        L.add(" ", th.text, th.panel);
+        if (rtt >= 0.0) {
+          L.add(fmt_rtt_short(rtt), rtt_color(rtt, thr, th), th.panel, true);
+        } else {
+          L.add("-", th.muted, th.panel);
+        }
+        if (thr > 0.0) {
+          L.add(" base ", th.muted, th.panel);
+          if (s->rtt_base_ms >= 0.0) {
+            L.add(fmt_rtt_short(s->rtt_base_ms), th.bright, th.panel);
+          } else {
+            L.add("-", th.muted, th.panel);
+          }
+          const std::string thr_txt = fmt_rtt_short(thr);
+          const std::string mdev_txt = fmt_rtt_short(s->rtt_mdev_ms);
+          const int mdev_w = 1 + text_cols(gl.pm) + text_cols(mdev_txt);
+          const int thr_w = 5 + text_cols(thr_txt);
+          if (s->rtt_mdev_ms >= 0.0 && L.remaining() >= mdev_w + thr_w) {
+            L.add(" ", th.text, th.panel);
+            L.add(gl.pm, th.bright, th.panel);
+            L.add(mdev_txt, th.bright, th.panel);
+          }
+          L.add(" thr ", th.muted, th.panel);
+          L.add(thr_txt, th.bright, th.panel);
+        }
         if (proto) {
           proto_row(&P, "UDP TX", udp_up, up_m, th.accent, th, gl);
         }
@@ -339,7 +356,6 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
         if (proto) {
           proto_row(&P, "UDP RX", udp_down, down_m, th.blue, th, gl);
         }
-        // LINK BUDGET 第 4 行留空 (原 UDP tx 已移到 TRAFFIC 分协议列).
         break;
       }
     }

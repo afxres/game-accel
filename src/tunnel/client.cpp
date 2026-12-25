@@ -254,6 +254,7 @@ class TunnelClient {
   std::uint64_t last_panel_blocks = 0;
   std::uint64_t last_panel_rx_shards = 0;
   LinkWindow link_win;
+  RttMdev rtt_mdev;
   PeerFrameLoss frame_loss;
   double last_tcp_loss = -1.0;
   int sample_ms = 0;
@@ -605,6 +606,7 @@ void TunnelClient::init_session_state() {
   last_panel_blocks = 0;
   last_panel_rx_shards = 0;
   link_win = LinkWindow{};
+  rtt_mdev.configure(args.log_ms);
   frame_loss = PeerFrameLoss{};
   last_tcp_loss = -1.0;
   // 采样周期取 stats_ms 与 log_ms 的较小值 (理由见服务端同名注释).
@@ -1272,6 +1274,10 @@ void TunnelClient::sample_stats(std::int64_t tns) {
   // update_link_metrics).
   update_link_metrics(tx.get(), &link_win, pings_sent, pongs_seen, rtt_now_ms,
                       cable->tx_ip_bytes(), cable->rx_ip_bytes(), tns, &m);
+  double mdev_ms = -1.0;
+  if (rtt_mdev.mdev_ms(tns, &mdev_ms)) {
+    m.rtt_mdev_ms = mdev_ms;
+  }
   // 出方向丢包率只看底层数据帧, 贴标签比例再乘
   // kRetxScale, 口径见服务端同段注释.
   double outbound_loss = 0.0;
@@ -1746,13 +1752,15 @@ void TunnelClient::on_record(const ga::crypto::OuterHeader& oh,
   }
   if (handle_pong(plain, type, &probe)) {
     if (probe.tns > 0 && probe.tns <= tns) {
-      cable_rtt_ms = static_cast<double>(tns - probe.tns) / 1e6;
+      const std::int64_t rtt_ns = tns - probe.tns;
+      cable_rtt_ms = static_cast<double>(rtt_ns) / 1e6;
       last_pong_ns = tns;
+      rtt_mdev.add(tns, rtt_ns);
       if (tx != nullptr) {
-        tx->on_rtt_sample(tns - probe.tns, tns);
+        tx->on_rtt_sample(rtt_ns, tns);
       }
       if (tcp_mgr != nullptr) {
-        tcp_mgr->on_rtt_sample(tns - probe.tns, tns);
+        tcp_mgr->on_rtt_sample(rtt_ns, tns);
       }
     }
     // seq = 0 是 rekey 确认 PING 的回音,

@@ -169,9 +169,16 @@ void print_cable_panel(const char* who, const ga::net::Cable& cable,
   //   ploss 严格全量外层包丢失率 (pre-FEC, 含整块全丢)
   //   hbloss 心跳丢包 (PING/PONG 对账; 直通模式下前三个没有口径, 看这个)
   // rtt 只打日志窗口平均值; 瞬时与窗口明细在 `ga watch`.
+  // mdev 是同一日志窗口内所有 PONG 样本的 RTT 标准差 (体感延迟近似).
   char rtt[32];
   ga::fmt::rtt_ms(m.rtt_ms, m.rtt_10s_ms, rtt, sizeof(rtt));
-  std::printf("  rtt %s", rtt);
+  char mdev[32];
+  if (m.rtt_mdev_ms >= 0.0) {
+    std::snprintf(mdev, sizeof(mdev), "%.2fms", m.rtt_mdev_ms);
+  } else {
+    std::snprintf(mdev, sizeof(mdev), "-");
+  }
+  std::printf("  rtt %s  mdev %s", rtt, mdev);
   char closs[48];
   char rloss[48];
   char ploss[48];
@@ -203,9 +210,11 @@ void print_link_panel(const char* who, const ga::wire::LinkBudget& budget,
   const ga::wire::LinkBudgetStats s = budget.stats(now_ns);
   char rtt_base[32] = "-";
   char thr[32] = "-";
+  char jit[32] = "-";
   if (s.have_rtt) {
     std::snprintf(rtt_base, sizeof(rtt_base), "%.2fms", s.rtt_base_ms);
     std::snprintf(thr, sizeof(thr), "%.2fms", s.rtt_threshold_ms);
+    std::snprintf(jit, sizeof(jit), "%.2fms", s.rtt_jitter_ms);
   }
   char loss[24] = "-";
   if (s.loss >= 0.0) {
@@ -222,10 +231,10 @@ void print_link_panel(const char* who, const ga::wire::LinkBudget& budget,
   ga::fmt::bitrate(s.udp_recent_bps / 1e6, udp_tx_buf, sizeof(udp_tx_buf));
   ga::fmt::bitrate(s.tcp_budget_bps / 1e6, tcp_buf, sizeof(tcp_buf));
   std::printf(
-      "[%s][link] rate %s  bo %llu  rtt_base %s  thr %s  udp_cap %s  "
-      "udp_tx %s  tcp %s  loss %s  paused %lldms  cong %lldms\n",
+      "[%s][link] rate %s  bo %llu  rtt_base %s  thr %s  jit %s  "
+      "udp_cap %s  udp_tx %s  tcp %s  loss %s  paused %lldms  cong %lldms\n",
       who, rate_buf, static_cast<unsigned long long>(s.backed_off), rtt_base,
-      thr, udp_cap_buf, udp_tx_buf, tcp_buf, loss,
+      thr, jit, udp_cap_buf, udp_tx_buf, tcp_buf, loss,
       static_cast<long long>(paused_ms), static_cast<long long>(cong_ms));
   std::fflush(stdout);
 }

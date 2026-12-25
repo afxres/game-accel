@@ -13,7 +13,7 @@
 namespace ga::monitor {
 
 constexpr std::uint32_t kMagic = 0x47415731u;  // "GAW1"
-constexpr std::uint32_t kProtoVersion = 3;
+constexpr std::uint32_t kProtoVersion = 5;
 constexpr std::size_t kMaxWorkers = 64;
 constexpr std::size_t kBuildMax = 32;
 
@@ -116,6 +116,9 @@ struct SlotSnapshot {
   double tcp_budget_bps = 0.0;
   double rtt_base_ms = -1.0;
   double rtt_thr_ms = -1.0;
+  double rtt_jitter_ms = -1.0;
+  double rtt_mdev_ms = -1.0;
+  double rtt_mdev_avg_ms = -1.0;
   double loss_pct = -1.0;
   std::uint64_t link_bo = 0;
   std::int64_t paused_ms = 0;

@@ -1,6 +1,7 @@
 #include "tunnel/link_metrics.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 #include "wire/block_link.h"
@@ -15,6 +16,57 @@ std::uint64_t delivered_of(std::uint64_t total, double loss) {
   }
   return static_cast<std::uint64_t>(static_cast<double>(total) * (1.0 - loss) +
                                     0.5);
+}
+
+void RttMdev::configure(int window_ms) {
+  window_ns_ =
+      static_cast<std::int64_t>(window_ms > 0 ? window_ms : 10000) * 1'000'000;
+  reset();
+}
+
+void RttMdev::reset() {
+  head_ = 0;
+  count_ = 0;
+}
+
+void RttMdev::add(std::int64_t now_ns, std::int64_t rtt_ns) {
+  if (rtt_ns <= 0) {
+    return;
+  }
+  ring_[head_] = Sample{now_ns, rtt_ns};
+  head_ = (head_ + 1) % kMax;
+  if (count_ < kMax) {
+    ++count_;
+  }
+}
+
+bool RttMdev::mdev_ms(std::int64_t now_ns, double* out_ms) const {
+  if (out_ms == nullptr) {
+    return false;
+  }
+  double sum = 0.0;
+  double sum2 = 0.0;
+  int n = 0;
+  for (int i = 0; i < count_; ++i) {
+    const Sample& s = ring_[i];
+    if (s.ns > now_ns || now_ns - s.ns > window_ns_) {
+      continue;
+    }
+    const double ms = static_cast<double>(s.rtt_ns) / 1e6;
+    sum += ms;
+    sum2 += ms * ms;
+    ++n;
+  }
+  if (n < 2) {
+    return false;
+  }
+  const double mean = sum / static_cast<double>(n);
+  double var = sum2 / static_cast<double>(n) - mean * mean;
+  if (var < 0.0) {
+    var = 0.0;
+  }
+  *out_ms = std::sqrt(var);
+  return true;
 }
 
 LossRatio strict_packet_loss(std::uint64_t sealed, std::uint64_t delivered,

@@ -61,8 +61,8 @@ if [ $? -ne 0 ]; then
   echo "regress-watch: --once failed" >&2
   fail=1
 fi
-for pat in "GA WATCH once" "server" "client" "link rate" "relay flows" \
-  "pin 0/16" "tcp open" "active 0/64"; do
+for pat in "GA WATCH once" "server" "client" "link rate" "jit" "mdev" \
+  "relay flows" "pin 0/16" "tcp open" "active 0/64"; do
   case "$OUT" in
     *"$pat"*) ;;
     *)

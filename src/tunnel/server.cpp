@@ -195,6 +195,7 @@ class ServerSession {
   std::uint64_t last_panel_blocks = 0;
   std::uint64_t last_panel_rx_shards = 0;
   LinkWindow link_win;
+  RttMdev rtt_mdev;
   PeerFrameLoss frame_loss;
   double last_tcp_loss = -1.0;
   int sample_ms = 0;
@@ -320,6 +321,7 @@ void ServerSession::init_metrics() {
   last_panel_blocks = 0;
   last_panel_rx_shards = 0;
   link_win = LinkWindow{};
+  rtt_mdev.configure(args.log_ms);
   frame_loss = PeerFrameLoss{};
   last_tcp_loss = -1.0;
   // 采样周期取 stats_ms 与 log_ms 的较小值: 日志周期比采样周期短时, 每次
@@ -710,6 +712,10 @@ void ServerSession::sample_stats(std::int64_t tns) {
     // 往返证据, 所以 update_link_metrics 必须两种模式都调.
     update_link_metrics(tx.get(), &link_win, pings_sent, pongs_seen, rtt,
                         cable->tx_ip_bytes(), cable->rx_ip_bytes(), tns, &m);
+    double mdev_ms = -1.0;
+    if (rtt_mdev.mdev_ms(tns, &mdev_ms)) {
+      m.rtt_mdev_ms = mdev_ms;
+    }
     // 重传比例取实测出方向帧丢包率的一半 (kRetxScale).
     //
     // 出方向丢包率只看底层数据帧: PING/PONG 带回对端 rx_frames, 与本端
@@ -1108,6 +1114,7 @@ bool ServerSession::on_record(const ga::crypto::OuterHeader& oh,
     if (probe.tns > 0 && probe.tns <= tns) {
       ping_rtt_ns = tns - probe.tns;
       last_pong_ns = tns;
+      rtt_mdev.add(tns, ping_rtt_ns);
       if (tx != nullptr) {
         tx->on_rtt_sample(ping_rtt_ns, tns);
       }
