@@ -458,7 +458,7 @@ src/carrier/tcp_header.*     fakeTCP 的 IPv4+TCP 头构造/解析, seq 回绕�
 src/carrier/tcp_state.*      最小 TCP 状态机 (三次握手 + seq/ack 推进; 无重传, 无流控)
 src/carrier/raw_tcp_socket.* raw socket + BPF 过滤 + GRO 拆包
 scripts/netns-lab.sh         双 namespace 测试台 (用法见 docs/OPERATIONS.md)
-scripts/                     其余为开发脚本: 提交前体检 (check-*.sh)、回归 (regress-*.sh, 共用 regress-lib.sh) 与老发行版构建 (build-trixie.sh)
+scripts/                     其余为开发脚本: 提交前体检 (check-*.sh)、回归 (regress-*.sh, 共用 regress-lib.sh; 全量三档入口 regress-all.sh) 与老发行版构建 (build-trixie.sh)
                              体检与回归的选跑/断言/root 要求见 AGENTS.md 的"提交前检查"一节与各脚本头部; 构建用法见 docs/OPERATIONS.md
 deploy/install.sh            自包含安装: 二进制/配置/PSK/服务单元 (不覆盖已有配置与密钥; --profile 装多实例之一)
 deploy/run.sh                读 ga.conf → 装 RST 抑制规则 (nft / iptables) → exec bin/ga; GA_DRY_RUN=1 只打印命令行; 带 profile 时锚到 profiles/<name>/

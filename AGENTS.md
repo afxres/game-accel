@@ -57,6 +57,8 @@
 rtt 只卡上限不够: 用错时间戳也可能报出**低于物理可能**的往返, 所以上下界都要卡.
 socks-udp 同时比对面板与 netem 设定, 两边都在骗人的时候才会同时偏.
 
+全量回归可用 `bash scripts/regress-all.sh quick|standard|full` 按档位串跑: `quick` 不含 root,
+`standard` 含全部不耗时回归, `full` 再加耗时统计/压测项; `--rounds N` 只重复 `full` 的慢档.
 标 `是` 的需要 root; 本机有 `sudo` + `nft` + `ip netns` 就能跑, 缺 `nft` 时只能跳过 —
 跳过要在汇报里写明, 别默认"没跑就是过了".
 
