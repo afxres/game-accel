@@ -22,8 +22,8 @@ LinkBudgetConfig LinkBudget::default_config() {
   // 可玩范围. 不按 base 比例放大: 基础延迟高的链路 (100ms+) 按比例会把
   // 允许排队量抬到几十毫秒, 把真实排队盖掉. 单次越线只削速/暂停, 连续
   // 两次或严重越线才乘性退让.
-  c.probe.rtt_slack_ns = 20'000'000;
-  c.probe.frame_ser_cap_ns = 6'000'000;
+  c.probe.threshold.rtt_slack_ns = 20'000'000;
+  c.probe.threshold.frame_ser_cap_ns = 6'000'000;
   c.probe.congestion_hold_ns = 1'000'000'000;
   c.probe.backoff_min_gap_ns = 250'000'000;
   c.probe.stream_pause_ns = 80'000'000;

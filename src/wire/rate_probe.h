@@ -1,9 +1,10 @@
 #pragma once
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+
+#include "wire/rtt_threshold.h"
 
 // 发送速率的共享探测/退让逻辑: UDP stream 的 SendPacer 与 TCP 流代理各持有
 // 一个实例, 喂同一个来源的 PING/PONG RTT 样本和同样的 feedback 周期.
@@ -25,14 +26,8 @@ struct RateProbeConfig {
   double growth = 1.10;
   double growth_add_bps = 40'000.0;
   double backoff = 0.5;
-  // RTT 超过 base + max(slack, jitter_k*jitter) 判为排队拥塞; 阈值由基础
-  // 余量, 帧串行化时间 (按最大帧字节 / 估算速率折算并封顶) 与路径抖动余量
-  // 组成. 不再按 base 比例放大: 高基础延迟链路上固定比例会把允许排队量
-  // 放大到几十上百毫秒, 把真实排队盖掉. 抖动取相邻样本差绝对值的 EWMA.
-  std::int64_t rtt_slack_ns = 6'000'000;
-  double jitter_k = 4.0;
-  double jitter_cap_ratio = 3.0;
-  std::int64_t frame_ser_cap_ns = 12'000'000;
+  // RTT 越线阈值与路径抖动余量由 RttThresholdModel 维护.
+  RttThresholdConfig threshold{};
   // 拥塞保持与最短退让间隔: 防止单个窗口里重复乘性退让.
   std::int64_t congestion_hold_ns = 1'000'000'000;
   std::int64_t backoff_min_gap_ns = 100'000'000;
@@ -105,7 +100,7 @@ class RateProbe {
   const RateProbeStats& stats() const { return stats_; }
   // 当前 RTT 越线阈值 (ns); 还没有 RTT 样本时为 0. 面板只看不改状态.
   std::int64_t rtt_threshold_ns() const {
-    return configured_ && have_rtt_ ? threshold_ns(rtt_base_ns_) : 0;
+    return configured_ ? rtt_.threshold_ns(rate_bps_, frame_bytes_) : 0;
   }
   std::int64_t congested_until_ns() const { return congested_until_ns_; }
 
@@ -113,32 +108,19 @@ class RateProbe {
   void backoff(std::int64_t now_ns);
   double floor_bps() const;
   double ceil_bps() const;
-  std::int64_t threshold_ns(std::int64_t base) const;
-  std::int64_t base_threshold_ns(std::int64_t base) const;
   void sync_stats();
 
   RateProbeConfig cfg_{};
   bool configured_ = false;
   double rate_bps_ = 0.0;
   std::size_t frame_bytes_ = 0;
-  bool have_rtt_ = false;
-  std::int64_t rtt_base_ns_ = 0;
-  std::int64_t rtt_last_ns_ = 0;
-  // 相邻 RTT 样本差绝对值的 EWMA (alpha 1/8); 跨同路径重连保留.
-  std::int64_t rtt_jitter_ns_ = 0;
-  bool have_jitter_ = false;
-  bool last_jitter_eligible_ = false;
-  std::int64_t last_rtt_sample_ns_ = -1;
+  RttThresholdModel rtt_{};
   bool rtt_lost_backoff_done_ = false;
   std::int64_t last_fb_ns_ = -1;
   std::uint64_t last_fb_sent_bytes_ = 0;
   std::uint64_t last_fb_dropped_ = 0;
   int loss_streak_ = 0;
   int high_streak_ = 0;
-  static constexpr std::size_t kRttWindow = 16;
-  std::array<std::int64_t, kRttWindow> rtt_window_{};
-  std::size_t rtt_window_count_ = 0;
-  std::size_t rtt_window_next_ = 0;
   double delivered_bps_ = 0.0;
   bool have_delivered_ = false;
   std::int64_t congested_until_ns_ = std::numeric_limits<std::int64_t>::min();

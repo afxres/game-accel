@@ -120,7 +120,7 @@ TEST_CASE("RateProbe: 路径抖动计入阈值, 不把常态摆动当拥塞") {
   c.initial_bps = 4'000'000.0;
   c.min_bps = 100'000.0;
   c.max_bps = 0.0;
-  c.rtt_slack_ns = 20 * kMs;
+  c.threshold.rtt_slack_ns = 20 * kMs;
   p.configure(c, 0);
   // 100ms 基线 + 20ms 抖动: 固定余量会把 140ms 判成越线; 先由一个干净样本
   // 对学到 20ms 抖动, 阈值应放宽到 180ms, 后续 140ms 不再越线.
@@ -149,7 +149,7 @@ TEST_CASE("RateProbe: 高丢包 + 抖动链路不退让到地板") {
   c.initial_bps = 4'000'000.0;
   c.min_bps = 256'000.0;
   c.max_bps = 0.0;
-  c.rtt_slack_ns = 20 * kMs;
+  c.threshold.rtt_slack_ns = 20 * kMs;
   p.configure(c, 0);
   // 10Hz 采样, 每 10 拍丢 3 个 PONG; RTT 在 120..140ms 间摆动.
   for (int tick = 0; tick < 600; ++tick) {
