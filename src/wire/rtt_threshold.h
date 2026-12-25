@@ -18,6 +18,18 @@ struct RttThresholdConfig {
   double jitter_k = 4.0;
   double jitter_cap_ratio = 3.0;
   std::int64_t frame_ser_cap_ns = 12'000'000;
+  // 长期记忆: 60s 窗口内的稳健中位数/MAD 决定额外余量. 长期方差大时
+  // 放宽阈值, 弱化最近几秒的摆动; 持续偏移超过 hold 后重基线, 避免把
+  // 路径延迟整体抬升误判成拥塞; 低样本不把 base 拉崩.
+  std::int64_t long_window_ns = 60'000'000'000;
+  std::size_t long_min_samples = 20;
+  std::int64_t long_sigma_floor_ns = 1'000'000;
+  double long_sigma_k = 3.0;
+  double long_sigma_cap_ratio = 3.0;
+  double outlier_k = 3.0;
+  double shift_k = 4.0;
+  std::int64_t shift_min_delta_ns = 15'000'000;
+  std::int64_t shift_hold_ns = 5'000'000'000;
 };
 
 struct RttThresholdSampleResult {
@@ -49,6 +61,9 @@ class RttThresholdModel {
     return have_jitter_ ? static_cast<double>(rtt_jitter_ns_) / 1e6 : 0.0;
   }
   double mdev_ms() const { return rtt_mdev_ms_; }
+  bool long_ready() const { return long_ready_; }
+  std::int64_t long_median_ns() const { return long_median_ns_; }
+  std::int64_t long_sigma_ns() const { return long_sigma_ns_; }
 
   // 当前基线的越线阈值与不含抖动项的基础阈值; rate_bps 用于串行化项.
   std::int64_t threshold_ns(double rate_bps, std::size_t frame_bytes) const;
@@ -61,6 +76,8 @@ class RttThresholdModel {
   std::int64_t base_threshold_for_base_ns(std::int64_t base, double rate_bps,
                                           std::size_t frame_bytes) const;
   void update_mdev();
+  void update_long_stats(std::int64_t now_ns);
+  void rebase_long(std::int64_t now_ns, std::int64_t rtt_ns);
 
   RttThresholdConfig cfg_{};
   bool configured_ = false;
@@ -77,6 +94,16 @@ class RttThresholdModel {
   std::size_t rtt_window_count_ = 0;
   std::size_t rtt_window_next_ = 0;
   double rtt_mdev_ms_ = -1.0;
+  // 长期记忆环形缓冲; 60s × 10Hz = 600 样本, 1024 足够并留余量.
+  static constexpr std::size_t kLongWindow = 1024;
+  std::array<std::int64_t, kLongWindow> long_t_{};
+  std::array<std::int64_t, kLongWindow> long_v_{};
+  std::size_t long_next_ = 0;
+  std::size_t long_count_ = 0;
+  bool long_ready_ = false;
+  std::int64_t long_median_ns_ = 0;
+  std::int64_t long_sigma_ns_ = 0;
+  std::int64_t shift_since_ns_ = -1;
 };
 
 }  // namespace ga::wire

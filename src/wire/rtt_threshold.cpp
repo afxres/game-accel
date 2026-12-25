@@ -28,9 +28,18 @@ std::int64_t RttThresholdModel::threshold_for_base_ns(
   if (jitter > jitter_cap) {
     jitter = jitter_cap;
   }
+  double long_margin = 0.0;
+  if (long_ready_) {
+    long_margin = static_cast<double>(long_sigma_ns_) * cfg_.long_sigma_k;
+    const double long_cap =
+        static_cast<double>(base) * cfg_.long_sigma_cap_ratio;
+    if (long_margin > long_cap) {
+      long_margin = long_cap;
+    }
+  }
   const double serial = serial_ns(frame_bytes, rate_bps);
   const double slack =
-      std::max(static_cast<double>(cfg_.rtt_slack_ns), jitter) +
+      std::max({static_cast<double>(cfg_.rtt_slack_ns), jitter, long_margin}) +
       std::min(static_cast<double>(cfg_.frame_ser_cap_ns), serial);
   return base + static_cast<std::int64_t>(slack);
 }
@@ -66,6 +75,12 @@ void RttThresholdModel::configure(const RttThresholdConfig& cfg,
   rtt_window_count_ = 0;
   rtt_window_next_ = 0;
   rtt_mdev_ms_ = -1.0;
+  long_next_ = 0;
+  long_count_ = 0;
+  long_ready_ = false;
+  long_median_ns_ = 0;
+  long_sigma_ns_ = 0;
+  shift_since_ns_ = -1;
 }
 
 void RttThresholdModel::reset_transient(std::int64_t now_ns) {
@@ -78,6 +93,7 @@ void RttThresholdModel::reset_transient(std::int64_t now_ns) {
   last_jitter_eligible_ = false;
   last_rtt_sample_ns_ = -1;
   rtt_mdev_ms_ = -1.0;
+  shift_since_ns_ = -1;
 }
 
 void RttThresholdModel::update_mdev() {
@@ -117,10 +133,22 @@ RttThresholdSampleResult RttThresholdModel::add_sample(
   if (rtt_window_count_ < kRttWindow) {
     ++rtt_window_count_;
   }
+  // 先用历史长期统计判定当前样本, 避免当前尖刺把自己的阈值撑大;
+  // 分类后再把样本写进长期窗口, 供后续样本使用.
+  update_long_stats(now_ns);
   std::int64_t base = rtt_window_[0];
   for (std::size_t i = 1; i < rtt_window_count_; ++i) {
     if (rtt_window_[i] < base) {
       base = rtt_window_[i];
+    }
+  }
+  if (long_ready_) {
+    const std::int64_t floor =
+        long_median_ns_ -
+        static_cast<std::int64_t>(cfg_.outlier_k *
+                                  static_cast<double>(long_sigma_ns_));
+    if (base < floor) {
+      base = floor;
     }
   }
   rtt_base_ns_ = base;
@@ -145,8 +173,98 @@ RttThresholdSampleResult RttThresholdModel::add_sample(
     }
   }
   last_jitter_eligible_ = res.jitter_eligible;
+  // 短期均值相对长期中位数的持续偏移: 超过 shift_hold 视为路径基线漂移,
+  // 清掉长期窗口重基线; 短暂抬升不重基线, 仍按拥塞处理.
+  bool rebased = false;
+  if (long_ready_ && rtt_window_count_ > 0) {
+    double sum = 0.0;
+    for (std::size_t i = 0; i < rtt_window_count_; ++i) {
+      sum += static_cast<double>(rtt_window_[i]);
+    }
+    const double short_mean = sum / static_cast<double>(rtt_window_count_);
+    const double delta = short_mean - static_cast<double>(long_median_ns_);
+    const double abs_delta = delta < 0.0 ? -delta : delta;
+    const double shift_thr =
+        std::max(static_cast<double>(cfg_.shift_min_delta_ns),
+                 cfg_.shift_k * static_cast<double>(long_sigma_ns_));
+    if (abs_delta > shift_thr) {
+      if (shift_since_ns_ < 0) {
+        shift_since_ns_ = now_ns;
+      } else if (now_ns - shift_since_ns_ >= cfg_.shift_hold_ns) {
+        rebase_long(now_ns, rtt_ns);
+        rebased = true;
+      }
+    } else {
+      shift_since_ns_ = -1;
+    }
+  } else {
+    shift_since_ns_ = -1;
+  }
+  if (!rebased) {
+    long_t_[long_next_] = now_ns;
+    long_v_[long_next_] = rtt_ns;
+    long_next_ = (long_next_ + 1) % kLongWindow;
+    if (long_count_ < kLongWindow) {
+      ++long_count_;
+    }
+    update_long_stats(now_ns);
+  }
   update_mdev();
   return res;
+}
+
+void RttThresholdModel::update_long_stats(std::int64_t now_ns) {
+  if (long_count_ == 0 || cfg_.long_min_samples == 0) {
+    long_ready_ = false;
+    long_median_ns_ = 0;
+    long_sigma_ns_ = 0;
+    return;
+  }
+  const std::int64_t cutoff =
+      now_ns > cfg_.long_window_ns ? now_ns - cfg_.long_window_ns : 0;
+  std::array<std::int64_t, kLongWindow> vals{};
+  std::size_t n = 0;
+  for (std::size_t i = 0; i < long_count_; ++i) {
+    if (long_t_[i] >= cutoff) {
+      vals[n++] = long_v_[i];
+    }
+  }
+  if (n < cfg_.long_min_samples) {
+    long_ready_ = false;
+    long_median_ns_ = 0;
+    long_sigma_ns_ = 0;
+    return;
+  }
+  std::sort(vals.begin(), vals.begin() + static_cast<std::ptrdiff_t>(n));
+  const std::int64_t median =
+      (n % 2 == 1) ? vals[n / 2] : (vals[n / 2 - 1] + vals[n / 2]) / 2;
+  for (std::size_t i = 0; i < n; ++i) {
+    vals[i] = vals[i] > median ? vals[i] - median : median - vals[i];
+  }
+  std::sort(vals.begin(), vals.begin() + static_cast<std::ptrdiff_t>(n));
+  const std::int64_t mad =
+      (n % 2 == 1) ? vals[n / 2] : (vals[n / 2 - 1] + vals[n / 2]) / 2;
+  std::int64_t sigma = static_cast<std::int64_t>(
+      std::llround(1.4826 * static_cast<double>(mad)));
+  if (sigma < cfg_.long_sigma_floor_ns) {
+    sigma = cfg_.long_sigma_floor_ns;
+  }
+  long_median_ns_ = median;
+  long_sigma_ns_ = sigma;
+  long_ready_ = true;
+}
+
+void RttThresholdModel::rebase_long(std::int64_t now_ns, std::int64_t rtt_ns) {
+  long_next_ = 0;
+  long_count_ = 0;
+  long_t_[0] = now_ns;
+  long_v_[0] = rtt_ns;
+  long_next_ = 1;
+  long_count_ = 1;
+  long_ready_ = false;
+  long_median_ns_ = 0;
+  long_sigma_ns_ = 0;
+  shift_since_ns_ = -1;
 }
 
 }  // namespace ga::wire
