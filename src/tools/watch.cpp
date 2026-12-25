@@ -110,6 +110,42 @@ std::string header_build(const monitor::SnapshotHeader& h) {
   return b;
 }
 
+std::string self_exe_path() {
+  std::array<char, 4096> buf{};
+  const ssize_t n = ::readlink("/proc/self/exe", buf.data(), buf.size() - 1);
+  if (n <= 0) {
+    return {};
+  }
+  return std::string(buf.data(), static_cast<std::size_t>(n));
+}
+
+struct FileStamp {
+  bool ok = false;
+  dev_t dev = 0;
+  ino_t ino = 0;
+  off_t size = 0;
+  timespec mtim{};
+};
+
+FileStamp file_stamp(const std::string& path) {
+  FileStamp out;
+  struct stat st{};
+  if (path.empty() || ::stat(path.c_str(), &st) != 0) {
+    return out;
+  }
+  out.ok = true;
+  out.dev = st.st_dev;
+  out.ino = st.st_ino;
+  out.size = st.st_size;
+  out.mtim = st.st_mtim;
+  return out;
+}
+
+bool same_file_stamp(const FileStamp& a, const FileStamp& b) {
+  return a.ok && b.ok && a.dev == b.dev && a.ino == b.ino && a.size == b.size &&
+         a.mtim.tv_sec == b.mtim.tv_sec && a.mtim.tv_nsec == b.mtim.tv_nsec;
+}
+
 bool read_exact_timeout(int fd, std::uint8_t* dst, std::size_t n,
                         int timeout_ms) {
   std::size_t off = 0;
@@ -268,10 +304,13 @@ void pump_conn(Conn* c, const char* watch_build, bool paused) {
     }
     const std::string build = header_build(snap.header);
     if (watch_build != nullptr && build != watch_build) {
+      c->build_mismatch = true;
+      c->have = false;
       close_conn(c, "build mismatch: daemon " + build + ", watch " +
                         std::string(watch_build));
       return;
     }
+    c->build_mismatch = false;
     apply_snapshot(c, snap, paused);
     c->buf.erase(c->buf.begin(), c->buf.begin() + total);
   }
@@ -298,12 +337,15 @@ void try_reconnect(Conn* c, const char* watch_build, bool paused) {
   const std::string build = header_build(snap.header);
   if (watch_build != nullptr && build != watch_build) {
     ::close(fd);
+    c->build_mismatch = true;
+    c->have = false;
     c->err = "build mismatch: daemon " + build + ", watch " +
              std::string(watch_build);
     return;
   }
   c->fd = fd;
   c->buf.clear();
+  c->build_mismatch = false;
   c->err.clear();
   apply_snapshot(c, snap, paused);
 }
@@ -554,6 +596,46 @@ int cmd_watch(int argc, char** argv, const char* build) {
   bool dirty = true;
   std::int64_t next_draw_ns = 0;
   std::int64_t next_retry_scan_ns = 0;
+  std::string exe_path = self_exe_path();
+  const FileStamp self_stamp = file_stamp(exe_path);
+
+  // 重新部署后旧 watch 连上新 daemon 会报 build mismatch; 如果磁盘上的二进制
+  // 已经换新, 恢复终端并原地 exec 新二进制, 保持同一终端/参数继续看新面板.
+  // 磁盘文件没变 (比如从旧 build 目录启动) 时不 exec, 避免死循环.
+  auto handle_build_mismatch = [&]() -> bool {
+    bool mismatch = false;
+    for (const Conn& c : conns) {
+      if (c.build_mismatch) {
+        mismatch = true;
+        break;
+      }
+    }
+    if (!mismatch) {
+      return false;
+    }
+    const FileStamp now_stamp = file_stamp(exe_path);
+    if (self_stamp.ok && now_stamp.ok &&
+        !same_file_stamp(self_stamp, now_stamp)) {
+      term.restore();
+      std::vector<char*> av;
+      av.reserve(static_cast<std::size_t>(argc) + 3);
+      av.push_back(exe_path.data());
+      static char kWatch[] = "watch";
+      av.push_back(kWatch);
+      for (int i = 0; i < argc; ++i) {
+        av.push_back(argv[i]);
+      }
+      av.push_back(nullptr);
+      ::execv(exe_path.c_str(), av.data());
+      std::fprintf(stderr, "watch: re-exec %s: %s\n", exe_path.c_str(),
+                   std::strerror(errno));
+      return true;
+    }
+    for (Conn& c : conns) {
+      c.build_mismatch = false;
+    }
+    return false;
+  };
 
   while (g_quit == 0) {
     const std::int64_t now = ga::util::steady_ns();
@@ -565,6 +647,9 @@ int cmd_watch(int argc, char** argv, const char* build) {
         }
       }
       next_retry_scan_ns = now + 100'000'000;
+      if (handle_build_mismatch()) {
+        return 1;
+      }
     }
 
     std::vector<pollfd> pfds;
@@ -704,6 +789,9 @@ int cmd_watch(int argc, char** argv, const char* build) {
         pump_conn(&conns[static_cast<std::size_t>(map[k])], build, paused);
         dirty = true;
       }
+    }
+    if (handle_build_mismatch()) {
+      return 1;
     }
 
     const std::int64_t after = ga::util::steady_ns();

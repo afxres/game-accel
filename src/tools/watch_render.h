@@ -34,6 +34,9 @@ struct Conn {
   std::vector<std::uint8_t> buf;
   monitor::Snapshot snap;
   bool have = false;
+  // daemon 的 build hash 与本进程不同; 交互模式据此尝试 re-exec
+  // 磁盘上的新二进制.
+  bool build_mismatch = false;
   std::int64_t last_rx_ns = 0;
   std::string err;
   std::int64_t next_retry_ns = 0;

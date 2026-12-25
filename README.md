@@ -320,7 +320,9 @@ ga watch --refresh-ms 1000             # 刷新周期 100..5000, 默认 500
 
 监控 socket 绑定失败时进程只打一行 `[monitor] disabled: ...` 并继续跑隧道, 不拖垮数据面;
 `ga watch --once` 遇到连不上或构建 hash 不一致会明确报错并非 0 退出. 协议是同版本内部
-格式 (`GAW1` + build hash 校验), 不承诺跨版本兼容.
+格式 (`GAW1` + build hash 校验), 不承诺跨版本兼容. 交互式 `ga watch` 重新部署后如果
+连上的 daemon build hash 变了且磁盘上的 `ga` 二进制已更新, 会恢复终端并原地 re-exec
+新二进制 (保留原参数) 继续刷新; 若二进制路径本身没变则停在错误提示上, 不会循环重启.
 
 ## 部署: 一个目录装完 (`deploy/`)
 
