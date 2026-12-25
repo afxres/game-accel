@@ -21,6 +21,8 @@ TEST_SUITE("monitor_slot") {
     LinkMetrics m;
     m.tx_mbps = 1.5;
     m.rx_mbps = 2.5;
+    m.tx_avg_mbps = 1.25;
+    m.rx_avg_mbps = 2.25;
     m.rtt_ms = 10.0;
     m.rtt_10s_ms = 12.0;
     m.rtt_mdev_ms = 4.25;
@@ -41,6 +43,8 @@ TEST_SUITE("monitor_slot") {
     CHECK(s.cable_kind == 0);
     CHECK(s.tx_mbps == doctest::Approx(1.5));
     CHECK(s.rx_mbps == doctest::Approx(2.5));
+    CHECK(s.tx_avg_mbps == doctest::Approx(1.25));
+    CHECK(s.rx_avg_mbps == doctest::Approx(2.25));
     CHECK(s.rtt_ms == doctest::Approx(10.0));
     CHECK(s.rtt_10s_ms == doctest::Approx(12.0));
     CHECK(s.rtt_mdev_avg_ms == doctest::Approx(4.25));

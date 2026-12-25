@@ -31,6 +31,8 @@ ga::monitor::SlotSnapshot make_monitor_slot(
   s.rx_ip_bytes = cable.rx_ip_bytes();
   s.tx_mbps = m.tx_mbps;
   s.rx_mbps = m.rx_mbps;
+  s.tx_avg_mbps = m.tx_avg_mbps;
+  s.rx_avg_mbps = m.rx_avg_mbps;
   s.rtt_ms = m.rtt_ms;
   s.rtt_10s_ms = m.rtt_10s_ms;
   s.rtt_mdev_avg_ms = m.rtt_mdev_ms;

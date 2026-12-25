@@ -160,7 +160,8 @@ sudo systemctl restart ga-server           # 也是"清认领槽"的手段, 见 
 sudo systemctl status ga-client@<profile>
 sudo journalctl -u ga-client@<profile> -f   # 默认 10 秒一行; 实时细节用 ga watch
 sudo ga watch                              # 本机所有实例的实时表格/趋势图 (q 退出)
-sudo ga watch --once --socket /run/ga-server/monitor.sock  # 一次纯文本快照
+sudo ga watch --once --socket /run/ga-server/monitor.sock  # 一次实时纯文本快照
+sudo ga watch --once --recent-average --socket /run/ga-server/monitor.sock  # --log-ms 窗口平均
 ```
 
 监控 socket 由 systemd `RuntimeDirectory` 建在 `/run/ga-server/` 与

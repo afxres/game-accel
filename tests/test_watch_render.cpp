@@ -91,6 +91,8 @@ Conn make_client(const std::string& name) {
   c.snap.slots[0] = make_active_slot();
   c.snap.slots[0].tx_mbps = 2.0;
   c.snap.slots[0].rx_mbps = 8.0;
+  c.snap.slots[0].tx_avg_mbps = 1.5;
+  c.snap.slots[0].rx_avg_mbps = 7.5;
   c.snap.slots[0].tcp_tx_mbps = 0.50;
   c.snap.slots[0].tcp_rx_mbps = 6.00;
   c.snap.slots[0].udp_tx_mbps = 1.50;
@@ -752,10 +754,19 @@ TEST_CASE("watch render: once text renderer still reports both ends") {
   const auto lines = ga::watch::render_once_lines(conns);
   const std::string all = join_lines(lines);
   CHECK(all.find("GA WATCH once") != std::string::npos);
+  CHECK(all.find("GA WATCH once (recent-average)") == std::string::npos);
   CHECK(all.find("eq-srv-multi") != std::string::npos);
   CHECK(all.find("cli-game") != std::string::npos);
   CHECK(all.find("relay flows 3/64 pin 1/16") != std::string::npos);
   CHECK(all.find("tcp open 4") != std::string::npos);
   CHECK(all.find("jit 3.5 ms") != std::string::npos);
-  CHECK(all.find("mdev 4.6ms") != std::string::npos);
+  CHECK(all.find("rtt 12ms  mdev 4.3ms") != std::string::npos);
+
+  const auto avg_lines = ga::watch::render_once_lines(conns, true);
+  const std::string avg = join_lines(avg_lines);
+  CHECK(avg.find("GA WATCH once (recent-average)") != std::string::npos);
+  CHECK(avg.find("jit 3.5 ms") != std::string::npos);
+  CHECK(avg.find("rtt 11ms  mdev 4.6ms") != std::string::npos);
+  CHECK(avg.find("1.50M") != std::string::npos);
+  CHECK(avg.find("7.50M") != std::string::npos);
 }

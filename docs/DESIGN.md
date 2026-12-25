@@ -892,7 +892,7 @@ WireGuard 自己承认"mac2 生效前那波 INIT 照样做 ECDH". 原文: <https
 
 日志面板 (`--log-ms` 默认 10 秒一行, journald) 适合事后翻看, 不适合盯着看: 没有历史曲线, 也没法把一条
 路径上的 worker/流/预算放在同一屏比较. `ga watch` 走本地只读 Unix socket, 不解析日志.
-界面布局, 键位与 `--once` 文本格式见 `README.md` 的"实时面板"一节; 这里只记数据链路与取舍:
+界面布局, 键位与 `--once` / `--once --recent-average` 文本格式见 `README.md` 的"实时面板"一节; 这里只记数据链路与取舍:
 
 - **数据源**: 每个进程持有一个 `MonitorHub`, 服务端每个 worker 一个槽位, 客户端单槽;
   在 `--stats-ms` 采样时刻 (默认 2s) 把面板同口径的计数装成 `SlotSnapshot` 发布;

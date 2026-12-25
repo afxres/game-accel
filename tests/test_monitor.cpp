@@ -22,6 +22,8 @@ TEST_CASE("monitor: snapshot encode/decode roundtrip and validation") {
   s.slots.resize(2);
   s.slots[0].active = 1;
   s.slots[0].link_rate_bps = 42'000'000.0;
+  s.slots[0].tx_avg_mbps = 1.25;
+  s.slots[0].rx_avg_mbps = 2.25;
   s.slots[0].rtt_jitter_ms = 8.5;
   s.slots[0].rtt_mdev_ms = 4.3;
   s.slots[0].rtt_mdev_avg_ms = 4.6;
@@ -47,6 +49,8 @@ TEST_CASE("monitor: snapshot encode/decode roundtrip and validation") {
   REQUIRE(out.slots.size() == 2);
   CHECK(out.slots[0].active == 1);
   CHECK(out.slots[0].link_rate_bps == doctest::Approx(42'000'000.0));
+  CHECK(out.slots[0].tx_avg_mbps == doctest::Approx(1.25));
+  CHECK(out.slots[0].rx_avg_mbps == doctest::Approx(2.25));
   CHECK(out.slots[0].rtt_jitter_ms == doctest::Approx(8.5));
   CHECK(out.slots[0].rtt_mdev_ms == doctest::Approx(4.3));
   CHECK(out.slots[0].rtt_mdev_avg_ms == doctest::Approx(4.6));

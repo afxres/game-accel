@@ -143,6 +143,27 @@ TEST_CASE("RateProbe: 路径抖动计入阈值, 不把常态摆动当拥塞") {
   CHECK(p.stats().backed_off >= 1);
 }
 
+TEST_CASE("RateProbe: 高丢包 + 抖动链路不退让到地板") {
+  RateProbe p;
+  RateProbeConfig c;
+  c.initial_bps = 4'000'000.0;
+  c.min_bps = 256'000.0;
+  c.max_bps = 0.0;
+  c.rtt_slack_ns = 20 * kMs;
+  p.configure(c, 0);
+  // 10Hz 采样, 每 10 拍丢 3 个 PONG; RTT 在 120..140ms 间摆动.
+  for (int tick = 0; tick < 600; ++tick) {
+    const std::int64_t t = tick * 100 * kMs;
+    if ((tick % 10) >= 3) {
+      const std::int64_t rtt = (120 + (tick % 5) * 5) * kMs;
+      p.on_rtt_sample(rtt, t, true);
+    }
+    p.on_feedback(t, true, true, false, 0.0, 0, 0);
+  }
+  CHECK(p.stats().backed_off == 0);
+  CHECK(p.rate_bps() > 2'000'000.0);
+}
+
 TEST_CASE("RateProbe: 空载 RTT 越线不暂停也不阻塞抬速") {
   RateProbe p;
   RateProbeConfig c;

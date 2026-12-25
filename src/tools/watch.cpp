@@ -373,15 +373,17 @@ void term_size(int* cols, int* rows) {
 
 void usage() {
   std::printf(
-      "usage: ga watch [--socket <path>]... [--once] [--refresh-ms <ms>] "
-      "[--ascii]\n"
+      "usage: ga watch [--socket <path>]... [--once] [--recent-average] "
+      "[--refresh-ms <ms>] [--ascii]\n"
       "  --socket <path>  monitor socket to connect (repeatable)\n"
-      "  --once           print one plain-text snapshot and exit\n"
+      "  --once           print one real-time plain-text snapshot and exit\n"
+      "  --recent-average with --once, use --log-ms window averages\n"
       "  --refresh-ms     TUI refresh period in 100..5000 (default 500)\n"
       "  --ascii          use ASCII glyphs instead of UTF-8 box drawing\n");
 }
 
-int run_once(const std::vector<std::string>& paths, const char* build) {
+int run_once(const std::vector<std::string>& paths, const char* build,
+             bool recent_average) {
   std::vector<Conn> conns;
   int failed = 0;
   for (const std::string& path : paths) {
@@ -426,7 +428,7 @@ int run_once(const std::vector<std::string>& paths, const char* build) {
   if (loaded == 0) {
     return 1;
   }
-  for (const std::string& line : render_once_lines(conns)) {
+  for (const std::string& line : render_once_lines(conns, recent_average)) {
     std::printf("%s\n", line.c_str());
   }
   return failed == 0 ? 0 : 1;
@@ -437,6 +439,7 @@ int run_once(const std::vector<std::string>& paths, const char* build) {
 int cmd_watch(int argc, char** argv, const char* build) {
   std::vector<std::string> sockets;
   bool once = false;
+  bool recent_average = false;
   bool ascii = false;
   int refresh_ms = kDefaultRefreshMs;
   for (int i = 0; i < argc; ++i) {
@@ -451,6 +454,10 @@ int cmd_watch(int argc, char** argv, const char* build) {
     }
     if (a == "--once") {
       once = true;
+      continue;
+    }
+    if (a == "--recent-average") {
+      recent_average = true;
       continue;
     }
     if (a == "--ascii") {
@@ -496,11 +503,17 @@ int cmd_watch(int argc, char** argv, const char* build) {
                  "(pass --socket <path>)\n");
     return 2;
   }
+  if (recent_average && !once) {
+    std::fprintf(stderr, "watch: --recent-average requires --once\n");
+    return 2;
+  }
   if (once) {
-    return run_once(sockets, build);
+    return run_once(sockets, build, recent_average);
   }
   if (!::isatty(STDIN_FILENO) || !::isatty(STDOUT_FILENO)) {
-    std::fprintf(stderr, "watch: interactive mode needs a tty (use --once)\n");
+    std::fprintf(stderr,
+                 "watch: interactive mode needs a tty (use --once or --once "
+                 "--recent-average)\n");
     return 2;
   }
 

@@ -37,7 +37,7 @@ Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-
 | `ga tcp-connect --peer <ip:port> [--count n] [--payload s]` | ✅ | 主动方: 三次握手 + 发载荷等回显 |
 | `ga socks-probe probe --proxy <ip:port> --target <ip:port> [--count n] [--interval s] [--payload n]` | | 真走一遍 SOCKS5 UDP ASSOCIATE, 逐个校验回程地址与载荷, 末行 `RESULT OK\|FAIL` |
 | `ga socks-probe echo --port <n> [--bind 127.0.0.1] [--seconds n]` | | 对端临时回显: `udp-echo` 空闲 5 秒就退, 当不了跨机验证的对端 |
-| `ga watch [--socket <path>]... [--once] [--refresh-ms n] [--ascii]` | | 连接本机运行中的 `ga` 监控 socket, 仪表盘式 TUI 实时刷新 (实例总览 / 聚焦指标条 / 趋势图 / 明细面板); `--once` 打一次纯文本快照后退出; `--ascii` 强制 ASCII 字符 |
+| `ga watch [--socket <path>]... [--once] [--recent-average] [--refresh-ms n] [--ascii]` | | 连接本机运行中的 `ga` 监控 socket, 仪表盘式 TUI 实时刷新 (实例总览 / 聚焦指标条 / 趋势图 / 明细面板); `--once` 打一次实时纯文本快照后退出; `--once --recent-average` 改打 `--log-ms` 窗口平均值 (与周期日志同口径); `--ascii` 强制 ASCII 字符 |
 | `ga stats-sim --table [--rate-kbps n] [--loss p]` | | 算 k → 冗余 → 块延迟 → 失块率的表 |
 | `ga stats-sim --trace [--seconds n] [--loss p] [--burst n] [--k n]` | | 在合成丢包轨迹 (Gilbert-Elliott) 上跑倍率控制环 |
 | `ga fec-sim [--k n] [--m hi] [--loss p] [--burst n] [--seconds n] [--interleave d]` | | 真编码→真丢包→真重组→真解密, 量出实测失块率与倍率 |
@@ -257,7 +257,8 @@ socket; 部署脚本 `deploy/run.sh` 默认按实例传入 `/run/ga-<role>[-<pro
 ```bash
 ga watch                               # 自动发现 /run/ga-*/monitor.sock
 ga watch --socket /tmp/ga.sock         # 手动/开发机
-ga watch --once --socket /tmp/ga.sock  # 一次纯文本快照, 适合脚本
+ga watch --once --socket /tmp/ga.sock  # 一次实时纯文本快照, 适合脚本
+ga watch --once --recent-average --socket /tmp/ga.sock  # --log-ms 窗口平均值, 同周期日志
 ga watch --refresh-ms 1000             # 刷新周期 100..5000, 默认 500
 ```
 
@@ -288,8 +289,9 @@ ga watch --refresh-ms 1000             # 刷新周期 100..5000, 默认 500
   `RTT` 行去掉横条, 左对齐显示 `RTT  136ms base 134ms ±4.3ms thr 167ms` (标签列宽 4, 值和
   `LOSS`/`RX` 同列; RTT 值按阈值着色, `±` 是最近 16 个 RTT 样本的 `mdev` 标准差, ASCII 模式
   回退为 `+-`, 窄屏放不下时省略 `±` 段). `DETAIL` 的 `CARRIER` 列显示探测抖动 `jit` (短名,
-  与 `[link]` 同源). `ga watch --once` 的 `link` 行带 `jit`, `cable` 行的 `mdev` 跟随 `rtt`
-  用 `--log-ms` 窗口均值.
+  与 `[link]` 同源). `ga watch --once` 是实时快照: `rtt` 用瞬时值, `mdev` 用 16 样本
+  `rtt_mdev_ms`; `--once --recent-average` 改打 `--log-ms` 窗口平均值 (`rtt` 窗口平均,
+  `mdev` 窗口标准差, UP/DOWN 窗口平均, 与 journalctl 周期日志同口径).
 - **`CHART`**: 当前指标的最近 120 个采样 (默认 `--stats-ms 2000` 约 4 分钟, `--stats-ms 500` 时约 60 秒), 带纵轴刻度 / 网格与 `-Ns`/`now` 标尺,
   标题右侧显示 `min/avg/max/now`. 第一个指标 `link + TX/RX` 同时画两条序列: 黄色横线是探测
   速率 R (上限), 柱体取该采样 `TX`/`RX` 中较大的方向 (TX 色与 `FOCUS` 一致, RX 同色), 右侧
@@ -310,7 +312,8 @@ ga watch --refresh-ms 1000             # 刷新周期 100..5000, 默认 500
 | `r` | 清空当前历史曲线重新采样 | | |
 
 字符与颜色: 默认用 UTF-8 制表符与块字符; `--ascii` 或 `GA_WATCH_ASCII=1` 切换 ASCII 回退;
-`NO_COLOR` 非空时关闭颜色. `--once` 仍输出无 ANSI 的纯文本快照, 供脚本与回归使用.
+`NO_COLOR` 非空时关闭颜色. `--once` 和 `--once --recent-average` 仍输出无 ANSI 的纯文本快照,
+供脚本与回归使用; `--recent-average` 必须配合 `--once`.
 
 监控 socket 绑定失败时进程只打一行 `[monitor] disabled: ...` 并继续跑隧道, 不拖垮数据面;
 `ga watch --once` 遇到连不上或构建 hash 不一致会明确报错并非 0 退出. 协议是同版本内部
@@ -460,7 +463,7 @@ src/tools/cli.*              隧道两端的参数表: 解析、角色过滤 (cl
 src/tools/format.h           速率文本自动单位 (Kbps/Mbps), 累计流量单位 (B..PB), 日志与 watch 共用
 src/monitor/monitor.*        本地监控快照结构, GAW1 线格式与编解码 (同版本)
 src/monitor/hub.*            进程内槽位快照 hub + 只读 Unix socket 推送线程
-src/tools/watch.*            `ga watch` 客户端: 自动发现, 仪表盘 TUI (overview/focus/chart/detail) 与 --once
+src/tools/watch.*            `ga watch` 客户端: 自动发现, 仪表盘 TUI (overview/focus/chart/detail) 与 --once/--recent-average
 src/tools/watch_render.*     面板渲染入口 (render_tui / render_once)
 src/tools/watch_render_common.* 面板共用: 行缓冲/边框/数值格式/指标映射
 src/tools/watch_render_overview.cpp / _focus.cpp / _chart.cpp / _detail.cpp  各面板块 (单测直接构造快照覆盖)

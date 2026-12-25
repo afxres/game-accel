@@ -72,6 +72,33 @@ for pat in "GA WATCH once" "server" "client" "link rate" "jit" "mdev" \
   esac
 done
 
+OUT_AVG=$("$BIN" watch --socket "$SOCK_S" --socket "$SOCK_C" --once \
+  --recent-average 2>"$TMP/avg.err")
+if [ $? -ne 0 ]; then
+  cat "$TMP/avg.err" >&2
+  echo "regress-watch: --once --recent-average failed" >&2
+  fail=1
+fi
+for pat in "GA WATCH once (recent-average)" "link rate" "jit" "mdev" \
+  "relay flows"; do
+  case "$OUT_AVG" in
+    *"$pat"*) ;;
+    *)
+      echo "regress-watch: --recent-average output missing '$pat'" >&2
+      fail=1
+      ;;
+  esac
+done
+
+AVG_ERR=$("$BIN" watch --socket "$SOCK_S" --recent-average 2>&1 >/dev/null || true)
+case "$AVG_ERR" in
+  *"requires --once"*) ;;
+  *)
+    echo "regress-watch: --recent-average without --once should fail" >&2
+    fail=1
+    ;;
+esac
+
 if "$BIN" watch --socket "$TMP/missing.sock" --once >/dev/null 2>&1; then
   echo "regress-watch: missing socket should fail" >&2
   fail=1

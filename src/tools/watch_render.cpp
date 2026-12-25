@@ -102,21 +102,28 @@ std::vector<std::string> render_tui(const RenderCtx& ctx) {
 
 namespace {
 
-std::string plain_row(const Conn& c, std::size_t w, bool selected) {
+std::string plain_row(const Conn& c, std::size_t w, bool selected,
+                      bool recent_average) {
   const monitor::SlotSnapshot& s = c.snap.slots[w];
   std::string strm = "-";
   if (s.tcp_max > 0) {
     strm = std::to_string(s.tcp_active) + "/" + std::to_string(s.tcp_max);
   }
-  const double up = direction_up(c.snap.header, s);
-  const double down = direction_down(c.snap.header, s);
+  const bool is_client =
+      static_cast<monitor::Role>(c.snap.header.role) == monitor::Role::kClient;
+  const double up = recent_average ? (is_client ? s.tx_avg_mbps : s.rx_avg_mbps)
+                                   : direction_up(c.snap.header, s);
+  const double down = recent_average
+                          ? (is_client ? s.rx_avg_mbps : s.tx_avg_mbps)
+                          : direction_down(c.snap.header, s);
+  const double rtt = recent_average ? s.rtt_10s_ms : s.rtt_ms;
   const double loss = link_window_loss(s);
   char line[256];
   std::snprintf(line, sizeof(line),
                 "%c%2zu %-6s %-5s %-7s %-7s %-6s %-5s %-7s %-7s %-2llu %-5s",
                 selected ? '>' : ' ', w, s.active != 0 ? "active" : "idle",
                 strm.c_str(), fmt_rate_short(up).c_str(),
-                fmt_rate_short(down).c_str(), fmt_rtt_short(s.rtt_ms).c_str(),
+                fmt_rate_short(down).c_str(), fmt_rtt_short(rtt).c_str(),
                 fmt_pct(loss).c_str(),
                 fmt_rate_short(s.link_rate_bps / 1e6).c_str(),
                 fmt_rate_short(s.tcp_budget_bps / 1e6).c_str(),
@@ -127,9 +134,11 @@ std::string plain_row(const Conn& c, std::size_t w, bool selected) {
 
 }  // namespace
 
-std::vector<std::string> render_once_lines(const std::vector<Conn>& conns) {
+std::vector<std::string> render_once_lines(const std::vector<Conn>& conns,
+                                           bool recent_average) {
   std::vector<std::string> lines;
-  lines.push_back("GA WATCH once");
+  lines.push_back(recent_average ? "GA WATCH once (recent-average)"
+                                 : "GA WATCH once");
   lines.push_back(
       "  W STATE  STRM  UP      DOWN    RTT    LOSS  LINK    TCP     BO WIN");
   for (std::size_t i = 0; i < conns.size(); ++i) {
@@ -156,7 +165,7 @@ std::vector<std::string> render_once_lines(const std::vector<Conn>& conns) {
       continue;
     }
     for (std::size_t w = 0; w < c.snap.slots.size(); ++w) {
-      lines.push_back(plain_row(c, w, false));
+      lines.push_back(plain_row(c, w, false, recent_average));
       const monitor::SlotSnapshot& s = c.snap.slots[w];
       if (s.active == 0) {
         continue;
@@ -208,18 +217,20 @@ std::vector<std::string> render_once_lines(const std::vector<Conn>& conns) {
           static_cast<long long>(s.cong_ms));
       lines.push_back(l2);
       char l3[360];
+      const double rtt_val = recent_average ? s.rtt_10s_ms : s.rtt_ms;
+      const double mdev_val =
+          recent_average ? s.rtt_mdev_avg_ms : s.rtt_mdev_ms;
       std::snprintf(
           l3, sizeof(l3),
           "  cable %s  rx %llu  tx %llu  txfail %llu  bad %llu  trunc %llu  "
-          "rtt %s/%s  mdev %s  hbloss %s  blk %llu/%llu  pace %s",
+          "rtt %s  mdev %s  hbloss %s  blk %llu/%llu  pace %s",
           s.cable_kind == 1 ? "faketcp" : "udp",
           static_cast<unsigned long long>(s.rx_frames),
           static_cast<unsigned long long>(s.tx_frames),
           static_cast<unsigned long long>(s.tx_failed),
           static_cast<unsigned long long>(s.rx_malformed),
           static_cast<unsigned long long>(s.rx_truncated),
-          fmt_rtt_short(s.rtt_ms).c_str(), fmt_rtt_short(s.rtt_10s_ms).c_str(),
-          fmt_rtt_short(s.rtt_mdev_avg_ms).c_str(),
+          fmt_rtt_short(rtt_val).c_str(), fmt_rtt_short(mdev_val).c_str(),
           fmt_pct(s.hbloss_pct).c_str(),
           static_cast<unsigned long long>(s.blk_tx),
           static_cast<unsigned long long>(s.blk_rx),

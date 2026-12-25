@@ -132,6 +132,7 @@ struct RenderCtx {
 int text_cols(std::string_view s);
 
 std::vector<std::string> render_tui(const RenderCtx& ctx);
-std::vector<std::string> render_once_lines(const std::vector<Conn>& conns);
+std::vector<std::string> render_once_lines(const std::vector<Conn>& conns,
+                                           bool recent_average = false);
 
 }  // namespace ga::watch
