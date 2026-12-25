@@ -81,7 +81,9 @@ ga::monitor::SlotSnapshot make_monitor_slot(
     s.rtt_thr_ms = lb.have_rtt ? lb.rtt_threshold_ms : -1.0;
     s.rtt_jitter_ms = lb.have_rtt ? lb.rtt_jitter_ms : -1.0;
     s.rtt_mdev_ms = lb.have_rtt ? lb.rtt_mdev_ms : -1.0;
+    s.rtt_long_sigma_ms = lb.have_rtt ? lb.rtt_long_sigma_ms : -1.0;
     s.loss_pct = lb.loss >= 0.0 ? lb.loss * 100.0 : -1.0;
+    s.loss_scale = lb.loss_scale;
     s.link_bo = lb.backed_off;
     s.paused_ms = (lb.paused_remaining_ns + 999'999) / 1'000'000;
     s.cong_ms = (lb.congested_remaining_ns + 999'999) / 1'000'000;

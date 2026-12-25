@@ -143,6 +143,8 @@ TEST_CASE("LinkBudget: stats snapshot reports shares, threshold and remaining pa
   CHECK(s.udp_recent_bps == doctest::Approx(0.0));
   CHECK(s.tcp_budget_bps == doctest::Approx(3'600'000.0));
   CHECK(s.loss == doctest::Approx(-1.0));
+  CHECK(s.loss_scale == doctest::Approx(1.0));
+  CHECK(s.rtt_long_sigma_ms == doctest::Approx(-1.0));
   CHECK_FALSE(s.have_rtt);
   CHECK(s.rtt_threshold_ms == doctest::Approx(0.0));
   CHECK(s.paused_remaining_ns == 0);
@@ -185,6 +187,21 @@ TEST_CASE("LinkBudget: RTT 抖动计入阈值并出现在快照里") {
   CHECK(s.rtt_mdev_ms == doctest::Approx(7.5));
   // base 200ms + 4*15ms 抖动余量 = 260ms, 而不是固定余量的 220ms.
   CHECK(s.rtt_threshold_ms > 250.0);
+}
+
+TEST_CASE("LinkBudget: 快照带丢包折扣与长期 RTT sigma") {
+  LinkBudget b;
+  b.configure(LinkBudget::default_config(), 0);
+  CHECK(b.stats(0).loss_scale == doctest::Approx(1.0));
+  CHECK(b.stats(0).rtt_long_sigma_ms == doctest::Approx(-1.0));
+  b.set_loss(0.10);
+  CHECK(b.stats(0).loss_scale == doctest::Approx(0.75));
+  // 20 个样本填满长期窗口门槛; 常数 RTT 的 MAD 为 0, sigma 落到 1ms 下限.
+  for (int i = 1; i <= 20; ++i) {
+    b.on_rtt_sample(3 * kMs, i * 100 * kMs);
+  }
+  const LinkBudgetStats s = b.stats(2'000 * kMs);
+  CHECK(s.rtt_long_sigma_ms == doctest::Approx(1.0));
 }
 
 TEST_CASE("LinkBudget: 同一 (now, rtt) 样本去重") {

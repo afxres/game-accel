@@ -203,12 +203,14 @@ LinkBudgetStats LinkBudget::stats(std::int64_t now_ns) const {
   s.udp_recent_bps = udp_recent_bps_;
   s.tcp_budget_bps = tcp_budget_bps();
   s.loss = loss_;
+  s.loss_scale = loss_scale();
   const RateProbeStats& ps = probe_.stats();
   s.backed_off = ps.backed_off;
   s.have_rtt = ps.have_rtt;
   s.rtt_base_ms = ps.rtt_base_ms;
   s.rtt_jitter_ms = ps.rtt_jitter_ms;
   s.rtt_mdev_ms = ps.rtt_mdev_ms;
+  s.rtt_long_sigma_ms = ps.rtt_long_sigma_ms;
   s.rtt_threshold_ms =
       static_cast<double>(probe_.rtt_threshold_ns()) / 1'000'000.0;
   s.paused_remaining_ns =

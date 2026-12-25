@@ -269,6 +269,10 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
       if (split) {
         add_divider(&content);
         R.add("LINK BUDGET", th.accent, th.panel, true);
+        char disc[24];
+        std::snprintf(disc, sizeof(disc), "%s%.2f", gl.times, s->loss_scale);
+        const bool discounted = s->loss_scale < 0.999;
+        right_align(&R, disc, discounted ? th.warn : th.bright);
         content.raw(R.finish(th.text, th.panel), link_w);
       }
       panel_body(out, th, gl, cols, [&](UiLine* l) {
@@ -353,6 +357,15 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
         L.add(main_w < 36 ? " C " : "  cong ", th.muted, th.panel);
         L.addf(s->cong_ms > 0 ? th.warn : th.text, th.panel, false, "%lldms",
                static_cast<long long>(s->cong_ms));
+        if (split) {
+          R.add(std::string(gl.sigma) + "L", th.muted, th.panel);
+          R.add(" ", th.text, th.panel);
+          if (s->rtt_long_sigma_ms >= 0.0) {
+            R.add(fmt_rtt_short(s->rtt_long_sigma_ms), th.bright, th.panel);
+          } else {
+            R.add("-", th.muted, th.panel);
+          }
+        }
         if (proto) {
           proto_row(&P, "UDP RX", udp_down, down_m, th.blue, th, gl);
         }

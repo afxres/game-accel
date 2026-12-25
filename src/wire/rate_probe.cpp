@@ -73,6 +73,9 @@ void RateProbe::sync_stats() {
     stats_.rtt_last_ms = static_cast<double>(rtt_.last_rtt_ns()) / 1e6;
   }
   stats_.rtt_mdev_ms = rtt_.mdev_ms();
+  stats_.rtt_long_sigma_ms =
+      rtt_.long_ready() ? static_cast<double>(rtt_.long_sigma_ns()) / 1e6
+                        : -1.0;
 }
 
 void RateProbe::backoff(std::int64_t now_ns) {

@@ -32,7 +32,9 @@ SlotSnapshot make_active_slot() {
   s.rtt_jitter_ms = 3.5;
   s.rtt_mdev_ms = 4.3;
   s.rtt_mdev_avg_ms = 4.6;
+  s.rtt_long_sigma_ms = 4.2;
   s.loss_pct = 0.0;
+  s.loss_scale = 1.0;
   s.hbloss_pct = 0.0;
   s.rx_frames = 12345;
   s.tx_frames = 23456;
@@ -178,10 +180,13 @@ bool line_widths_ok(const std::vector<std::string>& lines, int cols) {
   return true;
 }
 
-// 读 ANSI 行里第 target 个可见字符 (ASCII 回退模式, 每列 1 字节) 及其背景色.
-bool cell_at(const std::string& line, int target, char* ch, int* bg) {
+// 读 ANSI 行里第 target 个可见字符 (ASCII 回退模式, 每列 1 字节) 及其背景色,
+// 可选取前景色.
+bool cell_at(const std::string& line, int target, char* ch, int* bg,
+             int* fg = nullptr) {
   int col = 0;
   int cur_bg = -1;
+  int cur_fg = -1;
   std::size_t i = 0;
   while (i < line.size()) {
     if (line[i] == '\x1b') {
@@ -192,10 +197,15 @@ bool cell_at(const std::string& line, int target, char* ch, int* bg) {
       const std::string seq = line.substr(i + 2, end - i - 2);
       if (seq == "0" || seq.empty()) {
         cur_bg = -1;
+        cur_fg = -1;
       } else {
         const std::size_t p = seq.rfind("48;5;");
         if (p != std::string::npos) {
           cur_bg = std::stoi(seq.substr(p + 5));
+        }
+        const std::size_t pf = seq.rfind("38;5;");
+        if (pf != std::string::npos) {
+          cur_fg = std::stoi(seq.substr(pf + 5));
         }
       }
       i = end + 1;
@@ -204,12 +214,34 @@ bool cell_at(const std::string& line, int target, char* ch, int* bg) {
     if (col == target) {
       *ch = line[i];
       *bg = cur_bg;
+      if (fg != nullptr) {
+        *fg = cur_fg;
+      }
       return true;
     }
     ++col;
     ++i;
   }
   return false;
+}
+
+// ANSI 行里某个字节偏移对应的可见列号.
+int visible_col(const std::string& line, std::size_t byte_pos) {
+  int col = 0;
+  std::size_t i = 0;
+  while (i < byte_pos && i < line.size()) {
+    if (line[i] == '\x1b') {
+      const std::size_t end = line.find('m', i);
+      if (end == std::string::npos) {
+        break;
+      }
+      i = end + 1;
+      continue;
+    }
+    ++col;
+    ++i;
+  }
+  return col;
 }
 
 const std::string* find_line(const std::vector<std::string>& lines,
@@ -392,7 +424,11 @@ TEST_CASE("watch render: focus rates keep 2 decimals and right-align") {
   const std::string* cap_row = find_line(lines, "LINK BUDGET");
   REQUIRE(cap_row != nullptr);
   CHECK(cap_row->find("LINK BUDGET") != std::string::npos);
+  CHECK(cap_row->find("x1.00") != std::string::npos);
   CHECK(cap_row->find("loss") == std::string::npos);
+  const std::string* sig_row = find_line(lines, "sigL 4.2ms");
+  REQUIRE(sig_row != nullptr);
+  CHECK(sig_row->find("LOSS") != std::string::npos);
   const std::size_t cap_pos = cap->find("UDP cap");
   REQUIRE(cap_pos != std::string::npos);
   CHECK(cap->find('#', cap_pos) == std::string::npos);
@@ -483,6 +519,96 @@ TEST_CASE("watch render: focus rates keep 2 decimals and right-align") {
   CHECK(c_rtt->substr(carrier_col(*c_rtt), 1) == " ");
   CHECK(c_rtt->find(" blk ") != std::string::npos);
   CHECK(c_rtt->find(" pace ") != std::string::npos);
+}
+
+TEST_CASE("watch render: link budget shows loss discount and long sigma") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-udp"));
+  conns[0].snap.slots[0].loss_scale = 0.90;
+  conns[0].snap.slots[0].rtt_long_sigma_ms = 4.2;
+
+  const auto uni = render(conns, 118, 40, 0, 0, 0, false, false, true);
+  CHECK(line_widths_ok(uni, 118));
+  const std::string uall = join_lines(uni);
+  CHECK(uall.find("\xC3\x97" "0.90") != std::string::npos);
+  CHECK(uall.find("\xCF\x83" "L 4.2ms") != std::string::npos);
+
+  const auto asc = render(conns, 118, 40);
+  const std::string aall = join_lines(asc);
+  CHECK(aall.find("x0.90") != std::string::npos);
+  CHECK(aall.find("sigL 4.2ms") != std::string::npos);
+  for (const unsigned char ch : aall) {
+    if (ch == '\n') {
+      continue;
+    }
+    REQUIRE(ch >= 0x20);
+    REQUIRE(ch <= 0x7e);
+  }
+
+  // 长期样本不足时 sigma 显示 -, 折扣回到 1.00.
+  conns[0].snap.slots[0].loss_scale = 1.0;
+  conns[0].snap.slots[0].rtt_long_sigma_ms = -1.0;
+  const auto missing = render(conns, 118, 40);
+  const std::string* sig = find_line(missing, "sigL -");
+  REQUIRE(sig != nullptr);
+  const std::string* title = find_line(missing, "LINK BUDGET");
+  REQUIRE(title != nullptr);
+  CHECK(title->find("x1.00") != std::string::npos);
+}
+
+TEST_CASE("watch render: link budget discount and long sigma colors") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-udp"));
+  conns[0].snap.slots[0].loss_scale = 1.0;
+  conns[0].snap.slots[0].rtt_long_sigma_ms = 4.2;
+
+  char ch = 0;
+  int bg = -1;
+  int fg = -1;
+  const auto clean = render(conns, 118, 40, 0, 0, 0, false, true, false);
+  const std::string* title = find_line(clean, "LINK BUDGET");
+  REQUIRE(title != nullptr);
+  const std::size_t p = title->find("x1.00");
+  REQUIRE(p != std::string::npos);
+  REQUIRE(cell_at(*title, visible_col(*title, p), &ch, &bg, &fg));
+  CHECK(ch == 'x');
+  CHECK(fg == 255);
+
+  conns[0].snap.slots[0].loss_scale = 0.90;
+  const auto discounted = render(conns, 118, 40, 0, 0, 0, false, true, false);
+  const std::string* dtitle = find_line(discounted, "LINK BUDGET");
+  REQUIRE(dtitle != nullptr);
+  const std::size_t dp = dtitle->find("x0.90");
+  REQUIRE(dp != std::string::npos);
+  REQUIRE(cell_at(*dtitle, visible_col(*dtitle, dp), &ch, &bg, &fg));
+  CHECK(ch == 'x');
+  CHECK(fg == 220);
+
+  // σL 标签 muted, 值 bright; 样本不足时的 - 也用 muted.
+  const std::string* sig = find_line(discounted, "sigL");
+  REQUIRE(sig != nullptr);
+  const std::size_t sp = sig->find("sigL");
+  REQUIRE(sp != std::string::npos);
+  REQUIRE(cell_at(*sig, visible_col(*sig, sp), &ch, &bg, &fg));
+  CHECK(ch == 's');
+  CHECK(fg == 244);
+  const std::size_t vp = sig->find("4.2ms", sp);
+  REQUIRE(vp != std::string::npos);
+  REQUIRE(cell_at(*sig, visible_col(*sig, vp), &ch, &bg, &fg));
+  CHECK(ch == '4');
+  CHECK(fg == 255);
+
+  conns[0].snap.slots[0].rtt_long_sigma_ms = -1.0;
+  const auto missing = render(conns, 118, 40, 0, 0, 0, false, true, false);
+  const std::string* msig = find_line(missing, "sigL");
+  REQUIRE(msig != nullptr);
+  const std::size_t mp = msig->find("sigL");
+  REQUIRE(mp != std::string::npos);
+  const std::size_t dash = msig->find('-', mp);
+  REQUIRE(dash != std::string::npos);
+  REQUIRE(cell_at(*msig, visible_col(*msig, dash), &ch, &bg, &fg));
+  CHECK(ch == '-');
+  CHECK(fg == 244);
 }
 
 TEST_CASE("watch render: multi-worker selection and idle hint") {

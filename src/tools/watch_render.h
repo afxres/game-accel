@@ -109,6 +109,8 @@ struct Glyphs {
   const char* bullet = "\xC2\xB7";        // ·
   const char* ellipsis = "\xE2\x80\xA6";  // three dots
   const char* pm = "\xC2\xB1";            // ± (jitter)
+  const char* times = "\xC3\x97";         // × (loss discount)
+  const char* sigma = "\xCF\x83";         // σ (long sigma)
   bool utf8 = true;
 };
 

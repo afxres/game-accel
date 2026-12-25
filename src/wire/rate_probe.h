@@ -58,6 +58,8 @@ struct RateProbeStats {
   double rtt_jitter_ms = 0.0;
   // 最近 16 个 RTT 样本的标准差 (ms), 至少 2 个样本才有值; 供 watch 显示.
   double rtt_mdev_ms = -1.0;
+  // 长期窗口 (60s) 的稳健 RTT 标准差 (ms); 样本不足时为 -1.
+  double rtt_long_sigma_ms = -1.0;
   std::uint64_t backed_off = 0;
   bool have_rtt = false;
 };

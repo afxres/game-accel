@@ -91,6 +91,8 @@ Glyphs make_glyphs(bool utf8) {
     g.bullet = "-";
     g.ellipsis = "~";
     g.pm = "+-";
+    g.times = "x";
+    g.sigma = "sig";
   }
   return g;
 }

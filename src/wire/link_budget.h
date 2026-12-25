@@ -27,6 +27,8 @@ struct LinkBudgetStats {
   double udp_recent_bps = 0.0;
   double tcp_budget_bps = 0.0;
   double loss = -1.0;
+  // 当前丢包对 TCP 预算的折扣 (1.0 / 0.90 / 0.75 / 0.50).
+  double loss_scale = 1.0;
   std::uint64_t backed_off = 0;
   bool have_rtt = false;
   // 最近 16 个 PING/PONG 样本的最小值, 用作越线阈值的基线; 原始最新样本
@@ -36,6 +38,8 @@ struct LinkBudgetStats {
   double rtt_jitter_ms = 0.0;
   // 最近 16 个 RTT 样本的标准差 (ms), 至少 2 个样本才有值.
   double rtt_mdev_ms = -1.0;
+  // 长期窗口 (60s) 的稳健 RTT 标准差 (ms), 样本不足时为 -1.
+  double rtt_long_sigma_ms = -1.0;
   double rtt_threshold_ms = 0.0;
   std::int64_t paused_remaining_ns = 0;
   std::int64_t congested_remaining_ns = 0;

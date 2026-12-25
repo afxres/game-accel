@@ -27,6 +27,8 @@ TEST_CASE("monitor: snapshot encode/decode roundtrip and validation") {
   s.slots[0].rtt_jitter_ms = 8.5;
   s.slots[0].rtt_mdev_ms = 4.3;
   s.slots[0].rtt_mdev_avg_ms = 4.6;
+  s.slots[0].rtt_long_sigma_ms = 5.5;
+  s.slots[0].loss_scale = 0.75;
   s.slots[0].relay_flows = 3;
   s.slots[0].relay_pinned = 1;
   s.slots[0].relay_max = 64;
@@ -54,6 +56,8 @@ TEST_CASE("monitor: snapshot encode/decode roundtrip and validation") {
   CHECK(out.slots[0].rtt_jitter_ms == doctest::Approx(8.5));
   CHECK(out.slots[0].rtt_mdev_ms == doctest::Approx(4.3));
   CHECK(out.slots[0].rtt_mdev_avg_ms == doctest::Approx(4.6));
+  CHECK(out.slots[0].rtt_long_sigma_ms == doctest::Approx(5.5));
+  CHECK(out.slots[0].loss_scale == doctest::Approx(0.75));
   CHECK(out.slots[0].relay_flows == 3);
   CHECK(out.slots[0].relay_pinned == 1);
   CHECK(out.slots[0].relay_max == 64);
