@@ -57,6 +57,11 @@ inline double direction_down(const monitor::SnapshotHeader& h,
   return s.tx_mbps;
 }
 
+struct Style {
+  int fg = 0;
+  bool bold = false;
+};
+
 struct Theme {
   bool color = true;
   int bg = 234;

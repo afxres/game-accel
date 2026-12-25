@@ -21,6 +21,48 @@ std::string_view clip_cols(std::string_view s, int max_cols);
 std::string clip_string(const std::string& s, int max_cols);
 std::size_t utf8_char_len(unsigned char c);
 
+// 语义样式表: 把颜色和字重收在一处, 渲染函数只按角色取样式.
+// 面板/分组标题 accent+粗, 字段名 muted, 强调主值 bright+粗, 普通值 text,
+// 次要值/百分比 muted, 状态值按 good/warn/bad; 具体色值仍由 Theme 决定.
+struct Styles {
+  Style title;
+  Style subtitle;
+  Style header;
+  Style label;
+  Style primary;
+  Style primary_soft;
+  Style value;
+  Style value_strong;
+  Style secondary;
+  Style placeholder;
+  Style good;
+  Style good_strong;
+  Style warn;
+  Style warn_strong;
+  Style bad;
+  Style bad_strong;
+  Style accent;
+  Style accent_strong;
+  Style blue;
+  Style blue_strong;
+  Style purple;
+  Style purple_strong;
+  Style axis;
+  Style grid;
+  Style border;
+  Style on_accent;
+};
+
+Styles make_styles(const Theme& th);
+inline Style with_bold(Style s, bool bold) {
+  s.bold = bold;
+  return s;
+}
+inline Style strong_style(Style s) {
+  s.bold = true;
+  return s;
+}
+
 class UiLine {
  public:
   UiLine(int width, int bg, bool color)
@@ -42,6 +84,10 @@ class UiLine {
     col_ += text_cols(t);
   }
 
+  void add(std::string_view text, Style st, int bg) {
+    add(text, st.fg, bg, st.bold);
+  }
+
   void addf(int fg, int bg, bool bold, const char* fmt, ...) {
     char buf[512];
     va_list ap;
@@ -49,6 +95,15 @@ class UiLine {
     std::vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     add(buf, fg, bg, bold);
+  }
+
+  void addf(Style st, int bg, const char* fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    add(buf, st, bg);
   }
 
   void repeat(std::string_view glyph, int n, int fg, int bg,
@@ -67,6 +122,10 @@ class UiLine {
       out_.append(glyph.data(), glyph.size());
     }
     col_ += n * gw;
+  }
+
+  void repeat(std::string_view glyph, int n, Style st, int bg) {
+    repeat(glyph, n, st.fg, bg, st.bold);
   }
 
   // 追加已带样式的片段; vis 为该片段的可见列宽.
@@ -92,6 +151,10 @@ class UiLine {
     return std::move(out_);
   }
 
+  std::string finish(Style st, int bg, std::string_view fill = " ") {
+    return finish(st.fg, bg, fill);
+  }
+
  private:
   void emit(int fg, int bg, bool bold) {
     if (!color_) {
@@ -114,6 +177,8 @@ class UiLine {
 
 void put(UiLine* l, std::string_view text, int width, bool right, int fg,
          int bg, bool bold = false);
+void put(UiLine* l, std::string_view text, int width, bool right, Style st,
+         int bg);
 void panel_top(std::vector<std::string>* out, const Theme& th, const Glyphs& gl,
                int cols, const std::string& title, const std::string& right);
 void panel_rule(std::vector<std::string>* out, const Theme& th,
@@ -121,19 +186,20 @@ void panel_rule(std::vector<std::string>* out, const Theme& th,
 template <typename Fn>
 void panel_body(std::vector<std::string>* out, const Theme& th,
                 const Glyphs& gl, int cols, Fn&& build) {
+  const Styles st = make_styles(th);
   const int inner = std::max(0, cols - 6);
   UiLine content(inner, th.panel, th.color);
   build(&content);
-  const std::string c = content.finish(th.text, th.panel);
+  const std::string c = content.finish(st.value, th.panel);
   UiLine row(cols, th.bg, th.color);
-  row.add(" ", th.text, th.bg);
-  row.add(gl.v, th.border, th.panel);
-  row.add(" ", th.text, th.panel);
+  row.add(" ", st.value, th.bg);
+  row.add(gl.v, st.border, th.panel);
+  row.add(" ", st.value, th.panel);
   row.raw(c, inner);
-  row.add(" ", th.text, th.panel);
-  row.add(gl.v, th.border, th.panel);
-  row.add(" ", th.text, th.bg);
-  out->push_back(row.finish(th.text, th.bg));
+  row.add(" ", st.value, th.panel);
+  row.add(gl.v, st.border, th.panel);
+  row.add(" ", st.value, th.bg);
+  out->push_back(row.finish(st.value, th.bg));
 }
 void panel_bottom(std::vector<std::string>* out, const Theme& th,
                   const Glyphs& gl, int cols);
@@ -153,13 +219,13 @@ std::string local_hms();
 
 extern const char* const kMetricNames[6];
 double metric_value(const ChartSample& s, int metric);
-int metric_color(int metric, const Theme& th);
+Style metric_style(int metric, const Styles& st);
 double nice_ceiling(double v);
 std::size_t slot_count(const Conn& c);
 int active_slots(const Conn& c);
 std::size_t display_slot(const Conn& c, bool selected, std::size_t sel_worker);
-int rtt_color(double rtt_ms, double thr_ms, const Theme& th);
-int loss_color(double pct, const Theme& th);
+Style rtt_style(double rtt_ms, double thr_ms, const Styles& st);
+Style loss_style(double pct, const Styles& st);
 double link_window_loss(const monitor::SlotSnapshot& s);
 
 void build_top_bar(std::vector<std::string>* out, const RenderCtx& ctx);

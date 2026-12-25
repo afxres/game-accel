@@ -5,15 +5,16 @@ namespace ga::watch {
 void build_top_bar(std::vector<std::string>* out, const RenderCtx& ctx) {
   const Theme& th = ctx.th;
   const Glyphs& gl = ctx.gl;
+  const Styles st = make_styles(th);
   const int cols = ctx.cols;
   const std::vector<Conn>& conns = *ctx.conns;
   const std::size_t n = conns.size();
   const std::size_t sel = std::min(ctx.sel_inst, n - 1);
 
   UiLine l(cols, th.header, th.color);
-  l.add(" ", th.text, th.header);
-  l.add(gl.accent, th.accent, th.header, true);
-  l.add(" GA WATCH ", th.bright, th.header, true);
+  l.add(" ", st.value, th.header);
+  l.add(gl.accent, st.accent_strong, th.header);
+  l.add(" GA WATCH ", st.primary, th.header);
 
   const bool show_clock = cols >= 76;
   const int right_w = 2 + 8 + (show_clock ? 2 + 8 : 0);
@@ -58,59 +59,59 @@ void build_top_bar(std::vector<std::string>* out, const RenderCtx& ctx) {
     }
   }
 
-  l.add(" ", th.text, th.header);
+  l.add(" ", st.value, th.header);
   if (lo > 0) {
-    l.add(gl.ellipsis, th.muted, th.header);
-    l.add(" ", th.text, th.header);
+    l.add(gl.ellipsis, st.secondary, th.header);
+    l.add(" ", st.value, th.header);
   }
   for (std::size_t i = lo; i <= hi; ++i) {
     const Conn& c = conns[i];
     const bool sel_tab = i == sel;
     const int bg = sel_tab ? th.accent : th.panel2;
-    const int fg = sel_tab ? 232 : th.text;
-    int dot_color = th.good;
+    const Style tab_style = sel_tab ? st.on_accent : st.value;
+    Style dot_style = st.good;
     if (!c.have) {
-      dot_color = c.fd >= 0 ? th.warn : th.bad;
+      dot_style = c.fd >= 0 ? st.warn : st.bad;
     } else if (active_slots(c) == 0) {
-      dot_color = th.muted;
+      dot_style = st.placeholder;
     }
     const std::string label =
         std::to_string(i + 1) + " " + truncated_name(i, 14);
     if (l.used() + text_cols(label) + 4 > cols - right_w) {
-      l.add(gl.ellipsis, th.muted, th.header);
-      l.add(" ", th.text, th.header);
+      l.add(gl.ellipsis, st.secondary, th.header);
+      l.add(" ", st.value, th.header);
       break;
     }
-    l.add(" ", fg, bg, sel_tab);
-    l.add(label, fg, bg, sel_tab);
-    l.add(" ", fg, bg, sel_tab);
+    l.add(" ", tab_style, bg);
+    l.add(label, tab_style, bg);
+    l.add(" ", tab_style, bg);
     l.add(c.have && active_slots(c) == 0 ? gl.ring : gl.dot,
-          sel_tab ? 232 : dot_color, bg, sel_tab);
-    l.add(" ", fg, bg, sel_tab);
-    l.add(" ", th.text, th.header);
+          sel_tab ? st.on_accent : dot_style, bg);
+    l.add(" ", tab_style, bg);
+    l.add(" ", st.value, th.header);
   }
   if (hi + 1 < n) {
-    l.add(gl.ellipsis, th.muted, th.header);
-    l.add(" ", th.text, th.header);
+    l.add(gl.ellipsis, st.secondary, th.header);
+    l.add(" ", st.value, th.header);
   }
 
   const int fill = cols - l.used() - right_w;
   if (fill > 0) {
-    l.repeat(" ", fill, th.text, th.header);
+    l.repeat(" ", fill, st.value, th.header);
   }
-  l.add("  ", th.text, th.header);
+  l.add("  ", st.value, th.header);
   if (ctx.paused) {
-    l.add(gl.pause, th.warn, th.header, true);
-    l.add(" PAUSED", th.warn, th.header, true);
+    l.add(gl.pause, st.warn_strong, th.header);
+    l.add(" PAUSED", st.warn_strong, th.header);
   } else {
-    l.add(gl.dot, th.good, th.header, true);
-    l.add(" LIVE", th.good, th.header, true);
+    l.add(gl.dot, st.good_strong, th.header);
+    l.add(" LIVE", st.good_strong, th.header);
   }
   if (show_clock) {
-    l.add("  ", th.text, th.header);
-    l.add(local_hms(), th.muted, th.header);
+    l.add("  ", st.value, th.header);
+    l.add(local_hms(), st.secondary, th.header);
   }
-  out->push_back(l.finish(th.text, th.header));
+  out->push_back(l.finish(st.value, th.header));
 }
 
 // ── OVERVIEW 表 ─────────────────────────────────────────────────────────────
@@ -190,6 +191,7 @@ void build_overview(std::vector<std::string>* out, const RenderCtx& ctx,
                     std::size_t disp_n, std::size_t win_start) {
   const Theme& th = ctx.th;
   const Glyphs& gl = ctx.gl;
+  const Styles st = make_styles(th);
   const int cols = ctx.cols;
   const int inner = cols - 6;
   const OvLayout ov = layout_overview(inner);
@@ -215,42 +217,42 @@ void build_overview(std::vector<std::string>* out, const RenderCtx& ctx,
   panel_top(out, th, gl, cols, "OVERVIEW", right);
 
   panel_body(out, th, gl, cols, [&](UiLine* l) {
-    put(l, "#", 2, true, th.muted, th.panel, true);
-    l->repeat(" ", 2, th.text, th.panel);
-    put(l, "INSTANCE", ov.name_w, false, th.muted, th.panel, true);
-    l->repeat(" ", 2, th.text, th.panel);
+    put(l, "#", 2, true, st.header, th.panel);
+    l->repeat(" ", 2, st.value, th.panel);
+    put(l, "INSTANCE", ov.name_w, false, st.header, th.panel);
+    l->repeat(" ", 2, st.value, th.panel);
     if (ov.role) {
-      put(l, "ROLE", 6, true, th.muted, th.panel, true);
-      l->repeat(" ", 2, th.text, th.panel);
+      put(l, "ROLE", 6, true, st.header, th.panel);
+      l->repeat(" ", 2, st.value, th.panel);
     }
-    put(l, "STATE", 7, true, th.muted, th.panel, true);
-    l->repeat(" ", 2, th.text, th.panel);
-    put(l, "TX", 6, true, th.muted, th.panel, true);
-    l->repeat(" ", 2, th.text, th.panel);
-    put(l, "RX", 6, true, th.muted, th.panel, true);
-    l->repeat(" ", 2, th.text, th.panel);
+    put(l, "STATE", 7, true, st.header, th.panel);
+    l->repeat(" ", 2, st.value, th.panel);
+    put(l, "TX", 6, true, st.header, th.panel);
+    l->repeat(" ", 2, st.value, th.panel);
+    put(l, "RX", 6, true, st.header, th.panel);
+    l->repeat(" ", 2, st.value, th.panel);
     if (ov.vol) {
-      put(l, "TX VOL", 9, true, th.muted, th.panel, true);
-      l->repeat(" ", 2, th.text, th.panel);
-      put(l, "RX VOL", 9, true, th.muted, th.panel, true);
-      l->repeat(" ", 2, th.text, th.panel);
+      put(l, "TX VOL", 9, true, st.header, th.panel);
+      l->repeat(" ", 2, st.value, th.panel);
+      put(l, "RX VOL", 9, true, st.header, th.panel);
+      l->repeat(" ", 2, st.value, th.panel);
     }
     if (ov.rtt) {
-      put(l, "RTT", 6, true, th.muted, th.panel, true);
-      l->repeat(" ", 2, th.text, th.panel);
+      put(l, "RTT", 6, true, st.header, th.panel);
+      l->repeat(" ", 2, st.value, th.panel);
     }
     if (ov.loss) {
-      put(l, "LOSS", 5, true, th.muted, th.panel, true);
-      l->repeat(" ", 2, th.text, th.panel);
+      put(l, "LOSS", 5, true, st.header, th.panel);
+      l->repeat(" ", 2, st.value, th.panel);
     }
-    put(l, "LINK", 6, true, th.muted, th.panel, true);
-    l->repeat(" ", 2, th.text, th.panel);
+    put(l, "LINK", 6, true, st.header, th.panel);
+    l->repeat(" ", 2, st.value, th.panel);
     if (ov.flows) {
-      put(l, "FLOWS", 7, true, th.muted, th.panel, true);
-      l->repeat(" ", 2, th.text, th.panel);
+      put(l, "FLOWS", 7, true, st.header, th.panel);
+      l->repeat(" ", 2, st.value, th.panel);
     }
     if (ov.win) {
-      put(l, "WIN", 5, true, th.muted, th.panel, true);
+      put(l, "WIN", 5, true, st.header, th.panel);
     }
   });
   panel_rule(out, th, gl, cols);
@@ -260,8 +262,8 @@ void build_overview(std::vector<std::string>* out, const RenderCtx& ctx,
     const Conn& c = conns[i];
     const bool selected = i == sel;
     const int bg = selected ? th.sel_bg : (pos % 2 == 0 ? th.panel : th.panel2);
-    const int main_fg = selected ? th.bright : th.text;
-    const bool bold = selected;
+    const Style main_style = selected ? st.primary : st.value;
+    const Style space_style = with_bold(main_style, false);
 
     const std::size_t slot = display_slot(c, selected, ctx.sel_worker);
     const bool slot_ok = c.have && slot < c.snap.slots.size();
@@ -269,14 +271,14 @@ void build_overview(std::vector<std::string>* out, const RenderCtx& ctx,
     const bool active = s != nullptr && s->active != 0;
 
     std::string state;
-    int state_fg = th.muted;
+    Style state_style = st.placeholder;
     if (!c.have) {
       state = std::string(gl.ring) + (c.fd >= 0 ? " wait" : " down");
-      state_fg = c.fd >= 0 ? th.warn : th.bad;
+      state_style = c.fd >= 0 ? st.warn : st.bad;
     } else {
       const int act = active_slots(c);
       const std::size_t total = c.snap.slots.size();
-      state_fg = act > 0 ? th.good : th.muted;
+      state_style = act > 0 ? st.good : st.placeholder;
       if (total <= 1) {
         state = std::string(act > 0 ? gl.dot : gl.ring) +
                 (act > 0 ? " live" : " idle");
@@ -288,40 +290,42 @@ void build_overview(std::vector<std::string>* out, const RenderCtx& ctx,
 
     panel_body(out, th, gl, cols, [&](UiLine* l) {
       if (selected && i + 1 < 10) {
-        l->add(gl.arrow, th.accent, bg, true);
-        l->add(std::to_string(i + 1), th.bright, bg, true);
+        l->add(gl.arrow, st.accent_strong, bg);
+        l->add(std::to_string(i + 1), st.primary, bg);
       } else {
-        put(l, std::to_string(i + 1), 2, true, selected ? th.accent : th.muted,
-            bg, true);
+        put(l, std::to_string(i + 1), 2, true,
+            selected ? st.accent_strong : st.header, bg);
       }
-      l->repeat(" ", 2, main_fg, bg);
-      put(l, c.name, ov.name_w, false, main_fg, bg, bold);
-      l->repeat(" ", 2, main_fg, bg);
+      l->repeat(" ", 2, space_style, bg);
+      put(l, c.name, ov.name_w, false, main_style, bg);
+      l->repeat(" ", 2, space_style, bg);
       if (ov.role) {
         const bool is_server =
             c.have && static_cast<monitor::Role>(c.snap.header.role) ==
                           monitor::Role::kServer;
+        const Style role_style =
+            selected ? main_style : (is_server ? st.purple : st.accent);
         put(l, c.have ? (is_server ? "server" : "client") : "-", 6, true,
-            selected ? main_fg : (is_server ? th.purple : th.accent), bg, bold);
-        l->repeat(" ", 2, main_fg, bg);
+            role_style, bg);
+        l->repeat(" ", 2, space_style, bg);
       }
-      put(l, state, 7, true, state_fg, bg, bold);
-      l->repeat(" ", 2, main_fg, bg);
+      put(l, state, 7, true, with_bold(state_style, selected), bg);
+      l->repeat(" ", 2, space_style, bg);
 
       if (active) {
         put(l, fmt_rate_short(direction_up(c.snap.header, *s)), 6, true,
-            selected ? th.bright : th.accent, bg, bold);
+            selected ? st.primary : st.accent, bg);
       } else {
-        put(l, "-", 6, true, th.muted, bg, bold);
+        put(l, "-", 6, true, with_bold(st.placeholder, selected), bg);
       }
-      l->repeat(" ", 2, main_fg, bg);
+      l->repeat(" ", 2, space_style, bg);
       if (active) {
         put(l, fmt_rate_short(direction_down(c.snap.header, *s)), 6, true,
-            selected ? th.bright : th.blue, bg, bold);
+            selected ? st.primary : st.blue, bg);
       } else {
-        put(l, "-", 6, true, th.muted, bg, bold);
+        put(l, "-", 6, true, with_bold(st.placeholder, selected), bg);
       }
-      l->repeat(" ", 2, main_fg, bg);
+      l->repeat(" ", 2, space_style, bg);
       if (ov.vol) {
         const bool role_client =
             static_cast<monitor::Role>(c.snap.header.role) ==
@@ -330,35 +334,38 @@ void build_overview(std::vector<std::string>* out, const RenderCtx& ctx,
             active ? (role_client ? s->tx_ip_bytes : s->rx_ip_bytes) : 0;
         const std::uint64_t down_bytes =
             active ? (role_client ? s->rx_ip_bytes : s->tx_ip_bytes) : 0;
+        const Style up_style = active ? (selected ? st.primary : st.accent)
+                                      : with_bold(st.placeholder, selected);
         put(l, active ? fmt_volume(up_bytes) : std::string("-"), 9, true,
-            selected ? (active ? th.bright : th.muted)
-                     : (active ? th.accent : th.muted),
-            bg, bold);
-        l->repeat(" ", 2, main_fg, bg);
+            up_style, bg);
+        l->repeat(" ", 2, space_style, bg);
+        const Style down_style = active ? (selected ? st.primary : st.blue)
+                                        : with_bold(st.placeholder, selected);
         put(l, active ? fmt_volume(down_bytes) : std::string("-"), 9, true,
-            selected ? (active ? th.bright : th.muted)
-                     : (active ? th.blue : th.muted),
-            bg, bold);
-        l->repeat(" ", 2, main_fg, bg);
+            down_style, bg);
+        l->repeat(" ", 2, space_style, bg);
       }
       if (ov.rtt) {
+        const Style rtt_s =
+            active ? rtt_style(s->rtt_ms, s->rtt_thr_ms, st) : st.placeholder;
         put(l, active ? fmt_rtt_short(s->rtt_ms) : std::string("-"), 6, true,
-            active ? rtt_color(s->rtt_ms, s->rtt_thr_ms, th) : th.muted, bg,
-            bold);
-        l->repeat(" ", 2, main_fg, bg);
+            with_bold(rtt_s, selected), bg);
+        l->repeat(" ", 2, space_style, bg);
       }
       if (ov.loss) {
         const double loss = active ? link_window_loss(*s) : -1.0;
+        const Style loss_s = active ? loss_style(loss, st) : st.placeholder;
         put(l, active ? fmt_pct(loss) : std::string("-"), 5, true,
-            active ? loss_color(loss, th) : th.muted, bg, bold);
-        l->repeat(" ", 2, main_fg, bg);
+            with_bold(loss_s, selected), bg);
+        l->repeat(" ", 2, space_style, bg);
       }
       put(l, active ? fmt_rate_short(s->link_rate_bps / 1e6) : std::string("-"),
-          6, true, active ? th.accent : th.muted, bg, bold);
-      l->repeat(" ", 2, main_fg, bg);
+          6, true, with_bold(active ? st.accent : st.placeholder, selected),
+          bg);
+      l->repeat(" ", 2, space_style, bg);
       if (ov.flows) {
         std::string text = "-";
-        int fg = th.muted;
+        Style flow_style = with_bold(st.placeholder, selected);
         if (active && s != nullptr) {
           const std::uint64_t total =
               static_cast<std::uint64_t>(s->tcp_active) + s->relay_flows;
@@ -366,16 +373,17 @@ void build_overview(std::vector<std::string>* out, const RenderCtx& ctx,
               (s->tcp_max > 0 && s->tcp_active >= s->tcp_max) ||
               (s->relay_max > 0 && s->relay_flows >= s->relay_max);
           text = std::to_string(total);
-          fg = at_cap ? th.warn : main_fg;
+          flow_style = with_bold(at_cap ? st.warn : main_style, selected);
         }
-        put(l, text, 7, true, fg, bg, bold);
-        l->repeat(" ", 2, main_fg, bg);
+        put(l, text, 7, true, flow_style, bg);
+        l->repeat(" ", 2, space_style, bg);
       }
       if (ov.win) {
         const std::string win = active && s->tcp_win > 0
                                     ? fmt_bytes_short(s->tcp_win)
                                     : std::string("-");
-        put(l, win, 5, true, active ? main_fg : th.muted, bg, bold);
+        put(l, win, 5, true,
+            active ? main_style : with_bold(st.placeholder, selected), bg);
       }
     });
   }

@@ -12,11 +12,12 @@ namespace ga::watch {
 std::vector<std::string> render_tui(const RenderCtx& ctx) {
   std::vector<std::string> lines;
   const Theme& th = ctx.th;
+  const Styles st = make_styles(th);
   if (ctx.cols < 64 || ctx.rows < 18) {
     UiLine l(ctx.cols, th.bg, th.color);
-    l.add(" terminal too small: need at least 64x18 (q quit)", th.warn, th.bg,
-          true);
-    lines.push_back(l.finish(th.text, th.bg));
+    l.add(" terminal too small: need at least 64x18 (q quit)", st.warn_strong,
+          th.bg);
+    lines.push_back(l.finish(st.value, th.bg));
     return lines;
   }
   const std::vector<Conn>& conns = *ctx.conns;
@@ -93,7 +94,7 @@ std::vector<std::string> render_tui(const RenderCtx& ctx) {
   }
   while (lines.size() < static_cast<std::size_t>(ctx.rows)) {
     UiLine l(ctx.cols, th.bg, th.color);
-    lines.push_back(l.finish(th.text, th.bg));
+    lines.push_back(l.finish(st.value, th.bg));
   }
   return lines;
 }

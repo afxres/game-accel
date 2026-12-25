@@ -271,6 +271,62 @@ bool style_at(const std::string& line, const std::string& needle,
                  &out->bold);
 }
 
+// 一行 ANSI 文本的可见列数 (ASCII 回退模式, 每字符 1 字节).
+int visible_width(const std::string& line) {
+  int n = 0;
+  std::size_t i = 0;
+  while (i < line.size()) {
+    if (line[i] == '\x1b') {
+      const std::size_t end = line.find('m', i);
+      if (end == std::string::npos) {
+        break;
+      }
+      i = end + 1;
+      continue;
+    }
+    ++n;
+    ++i;
+  }
+  return n;
+}
+
+// 扫一行 ANSI 里所有可见非空格字符的前景色/粗体 (ASCII 回退模式).
+void scan_line_styles(const std::string& line,
+                      std::vector<std::pair<int, bool>>* out) {
+  int fg = -1;
+  bool bold = false;
+  std::size_t i = 0;
+  while (i < line.size()) {
+    if (line[i] == '\x1b') {
+      const std::size_t end = line.find('m', i);
+      if (end == std::string::npos) {
+        break;
+      }
+      const std::string seq = line.substr(i + 2, end - i - 2);
+      if (seq == "0" || seq.empty()) {
+        fg = -1;
+        bold = false;
+      } else if (seq == "1") {
+        bold = true;
+      } else {
+        if (seq.rfind("0;", 0) == 0) {
+          bold = false;
+        }
+        const std::size_t pf = seq.rfind("38;5;");
+        if (pf != std::string::npos) {
+          fg = std::stoi(seq.substr(pf + 5));
+        }
+      }
+      i = end + 1;
+      continue;
+    }
+    if (line[i] != ' ') {
+      out->push_back({fg, bold});
+    }
+    ++i;
+  }
+}
+
 const std::string* find_line(const std::vector<std::string>& lines,
                              const std::string& needle) {
   for (const auto& l : lines) {
@@ -614,7 +670,7 @@ TEST_CASE("watch render: link budget discount and long sigma colors") {
   CHECK(fg == 220);
   CHECK(bold);
 
-  // σL 标签 muted, 值 bright; 样本不足时的 - 也用 muted.
+  // σL 标签 muted, 值 bright + 粗体; 样本不足时的 - 也用 muted.
   const std::string* sig = find_line(discounted, "sigL");
   REQUIRE(sig != nullptr);
   const std::size_t sp = sig->find("sigL");
@@ -628,7 +684,7 @@ TEST_CASE("watch render: link budget discount and long sigma colors") {
   REQUIRE(cell_at(*sig, visible_col(*sig, vp), &ch, &bg, &fg, &bold));
   CHECK(ch == '4');
   CHECK(fg == 255);
-  CHECK_FALSE(bold);
+  CHECK(bold);
 
   conns[0].snap.slots[0].rtt_long_sigma_ms = -1.0;
   const auto missing = render(conns, 118, 40, 0, 0, 0, false, true, false);
@@ -742,6 +798,60 @@ TEST_CASE("watch render: semantic colors and weights follow TUI language") {
   CHECK(st.ch == 'o');
   CHECK(st.fg == 78);
   CHECK_FALSE(st.bold);
+}
+
+TEST_CASE("watch render: all sizes use theme palette and non-bold structural lines") {
+  std::vector<Conn> conns;
+  conns.push_back(make_server_multi("eq-srv-multi"));
+  conns.push_back(make_client("cli-game"));
+  const int palette[] = {45, 75, 78, 141, 203, 220, 232,
+                         238, 240, 242, 244, 252, 255};
+  for (const auto& dims : {std::pair{64, 18}, {74, 24}, {90, 30}, {110, 34},
+                           {118, 40}, {160, 40}, {220, 60}}) {
+    const auto lines =
+        render(conns, dims.first, dims.second, 0, 0, 0, false, true, false);
+    REQUIRE(static_cast<int>(lines.size()) == dims.second);
+    bool width_ok = true;
+    bool palette_ok = true;
+    bool structural_bold = false;
+    for (const auto& line : lines) {
+      if (visible_width(line) != dims.first) {
+        width_ok = false;
+      }
+      std::vector<std::pair<int, bool>> styles;
+      scan_line_styles(line, &styles);
+      for (const auto& [fg, bold] : styles) {
+        bool known = false;
+        for (const int p : palette) {
+          if (p == fg) {
+            known = true;
+            break;
+          }
+        }
+        if (!known) {
+          palette_ok = false;
+        }
+        if (bold && (fg == 238 || fg == 240 || fg == 242)) {
+          structural_bold = true;
+        }
+      }
+    }
+    CHECK(width_ok);
+    CHECK(palette_ok);
+    CHECK_FALSE(structural_bold);
+    // 面板/分组标题在所有出现它的尺寸上都是 accent + 粗体.
+    for (const char* title :
+         {"OVERVIEW", "FOCUS", "CHART", "TRAFFIC", "LINK BUDGET", "DETAIL"}) {
+      const std::string* line = find_line(lines, title);
+      if (line == nullptr) {
+        continue;
+      }
+      CellStyle st;
+      REQUIRE(style_at(*line, title, 0, &st));
+      CHECK(st.fg == 45);
+      CHECK(st.bold);
+    }
+  }
 }
 
 TEST_CASE("watch render: multi-worker selection and idle hint") {

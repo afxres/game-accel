@@ -6,6 +6,7 @@ void build_chart_panel(std::vector<std::string>* out, const RenderCtx& ctx,
                        int plot_h, int width, int metric) {
   const Theme& th = ctx.th;
   const Glyphs& gl = ctx.gl;
+  const Styles st = make_styles(th);
   const int cols = width;
   const int inner = cols - 6;
   const std::vector<Conn>& conns = *ctx.conns;
@@ -14,7 +15,7 @@ void build_chart_panel(std::vector<std::string>* out, const RenderCtx& ctx,
   const Conn& c = conns[sel];
   const std::size_t total_slots = slot_count(c);
   const std::size_t w = std::min(ctx.sel_worker, total_slots - 1);
-  const int series_color = metric_color(metric, th);
+  const Style series_style = metric_style(metric, st);
   const bool rate_metric = metric <= 3;
   const int dec = rate_metric ? 2 : 1;
   // 第一个指标叠加两条序列: 黄线 = 探测速率 R, 柱 = 该采样 TX/RX 较大的方向
@@ -23,9 +24,9 @@ void build_chart_panel(std::vector<std::string>* out, const RenderCtx& ctx,
   const bool overlay = metric == 0;
 
   struct Pt {
-    double v;     // 柱高 (overlay 时是吞吐; 其它指标是唯一序列)
-    double link;  // overlay 时同采样的探测速率 R
-    int bar_fg;   // overlay 时柱色 (按较大的方向选 TX/RX)
+    double v;         // 柱高 (overlay 时是吞吐; 其它指标是唯一序列)
+    double link;      // overlay 时同采样的探测速率 R
+    Style bar_style;  // overlay 时柱色 (按较大的方向选 TX/RX)
     std::int64_t t;
   };
   std::vector<Pt> vals;
@@ -39,8 +40,9 @@ void build_chart_panel(std::vector<std::string>* out, const RenderCtx& ctx,
       if (!rate_metric && v < 0.0) {
         continue;
       }
-      const int fg = sm.up_mbps >= sm.down_mbps ? th.accent : th.blue;
-      vals.push_back(Pt{v, sm.link_mbps, fg, sm.t_ns});
+      const Style bar_style =
+          sm.up_mbps >= sm.down_mbps ? st.accent_strong : st.blue_strong;
+      vals.push_back(Pt{v, sm.link_mbps, bar_style, sm.t_ns});
     }
   }
 
@@ -61,11 +63,11 @@ void build_chart_panel(std::vector<std::string>* out, const RenderCtx& ctx,
     for (const Pt& p : vals) {
       if (p.v > peak) {
         peak = p.v;
-        peak_tx = p.bar_fg == th.accent;
+        peak_tx = p.bar_style.fg == st.accent.fg;
       }
     }
     const Pt& last = vals.back();
-    const char* now_dir = last.bar_fg == th.accent ? "TX" : "RX";
+    const char* now_dir = last.bar_style.fg == st.accent.fg ? "TX" : "RX";
     const char* peak_dir = peak_tx ? "TX" : "RX";
     if (cols >= 108) {
       std::snprintf(buf, sizeof(buf), "R %.*f  max %.*f %s  now %.*f %s", dec,
@@ -117,7 +119,7 @@ void build_chart_panel(std::vector<std::string>* out, const RenderCtx& ctx,
   const int start_col = plot_w - shown;
 
   std::vector<double> heights(static_cast<std::size_t>(plot_w), 0.0);
-  std::vector<int> bar_fg(static_cast<std::size_t>(plot_w), series_color);
+  std::vector<Style> bar_style(static_cast<std::size_t>(plot_w), series_style);
   // overlay 时每个采样列探测线所在的高度 (未覆盖的列 -1).
   std::vector<double> line_h(static_cast<std::size_t>(plot_w), -1.0);
   for (int col = 0; col < shown; ++col) {
@@ -127,7 +129,7 @@ void build_chart_panel(std::vector<std::string>* out, const RenderCtx& ctx,
     const std::size_t at = static_cast<std::size_t>(start_col + col);
     heights[at] = std::clamp(f, 0.0, 1.0) * static_cast<double>(ph);
     if (overlay) {
-      bar_fg[at] = p.bar_fg;
+      bar_style[at] = p.bar_style;
       const double fl = (p.link - ymin) / (ymax - ymin);
       line_h[at] = std::clamp(fl, 0.0, 1.0) * static_cast<double>(ph);
     }
@@ -144,20 +146,20 @@ void build_chart_panel(std::vector<std::string>* out, const RenderCtx& ctx,
       std::snprintf(yb, sizeof(yb), rate_metric ? "%6.2f" : "%6.1f", yv);
       lab = yb;
     }
-    row.add(lab, th.axis, th.panel);
-    row.add(" ", th.text, th.panel);
-    row.add(gl.axis_v, th.border, th.panel);
+    row.add(lab, st.axis, th.panel);
+    row.add(" ", st.value, th.panel);
+    row.add(gl.axis_v, st.border, th.panel);
 
     if (vals.empty()) {
       const std::string msg = " collecting samples... ";
       const int mw = std::min(text_cols(msg), plot_w);
       if (r == mid_row || (ph == 1 && r == 0)) {
         const int before = std::max(0, (plot_w - mw) / 2);
-        row.repeat(" ", before, th.text, th.panel);
-        row.add(clip_cols(msg, mw), th.muted, th.panel);
-        row.repeat(" ", std::max(0, plot_w - before - mw), th.text, th.panel);
+        row.repeat(" ", before, st.value, th.panel);
+        row.add(clip_cols(msg, mw), st.secondary, th.panel);
+        row.repeat(" ", std::max(0, plot_w - before - mw), st.value, th.panel);
       } else {
-        row.repeat(" ", plot_w, th.text, th.panel);
+        row.repeat(" ", plot_w, st.value, th.panel);
       }
     } else {
       const int b = ph - 1 - r;
@@ -176,17 +178,17 @@ void build_chart_panel(std::vector<std::string>* out, const RenderCtx& ctx,
         }
         if (b == line_b) {
           // 探测线压在柱体上面, 保证上限始终可见.
-          row.add(gl.h, th.warn, th.panel, true);
+          row.add(gl.h, st.warn_strong, th.panel);
         } else if (b < full) {
-          row.add(gl.bar_full, bar_fg[ci], th.panel, true);
+          row.add(gl.bar_full, bar_style[ci], th.panel);
         } else if (b == full && frac > 0.12 && full < ph) {
           const int lv =
               std::clamp(static_cast<int>(std::lround(frac * 8.0)), 1, 7);
-          row.add(gl.partial[lv], bar_fg[ci], th.panel, true);
+          row.add(gl.partial[lv], bar_style[ci], th.panel);
         } else if (guide) {
-          row.add(gl.guide, th.grid, th.panel);
+          row.add(gl.guide, st.grid, th.panel);
         } else {
-          row.add(" ", th.text, th.panel);
+          row.add(" ", st.value, th.panel);
         }
       }
     }
@@ -195,7 +197,7 @@ void build_chart_panel(std::vector<std::string>* out, const RenderCtx& ctx,
 
   // x 轴标注行
   UiLine x(inner, th.panel, th.color);
-  x.repeat(" ", axis_w, th.text, th.panel);
+  x.repeat(" ", axis_w, st.value, th.panel);
   std::string left_lab = "-0s";
   if (!vals.empty() && shown >= 2) {
     const std::size_t first =
@@ -211,15 +213,15 @@ void build_chart_panel(std::vector<std::string>* out, const RenderCtx& ctx,
         static_cast<int>(std::lround(kMaxHistory * ctx.refresh_ms / 1000.0)));
     left_lab = "-" + std::to_string(nominal) + "s";
   }
-  x.add(left_lab, th.muted, th.panel);
+  x.add(left_lab, st.secondary, th.panel);
   const std::string right_lab = "now";
   const int fill = inner - x.used() - text_cols(right_lab);
   if (fill > 0) {
-    x.repeat(" ", fill, th.text, th.panel);
+    x.repeat(" ", fill, st.value, th.panel);
   }
-  x.add(right_lab, th.accent, th.panel, true);
+  x.add(right_lab, st.accent_strong, th.panel);
   panel_body(out, th, gl, cols,
-             [&](UiLine* l) { l->raw(x.finish(th.text, th.panel), inner); });
+             [&](UiLine* l) { l->raw(x.finish(st.value, th.panel), inner); });
   panel_bottom(out, th, gl, cols);
 }
 
@@ -279,12 +281,13 @@ std::string strip_last_col(const std::string& s) {
 void build_chart_tiles(std::vector<std::string>* out, const RenderCtx& ctx,
                        int plot_h) {
   const Theme& th = ctx.th;
+  const Styles st = make_styles(th);
   const int cols = ctx.cols;
   const int left_w = cols / 2;
   const int right_w = cols - left_w;
   UiLine gap_line(2, th.panel, th.color);
-  gap_line.repeat(" ", 2, th.text, th.panel);
-  const std::string gap = gap_line.finish(th.text, th.panel);
+  gap_line.repeat(" ", 2, st.value, th.panel);
+  const std::string gap = gap_line.finish(st.value, th.panel);
   for (int row = 0; row < 3; ++row) {
     std::vector<std::string> left;
     std::vector<std::string> right;

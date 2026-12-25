@@ -97,6 +97,37 @@ Glyphs make_glyphs(bool utf8) {
   return g;
 }
 
+Styles make_styles(const Theme& th) {
+  Styles s;
+  s.title = {th.accent, true};
+  s.subtitle = {th.muted, false};
+  s.header = {th.muted, true};
+  s.label = {th.muted, false};
+  s.primary = {th.bright, true};
+  s.primary_soft = {th.bright, false};
+  s.value = {th.text, false};
+  s.value_strong = {th.text, true};
+  s.secondary = {th.muted, false};
+  s.placeholder = {th.muted, false};
+  s.good = {th.good, false};
+  s.good_strong = {th.good, true};
+  s.warn = {th.warn, false};
+  s.warn_strong = {th.warn, true};
+  s.bad = {th.bad, false};
+  s.bad_strong = {th.bad, true};
+  s.accent = {th.accent, false};
+  s.accent_strong = {th.accent, true};
+  s.blue = {th.blue, false};
+  s.blue_strong = {th.blue, true};
+  s.purple = {th.purple, false};
+  s.purple_strong = {th.purple, true};
+  s.axis = {th.axis, false};
+  s.grid = {th.grid, false};
+  s.border = {th.border, false};
+  s.on_accent = {232, true};
+  return s;
+}
+
 void put(UiLine* l, std::string_view text, int width, bool right, int fg,
          int bg, bool bold) {
   const std::string_view t = clip_cols(text, width);
@@ -111,73 +142,82 @@ void put(UiLine* l, std::string_view text, int width, bool right, int fg,
   }
 }
 
+void put(UiLine* l, std::string_view text, int width, bool right, Style st,
+         int bg) {
+  put(l, text, width, right, st.fg, bg, st.bold);
+}
+
 void panel_top(std::vector<std::string>* out, const Theme& th, const Glyphs& gl,
                int cols, const std::string& title, const std::string& right) {
+  const Styles st = make_styles(th);
   const int mid_w = std::max(0, cols - 4);
   const int rw =
       right.empty() ? 0
                     : std::min(text_cols(right), std::max(0, (mid_w - 10) / 2));
   UiLine mid(mid_w, th.panel, th.color);
-  mid.add(gl.h, th.border, th.panel);
-  mid.add(" ", th.text, th.panel);
+  mid.add(gl.h, st.border, th.panel);
+  mid.add(" ", st.value, th.panel);
   const int title_avail = mid_w - 2 - 1 - (rw > 0 ? rw + 4 : 0);
   if (title_avail > 0) {
-    mid.add(clip_cols(title, title_avail), th.accent, th.panel, true);
+    mid.add(clip_cols(title, title_avail), st.title, th.panel);
   }
-  mid.add(" ", th.text, th.panel);
+  mid.add(" ", st.value, th.panel);
   if (rw > 0 && mid.remaining() >= rw + 3) {
-    mid.repeat(gl.h, mid.remaining() - rw - 3, th.border, th.panel);
-    mid.add(" ", th.text, th.panel);
-    mid.add(clip_cols(right, rw), th.muted, th.panel);
-    mid.add(" ", th.text, th.panel);
-    mid.add(gl.h, th.border, th.panel);
+    mid.repeat(gl.h, mid.remaining() - rw - 3, st.border, th.panel);
+    mid.add(" ", st.value, th.panel);
+    mid.add(clip_cols(right, rw), st.subtitle, th.panel);
+    mid.add(" ", st.value, th.panel);
+    mid.add(gl.h, st.border, th.panel);
   } else {
-    mid.repeat(gl.h, mid.remaining(), th.border, th.panel);
+    mid.repeat(gl.h, mid.remaining(), st.border, th.panel);
   }
-  const std::string m = mid.finish(th.text, th.panel, gl.h);
+  const std::string m = mid.finish(st.value, th.panel, gl.h);
   UiLine row(cols, th.bg, th.color);
-  row.add(" ", th.text, th.bg);
-  row.add(gl.tl, th.border, th.panel);
+  row.add(" ", st.value, th.bg);
+  row.add(gl.tl, st.border, th.panel);
   row.raw(m, mid_w);
-  row.add(gl.tr, th.border, th.panel);
-  row.add(" ", th.text, th.bg);
-  out->push_back(row.finish(th.text, th.bg));
+  row.add(gl.tr, st.border, th.panel);
+  row.add(" ", st.value, th.bg);
+  out->push_back(row.finish(st.value, th.bg));
 }
 
 void panel_rule(std::vector<std::string>* out, const Theme& th,
                 const Glyphs& gl, int cols) {
+  const Styles st = make_styles(th);
   UiLine row(cols, th.bg, th.color);
-  row.add(" ", th.text, th.bg);
-  row.add(gl.lt, th.border, th.panel);
-  row.repeat(gl.h, cols - 4, th.border, th.panel);
-  row.add(gl.rt, th.border, th.panel);
-  row.add(" ", th.text, th.bg);
-  out->push_back(row.finish(th.text, th.bg));
+  row.add(" ", st.value, th.bg);
+  row.add(gl.lt, st.border, th.panel);
+  row.repeat(gl.h, cols - 4, st.border, th.panel);
+  row.add(gl.rt, st.border, th.panel);
+  row.add(" ", st.value, th.bg);
+  out->push_back(row.finish(st.value, th.bg));
 }
 
 void panel_bottom(std::vector<std::string>* out, const Theme& th,
                   const Glyphs& gl, int cols) {
+  const Styles st = make_styles(th);
   UiLine row(cols, th.bg, th.color);
-  row.add(" ", th.text, th.bg);
-  row.add(gl.bl, th.border, th.panel);
-  row.repeat(gl.h, std::max(0, cols - 4), th.border, th.panel);
-  row.add(gl.br, th.border, th.panel);
-  row.add(" ", th.text, th.bg);
-  out->push_back(row.finish(th.text, th.bg));
+  row.add(" ", st.value, th.bg);
+  row.add(gl.bl, st.border, th.panel);
+  row.repeat(gl.h, std::max(0, cols - 4), st.border, th.panel);
+  row.add(gl.br, st.border, th.panel);
+  row.add(" ", st.value, th.bg);
+  out->push_back(row.finish(st.value, th.bg));
 }
 
 std::string wrap_inner(UiLine* content, int cols, const Theme& th,
                        const Glyphs& gl, int inner) {
-  const std::string c = content->finish(th.text, th.panel);
+  const Styles st = make_styles(th);
+  const std::string c = content->finish(st.value, th.panel);
   UiLine row(cols, th.bg, th.color);
-  row.add(" ", th.text, th.bg);
-  row.add(gl.v, th.border, th.panel);
-  row.add(" ", th.text, th.panel);
+  row.add(" ", st.value, th.bg);
+  row.add(gl.v, st.border, th.panel);
+  row.add(" ", st.value, th.panel);
   row.raw(c, inner);
-  row.add(" ", th.text, th.panel);
-  row.add(gl.v, th.border, th.panel);
-  row.add(" ", th.text, th.bg);
-  return row.finish(th.text, th.bg);
+  row.add(" ", st.value, th.panel);
+  row.add(gl.v, st.border, th.panel);
+  row.add(" ", st.value, th.bg);
+  return row.finish(st.value, th.bg);
 }
 
 // ── 数值格式 ────────────────────────────────────────────────────────────────
@@ -335,20 +375,20 @@ double metric_value(const ChartSample& s, int metric) {
   }
 }
 
-int metric_color(int metric, const Theme& th) {
+Style metric_style(int metric, const Styles& st) {
   switch (metric) {
     case 0:
-      return th.accent;
+      return st.accent_strong;
     case 1:
-      return th.good;
+      return st.good_strong;
     case 2:
-      return th.blue;
+      return st.blue_strong;
     case 3:
-      return th.purple;
+      return st.purple_strong;
     case 4:
-      return th.warn;
+      return st.warn_strong;
     default:
-      return th.bad;
+      return st.bad_strong;
   }
 }
 
@@ -401,32 +441,32 @@ std::size_t display_slot(const Conn& c, bool selected, std::size_t sel_worker) {
   return 0;
 }
 
-int rtt_color(double rtt_ms, double thr_ms, const Theme& th) {
+Style rtt_style(double rtt_ms, double thr_ms, const Styles& st) {
   if (!(rtt_ms >= 0.0)) {
-    return th.muted;
+    return st.placeholder;
   }
   if (thr_ms > 0.0) {
     if (rtt_ms >= thr_ms) {
-      return th.bad;
+      return st.bad;
     }
     if (rtt_ms >= thr_ms * 0.75) {
-      return th.warn;
+      return st.warn;
     }
   }
-  return th.good;
+  return st.good;
 }
 
-int loss_color(double pct, const Theme& th) {
+Style loss_style(double pct, const Styles& st) {
   if (!(pct >= 0.0)) {
-    return th.muted;
+    return st.placeholder;
   }
   if (pct >= 10.0) {
-    return th.bad;
+    return st.bad;
   }
   if (pct >= 3.0) {
-    return th.warn;
+    return st.warn;
   }
-  return pct > 0.05 ? th.text : th.good;
+  return pct > 0.05 ? st.value : st.good;
 }
 
 double link_window_loss(const monitor::SlotSnapshot& s) {

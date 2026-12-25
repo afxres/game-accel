@@ -2,8 +2,8 @@
 
 namespace ga::watch {
 
-void append_bar(UiLine* l, int width, double frac, int fg, int bg,
-                const Theme& th, const Glyphs& gl) {
+void append_bar(UiLine* l, int width, double frac, Style bar_style, int bg,
+                const Styles& st, const Glyphs& gl) {
   if (width <= 0) {
     return;
   }
@@ -13,49 +13,49 @@ void append_bar(UiLine* l, int width, double frac, int fg, int bg,
   frac = std::clamp(frac, 0.0, 1.0);
   const int full =
       std::clamp(static_cast<int>(std::lround(frac * width)), 0, width);
-  l->repeat(gl.bar_full, full, fg, bg, true);
-  l->repeat(gl.bar_empty, width - full, th.grid, bg);
+  l->repeat(gl.bar_full, full, bar_style, bg);
+  l->repeat(gl.bar_empty, width - full, st.grid, bg);
 }
 
 // 分协议吞吐行: 标签(6) + 数值(11) + 小条 + 占比(4). 占比基准是该方向总吞吐,
 // 控制帧/FEC 开销不计入协议字节, 所以各项之和可能略低于 100%.
 void proto_row(UiLine* l, const char* label, double mbps, double total_mbps,
-               int fg, const Theme& th, const Glyphs& gl) {
+               Style bar_style, int bg, const Styles& st, const Glyphs& gl) {
   const double frac =
       total_mbps > 0.0 ? std::clamp(mbps / total_mbps, 0.0, 1.0) : 0.0;
-  l->add(label, th.muted, th.panel);
-  l->add(" ", th.text, th.panel);
-  put(l, fmt_rate_long(mbps), 11, true, th.bright, th.panel, true);
-  l->add(" ", th.text, th.panel);
+  l->add(label, st.label, bg);
+  l->add(" ", st.value, bg);
+  put(l, fmt_rate_long(mbps), 11, true, st.primary, bg);
+  l->add(" ", st.value, bg);
   constexpr int kPctW = 4;
   const int bar_w = std::max(0, l->remaining() - 1 - kPctW);
-  append_bar(l, bar_w, frac, fg, th.panel, th, gl);
-  l->add(" ", th.text, th.panel);
+  append_bar(l, bar_w, frac, bar_style, bg, st, gl);
+  l->add(" ", st.value, bg);
   char pb[16];
   std::snprintf(pb, sizeof(pb), "%.0f%%", 100.0 * frac);
-  put(l, pb, kPctW, true, th.muted, th.panel);
+  put(l, pb, kPctW, true, st.secondary, bg);
 }
 
 // LINK BUDGET 纯文字行: 标签 7 + 数值 11 + 百分比 4, 正好 24 列不剩尾部空白.
 void budget_text(UiLine* l, const char* label, double mbps, double pct,
-                 int pct_fg, const Theme& th) {
-  l->add(label, th.muted, th.panel);
-  l->add(" ", th.text, th.panel);
-  put(l, fmt_rate_long(mbps), 11, true, th.bright, th.panel, true);
-  l->add(" ", th.text, th.panel);
+                 Style pct_style, int bg, const Styles& st) {
+  l->add(label, st.label, bg);
+  l->add(" ", st.value, bg);
+  put(l, fmt_rate_long(mbps), 11, true, st.primary, bg);
+  l->add(" ", st.value, bg);
   char pb[16];
   std::snprintf(pb, sizeof(pb), "%.0f%%", pct);
-  put(l, pb, 4, true, pct_fg, th.panel);
+  put(l, pb, 4, true, pct_style, bg);
 }
 
 void focus_bar_row(UiLine* l, int label_w, const std::string& label,
-                   const std::string& value, double frac, int fg, double pct,
-                   const std::string& tail, int tail_w, const Theme& th,
-                   const Glyphs& gl) {
-  put(l, label, label_w, false, th.muted, th.panel);
-  l->add(" ", th.text, th.panel);
-  put(l, value, 11, true, th.bright, th.panel, true);
-  l->add(" ", th.text, th.panel);
+                   const std::string& value, double frac, Style bar_style,
+                   double pct, const std::string& tail, int tail_w, int bg,
+                   const Styles& st, const Glyphs& gl) {
+  put(l, label, label_w, false, st.label, bg);
+  l->add(" ", st.value, bg);
+  put(l, value, 11, true, st.primary, bg);
+  l->add(" ", st.value, bg);
   const int left = std::max(0, l->remaining());
   const bool has_pct = pct >= 0.0;
   const int pct_w = has_pct ? 1 + 4 : 0;
@@ -63,22 +63,23 @@ void focus_bar_row(UiLine* l, int label_w, const std::string& label,
   // 尾巴要么整段展示 (至少还留 1 列条形), 要么整段省略; 不能截掉单位后缀.
   const bool show_tail = want > 0 && tail_w >= want && left - pct_w >= want + 2;
   const int bar_w = std::max(0, left - pct_w - (show_tail ? want + 1 : 0));
-  append_bar(l, bar_w, frac, fg, th.panel, th, gl);
+  append_bar(l, bar_w, frac, bar_style, bg, st, gl);
   if (show_tail) {
-    l->add(" ", th.text, th.panel);
-    put(l, tail, want, true, th.muted, th.panel);
+    l->add(" ", st.value, bg);
+    put(l, tail, want, true, st.secondary, bg);
   }
   if (has_pct) {
     char pb[16];
     std::snprintf(pb, sizeof(pb), "%.0f%%", pct);
-    l->add(" ", th.text, th.panel);
-    put(l, pb, 4, true, pct > 100.0 ? th.warn : th.muted, th.panel);
+    l->add(" ", st.value, bg);
+    put(l, pb, 4, true, pct > 100.0 ? st.warn : st.secondary, bg);
   }
 }
 
 void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
   const Theme& th = ctx.th;
   const Glyphs& gl = ctx.gl;
+  const Styles st = make_styles(th);
   const int cols = ctx.cols;
   const int inner = cols - 6;
   const std::vector<Conn>& conns = *ctx.conns;
@@ -124,19 +125,19 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
       if (row == 0) {
         content.add(c.have ? "worker " + std::to_string(w + 1) + " is idle"
                            : std::string("waiting for snapshot"),
-                    th.warn, th.panel, true);
+                    st.warn_strong, th.panel);
       } else if (row == 1 && c.have && total_slots > 1) {
-        content.add("press j/k or 1-8 to select an active worker", th.muted,
+        content.add("press j/k or 1-8 to select an active worker", st.secondary,
                     th.panel);
       } else if (row == 1 && !c.have && !c.err.empty()) {
-        content.add(c.err, th.bad, th.panel);
+        content.add(c.err, st.bad, th.panel);
       } else if (row == 2 && !c.have) {
         content.add(c.fd >= 0 ? "receiving first snapshot..."
                               : "reconnecting automatically...",
-                    th.muted, th.panel);
+                    st.secondary, th.panel);
       }
       panel_body(out, th, gl, cols, [&](UiLine* l) {
-        l->raw(content.finish(th.text, th.panel), inner);
+        l->raw(content.finish(st.value, th.panel), inner);
       });
     }
     panel_bottom(out, th, gl, cols);
@@ -183,18 +184,17 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
   const std::string down_vol = fmt_volume(down_bytes);
   const double budget_denom = s->link_rate_bps > 0.0 ? s->link_rate_bps : 1.0;
 
-  auto right_align = [&](UiLine* l, const std::string& text, int fg,
-                         bool bold = false) {
+  auto right_align = [&](UiLine* l, const std::string& text, Style style) {
     const int tw = text_cols(text);
     if (l->remaining() > tw) {
-      l->repeat(" ", l->remaining() - tw, th.text, th.panel);
+      l->repeat(" ", l->remaining() - tw, st.value, th.panel);
     }
-    l->add(text, fg, th.panel, bold);
+    l->add(text, style, th.panel);
   };
   auto add_divider = [&](UiLine* line) {
-    line->add(" ", th.text, th.panel);
-    line->add(gl.v, th.border, th.panel);
-    line->add(" ", th.text, th.panel);
+    line->add(" ", st.value, th.panel);
+    line->add(gl.v, st.border, th.panel);
+    line->add(" ", st.value, th.panel);
   };
 
   for (int row = 0; row < 5; ++row) {
@@ -205,7 +205,7 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
     if (row == 0) {
       // 标题行: TRAFFIC 占满自己的整块宽度 (含分协议列位置), 不做子分隔.
       UiLine T(traffic_w, th.panel, th.color);
-      T.add("TRAFFIC", th.accent, th.panel, true);
+      T.add("TRAFFIC", st.title, th.panel);
       std::string tcp_v = "-";
       if (s->tcp_max > 0) {
         tcp_v =
@@ -259,24 +259,24 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
           (s->relay_max > 0 && s->relay_flows >= s->relay_max) ||
           (s->relay_pinned_max > 0 && s->relay_pinned >= s->relay_pinned_max);
       if (!vol.empty()) {
-        T.add("  ", th.text, th.panel);
-        T.add(vol, th.text, th.panel, true);
+        T.add("  ", st.value, th.panel);
+        T.add(vol, st.value_strong, th.panel);
       }
-      right_align(&T, streams, saturated ? th.warn : th.text, true);
+      right_align(&T, streams, saturated ? st.warn_strong : st.value_strong);
 
       UiLine content(inner, th.panel, th.color);
-      content.raw(T.finish(th.text, th.panel), traffic_w);
+      content.raw(T.finish(st.value, th.panel), traffic_w);
       if (split) {
         add_divider(&content);
-        R.add("LINK BUDGET", th.accent, th.panel, true);
+        R.add("LINK BUDGET", st.title, th.panel);
         char disc[24];
         std::snprintf(disc, sizeof(disc), "%s%.2f", gl.times, s->loss_scale);
         const bool discounted = s->loss_scale < 0.999;
-        right_align(&R, disc, discounted ? th.warn : th.bright, true);
-        content.raw(R.finish(th.text, th.panel), link_w);
+        right_align(&R, disc, discounted ? st.warn_strong : st.primary);
+        content.raw(R.finish(st.value, th.panel), link_w);
       }
       panel_body(out, th, gl, cols, [&](UiLine* l) {
-        l->raw(content.finish(th.text, th.panel), inner);
+        l->raw(content.finish(st.value, th.panel), inner);
       });
       continue;
     }
@@ -284,107 +284,115 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
     switch (row) {
       case 1: {
         focus_bar_row(&L, 4, "TX", fmt_rate_long(up_m), up_m / rate_m,
-                      th.accent, 100.0 * up_m / rate_m, "", 0, th, gl);
+                      st.accent_strong, 100.0 * up_m / rate_m, "", 0, th.panel,
+                      st, gl);
         if (proto) {
-          proto_row(&P, "TCP TX", tcp_up, up_m, th.accent, th, gl);
+          proto_row(&P, "TCP TX", tcp_up, up_m, st.accent_strong, th.panel, st,
+                    gl);
         }
         if (split) {
-          budget_text(&R, "probe R", s->link_rate_bps / 1e6, 100.0, th.muted,
-                      th);
+          budget_text(&R, "probe R", s->link_rate_bps / 1e6, 100.0,
+                      st.secondary, th.panel, st);
         }
         break;
       }
       case 2: {
         focus_bar_row(&L, 4, "RX", fmt_rate_long(down_m), down_m / rate_m,
-                      th.blue, 100.0 * down_m / rate_m, "", 0, th, gl);
+                      st.blue_strong, 100.0 * down_m / rate_m, "", 0, th.panel,
+                      st, gl);
         if (proto) {
-          proto_row(&P, "TCP RX", tcp_down, down_m, th.blue, th, gl);
+          proto_row(&P, "TCP RX", tcp_down, down_m, st.blue_strong, th.panel,
+                    st, gl);
         }
         if (split) {
           budget_text(&R, "UDP cap", s->udp_cap_bps / 1e6,
-                      100.0 * s->udp_cap_bps / budget_denom, th.muted, th);
+                      100.0 * s->udp_cap_bps / budget_denom, st.secondary,
+                      th.panel, st);
         }
         break;
       }
       case 3: {
         const double rtt = s->rtt_ms;
-        put(&L, "RTT", 4, false, th.muted, th.panel);
-        L.add(" ", th.text, th.panel);
+        put(&L, "RTT", 4, false, st.label, th.panel);
+        L.add(" ", st.value, th.panel);
         if (rtt >= 0.0) {
-          L.add(fmt_rtt_short(rtt), rtt_color(rtt, thr, th), th.panel, true);
+          L.add(fmt_rtt_short(rtt), strong_style(rtt_style(rtt, thr, st)),
+                th.panel);
         } else {
-          L.add("-", th.muted, th.panel);
+          L.add("-", st.placeholder, th.panel);
         }
         if (thr > 0.0) {
-          L.add(" base ", th.muted, th.panel);
+          L.add(" base ", st.label, th.panel);
           if (s->rtt_base_ms >= 0.0) {
-            L.add(fmt_rtt_short(s->rtt_base_ms), th.bright, th.panel);
+            L.add(fmt_rtt_short(s->rtt_base_ms), st.primary_soft, th.panel);
           } else {
-            L.add("-", th.muted, th.panel);
+            L.add("-", st.placeholder, th.panel);
           }
           const std::string thr_txt = fmt_rtt_short(thr);
           const std::string mdev_txt = fmt_rtt_short(s->rtt_mdev_ms);
           const int mdev_w = 1 + text_cols(gl.pm) + text_cols(mdev_txt);
           const int thr_w = 5 + text_cols(thr_txt);
           if (s->rtt_mdev_ms >= 0.0 && L.remaining() >= mdev_w + thr_w) {
-            L.add(" ", th.text, th.panel);
-            L.add(gl.pm, th.bright, th.panel);
-            L.add(mdev_txt, th.bright, th.panel);
+            L.add(" ", st.value, th.panel);
+            L.add(gl.pm, st.primary_soft, th.panel);
+            L.add(mdev_txt, st.primary_soft, th.panel);
           }
-          L.add(" thr ", th.muted, th.panel);
-          L.add(thr_txt, th.bright, th.panel);
+          L.add(" thr ", st.label, th.panel);
+          L.add(thr_txt, st.primary_soft, th.panel);
         }
         if (proto) {
-          proto_row(&P, "UDP TX", udp_up, up_m, th.accent, th, gl);
+          proto_row(&P, "UDP TX", udp_up, up_m, st.accent_strong, th.panel, st,
+                    gl);
         }
         if (split) {
           const bool discounted = loss >= 3.0;
           budget_text(&R, "TCP bud", s->tcp_budget_bps / 1e6,
                       100.0 * s->tcp_budget_bps / budget_denom,
-                      discounted ? th.warn : th.muted, th);
+                      discounted ? st.warn : st.secondary, th.panel, st);
         }
         break;
       }
       default: {
-        L.add("LOSS ", th.muted, th.panel);
-        L.add(fmt_pct(loss), loss_color(loss, th), th.panel, true);
-        L.add(main_w < 36 ? " BO " : "  BO ", th.muted, th.panel);
-        L.add(std::to_string(s->link_bo), s->link_bo > 0 ? th.warn : th.text,
-              th.panel, true);
-        L.add(main_w < 36 ? " P " : "  paused ", th.muted, th.panel);
-        L.addf(s->paused_ms > 0 ? th.warn : th.text, th.panel, false, "%lldms",
+        L.add("LOSS ", st.label, th.panel);
+        L.add(fmt_pct(loss), strong_style(loss_style(loss, st)), th.panel);
+        L.add(main_w < 36 ? " BO " : "  BO ", st.label, th.panel);
+        L.add(std::to_string(s->link_bo),
+              s->link_bo > 0 ? st.warn_strong : st.value_strong, th.panel);
+        L.add(main_w < 36 ? " P " : "  paused ", st.label, th.panel);
+        L.addf(s->paused_ms > 0 ? st.warn : st.value, th.panel, "%lldms",
                static_cast<long long>(s->paused_ms));
-        L.add(main_w < 36 ? " C " : "  cong ", th.muted, th.panel);
-        L.addf(s->cong_ms > 0 ? th.warn : th.text, th.panel, false, "%lldms",
+        L.add(main_w < 36 ? " C " : "  cong ", st.label, th.panel);
+        L.addf(s->cong_ms > 0 ? st.warn : st.value, th.panel, "%lldms",
                static_cast<long long>(s->cong_ms));
         if (split) {
-          R.add(std::string(gl.sigma) + "L", th.muted, th.panel);
-          R.add(" ", th.text, th.panel);
+          R.add(std::string(gl.sigma) + "L", st.label, th.panel);
+          R.add(" ", st.value, th.panel);
           if (s->rtt_long_sigma_ms >= 0.0) {
-            R.add(fmt_rtt_short(s->rtt_long_sigma_ms), th.bright, th.panel);
+            R.add(fmt_rtt_short(s->rtt_long_sigma_ms), st.primary, th.panel);
           } else {
-            R.add("-", th.muted, th.panel);
+            R.add("-", st.placeholder, th.panel);
           }
         }
         if (proto) {
-          proto_row(&P, "UDP RX", udp_down, down_m, th.blue, th, gl);
+          proto_row(&P, "UDP RX", udp_down, down_m, st.blue_strong, th.panel,
+                    st, gl);
         }
         break;
       }
     }
 
     UiLine content(inner, th.panel, th.color);
-    content.raw(L.finish(th.text, th.panel), main_w);
+    content.raw(L.finish(st.value, th.panel), main_w);
     if (proto) {
       add_divider(&content);
-      content.raw(P.finish(th.text, th.panel), proto_w);
+      content.raw(P.finish(st.value, th.panel), proto_w);
     }
     if (split) {
       add_divider(&content);
-      content.raw(R.finish(th.text, th.panel), link_w);
+      content.raw(R.finish(st.value, th.panel), link_w);
     }
     panel_body(out, th, gl, cols, [&](UiLine* l) {
-      l->raw(content.finish(th.text, th.panel), inner);
+      l->raw(content.finish(st.value, th.panel), inner);
     });
   }
   panel_bottom(out, th, gl, cols);
