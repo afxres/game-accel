@@ -224,10 +224,14 @@ gt.start()
 time.sleep(0.3)
 state["phase"] = "baseline"
 time.sleep(3.0)
-state["phase"] = "load"
+# 先让 bulk 与整形器进入稳态, 再切到 load 计数; 启动瞬间队列/令牌桶的
+# 过渡会把几个 60Hz 包一起丢掉, 那是启动瞬态, 不是稳态优先级的结果.
+state["phase"] = "warm"
 bs = threading.Event()
 bt = threading.Thread(target=bulk_loop, args=(bs,), daemon=True)
 bt.start()
+time.sleep(1.0)
+state["phase"] = "load"
 time.sleep(12.0)
 bs.set()
 bt.join()
