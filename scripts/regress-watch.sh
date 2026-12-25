@@ -6,7 +6,7 @@
 # 2. `ga watch --once` renders both instances, the table header, link line and
 #    selected-instance detail;
 # 3. a missing socket exits non-zero;
-# 4. interactive TUI in a pty: dashboard renders at 110x34, keys c/C/p/Tab/
+# 4. interactive TUI in a pty: dashboard renders at 113x34, keys c/C/p/Tab/
 #    Shift-Tab switch chart/pause/instance, a resize below 64x18 shows the
 #    "terminal too small" hint and restoring it redraws, q exits cleanly;
 # 5. --ascii + NO_COLOR renders pure ASCII without ANSI escapes.
@@ -129,7 +129,7 @@ class Session:
                 os.execve(binp, argv, env)
             os.execv(binp, argv)
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ,
-                    struct.pack("HHHH", 34, 110, 0, 0))
+                    struct.pack("HHHH", 34, 113, 0, 0))
         self.raw = b""
 
     def pump(self, seconds):
@@ -227,7 +227,7 @@ try:
 
     s.resize(17, 63)
     s.wait("terminal too small")
-    s.resize(34, 110)
+    s.resize(34, 113)
     s.wait("OVERVIEW")
     s.wait("DETAIL")
     s.close()

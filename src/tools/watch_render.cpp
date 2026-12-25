@@ -61,14 +61,15 @@ std::vector<std::string> render_tui(const RenderCtx& ctx) {
     } else {
       plot_h = std::clamp(rem / 3 - 3, 3, 10);
     }
-  } else if (rem >= 12 && (ctx.cols < 110 || rem >= 18)) {
+  } else if (rem >= 12 && (ctx.cols < 113 || rem >= 18)) {
     // 高度足够但不够两列: 单列纵向继续堆, 每张至少 3 行图 (总高 6).
-    // 宽终端 (>=110) 优先保住 6 行 DETAIL, 只有余量 >=12 时才叠第二张.
-    show_detail = ctx.cols >= 110;
+    // 宽终端 (>=113) 优先保住 6 行 DETAIL, 只有余量 >=12 时才叠第二张.
+    // 113 是三列 DETAIL 不截断中列的最小宽度 (inner=107, 中列 35 列).
+    show_detail = ctx.cols >= 113;
     const int usable = rem - (show_detail ? 6 : 0);
     chart_stack = std::clamp(usable / 6, 2, 6);
     plot_h = std::clamp(usable / chart_stack - 3, 3, 10);
-  } else if (ctx.cols >= 110 && rem >= 12) {
+  } else if (ctx.cols >= 113 && rem >= 12) {
     show_detail = true;
     plot_h = std::clamp(rem - 9, 3, 10);
   } else {

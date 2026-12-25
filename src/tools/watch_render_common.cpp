@@ -124,7 +124,6 @@ Styles make_styles(const Theme& th) {
   s.axis = {th.axis, false};
   s.grid = {th.grid, false};
   s.border = {th.border, false};
-  s.on_accent = {232, true};
   return s;
 }
 

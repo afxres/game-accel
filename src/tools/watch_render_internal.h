@@ -50,7 +50,6 @@ struct Styles {
   Style axis;
   Style grid;
   Style border;
-  Style on_accent;
 };
 
 Styles make_styles(const Theme& th);

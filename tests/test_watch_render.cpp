@@ -775,6 +775,23 @@ TEST_CASE("watch render: semantic colors and weights follow TUI language") {
   CHECK(st.fg == 252);
   CHECK_FALSE(st.bold);
 
+  // 顶栏选中标签: sel_bg 深色底 + accent 粗体, 状态点保留语义色.
+  const std::string& top = lines[0];
+  REQUIRE(style_at(top, "eq-srv-multi", 0, &st));
+  CHECK(st.fg == 45);
+  CHECK(st.bold);
+  CHECK(st.bg == 24);
+  REQUIRE(style_at(top, "cli-game", 0, &st));
+  CHECK(st.fg == 252);
+  CHECK_FALSE(st.bold);
+  const std::size_t sel_name = top.find("eq-srv-multi");
+  REQUIRE(sel_name != std::string::npos);
+  REQUIRE(style_at(top, "*", sel_name + 12, &st));
+  CHECK(st.ch == '*');
+  CHECK(st.fg == 78);
+  CHECK(st.bold);
+  CHECK(st.bg == 24);
+
   // CARRIER 的 FEC: on 绿, off 白 (不是故障红, 也不再是占位灰).
   const std::string* carrier = find_line(lines, "CARRIER");
   REQUIRE(carrier != nullptr);
@@ -807,7 +824,7 @@ TEST_CASE("watch render: all sizes use theme palette and non-bold structural lin
   const int palette[] = {45, 75, 78, 141, 203, 220, 232,
                          238, 240, 242, 244, 252, 255};
   for (const auto& dims : {std::pair{64, 18}, {74, 24}, {90, 30}, {110, 34},
-                           {118, 40}, {160, 40}, {220, 60}}) {
+                           {113, 34}, {118, 40}, {160, 40}, {220, 60}}) {
     const auto lines =
         render(conns, dims.first, dims.second, 0, 0, 0, false, true, false);
     REQUIRE(static_cast<int>(lines.size()) == dims.second);
@@ -854,6 +871,40 @@ TEST_CASE("watch render: all sizes use theme palette and non-bold structural lin
   }
 }
 
+TEST_CASE("watch render: selected tab keeps warning status dot color") {
+  struct Case {
+    bool have;
+    int fd;
+    const char* glyph;
+    int fg;
+  };
+  const Case cases[] = {
+      {false, -1, "*", 203},
+      {false, 7, "*", 220},
+      {true, -1, "o", 244},
+  };
+  for (const Case& cs : cases) {
+    Conn c;
+    c.name = "srv";
+    c.have = cs.have;
+    c.fd = cs.fd;
+    std::vector<Conn> conns{c};
+    const auto lines = render(conns, 118, 40, 0, 0, 0, false, true, false);
+    const std::string& top = lines[0];
+    CellStyle st;
+    REQUIRE(style_at(top, "srv", 0, &st));
+    CHECK(st.fg == 45);
+    CHECK(st.bold);
+    CHECK(st.bg == 24);
+    const std::size_t name_pos = top.find("srv");
+    REQUIRE(name_pos != std::string::npos);
+    REQUIRE(style_at(top, cs.glyph, name_pos + 3, &st));
+    CHECK(st.fg == cs.fg);
+    CHECK(st.bold);
+    CHECK(st.bg == 24);
+  }
+}
+
 TEST_CASE("watch render: multi-worker selection and idle hint") {
   std::vector<Conn> conns;
   conns.push_back(make_server_multi("eq-srv-multi"));
@@ -897,12 +948,12 @@ TEST_CASE("watch render: size breakpoints degrade deterministically") {
 
   // 宽度断点扫一遍: 所有输出行都必须恰好是 cols 列.
   for (const int cols : {64, 73, 74, 75, 83, 84, 85, 96, 103, 104, 107, 108,
-                         109, 110, 118, 130}) {
+                         109, 110, 112, 113, 114, 118, 130}) {
     const auto lines = render(conns, cols, 40);
     CHECK(line_widths_ok(lines, cols));
     CHECK(lines.size() <= 40);
     const std::string all = join_lines(lines);
-    if (cols >= 110) {
+    if (cols >= 113) {
       CHECK(all.find("DETAIL") != std::string::npos);
     } else {
       CHECK(all.find("DETAIL") == std::string::npos);
@@ -914,10 +965,10 @@ TEST_CASE("watch render: size breakpoints degrade deterministically") {
     const std::string* chart = find_line(lines, "CHART");
     REQUIRE(chart != nullptr);
     CHECK((chart->find(" max ") != std::string::npos) == (cols >= 108));
-    // OVERVIEW: 新列变宽后 WIN 在 >=112 才保留; 窄屏按顺序收起.
+    // OVERVIEW: 新列变宽后 WIN 在 >=114 才保留; 窄屏按顺序收起.
     const std::string* head = find_line(lines, "INSTANCE");
     REQUIRE(head != nullptr);
-    CHECK((head->find("WIN") != std::string::npos) == (cols >= 112));
+    CHECK((head->find("WIN") != std::string::npos) == (cols >= 114));
     CHECK((head->find("FLOWS") != std::string::npos) == (cols >= 84));
     CHECK((head->find("TX VOL") != std::string::npos) == (cols >= 75));
     // 64 列最窄时仍保留核心 TX/RX/LINK 与 FLOWS? 按降级顺序 FLOWS 先于 VOL 收起.
@@ -942,6 +993,18 @@ TEST_CASE("watch render: size breakpoints degrade deterministically") {
   CHECK(narrow_all.find("TCP TX") == std::string::npos);
   CHECK(narrow_all.find("LINK BUDGET") != std::string::npos);
   CHECK(narrow_all.find("probe R") != std::string::npos);
+
+  // DETAIL 最小宽度 113: 112 隐藏, 113 三列完整不截断中列.
+  const auto detail112 = render(conns, 112, 34);
+  CHECK(join_lines(detail112).find("DETAIL") == std::string::npos);
+  const auto detail113 = render(conns, 113, 34);
+  CHECK(line_widths_ok(detail113, 113));
+  const std::string detail_all = join_lines(detail113);
+  CHECK(detail_all.find("DETAIL") != std::string::npos);
+  for (const char* kv : {"wlim 0", "fderr 0", "txsfail 0", "throttle 0",
+                         "connfail 0", "timeout 0"}) {
+    CHECK(detail_all.find(kv) != std::string::npos);
+  }
 
   // 高度断点: 矮终端隐藏 DETAIL, 高终端恢复.
   const auto short_t = render(conns, 118, 20);

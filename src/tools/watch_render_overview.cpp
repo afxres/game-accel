@@ -67,8 +67,8 @@ void build_top_bar(std::vector<std::string>* out, const RenderCtx& ctx) {
   for (std::size_t i = lo; i <= hi; ++i) {
     const Conn& c = conns[i];
     const bool sel_tab = i == sel;
-    const int bg = sel_tab ? th.accent : th.panel2;
-    const Style tab_style = sel_tab ? st.on_accent : st.value;
+    const int bg = sel_tab ? th.sel_bg : th.panel2;
+    const Style tab_style = sel_tab ? st.accent_strong : st.value;
     Style dot_style = st.good;
     if (!c.have) {
       dot_style = c.fd >= 0 ? st.warn : st.bad;
@@ -86,7 +86,7 @@ void build_top_bar(std::vector<std::string>* out, const RenderCtx& ctx) {
     l.add(label, tab_style, bg);
     l.add(" ", tab_style, bg);
     l.add(c.have && active_slots(c) == 0 ? gl.ring : gl.dot,
-          sel_tab ? st.on_accent : dot_style, bg);
+          with_bold(dot_style, sel_tab), bg);
     l.add(" ", tab_style, bg);
     l.add(" ", st.value, th.header);
   }
