@@ -744,9 +744,8 @@ void TunnelClient::deliver(std::span<const std::uint8_t> frame, double now) {
     ++relay_unknown;
     return;
   }
-  // 回包也算活跃. 只按上行时间判空闲的话,
-  // 一条"目标在推, 客户端不回"的流 会被 TTL
-  // 误杀, 而它恰恰是仍在工作的流.
+  // 回包也算活跃. 只按上行时间判空闲的话, 一条"目标在推, 客户端不回"的流会被
+  // TTL 误杀, 而它恰恰是仍在工作的流.
   fit->second.last_ns = static_cast<std::uint64_t>(steady_ns());
   if (fit->second.ingress != 0) {
     const std::size_t idx = static_cast<std::size_t>(fit->second.ingress - 1);
@@ -805,8 +804,7 @@ bool TunnelClient::feed_rekey(std::span<const std::uint8_t> in,
     return true;
   }
   if (step == ga::crypto::Step::kIgnored) {
-    // 重放/被改的 RESP: 只忽略, 继续等真正的
-    // RESP 或重传 INIT, 不把 本轮 rekey
+    // 重放/被改的 RESP: 只忽略, 继续等真正的 RESP 或重传 INIT, 不把本轮 rekey
     // 直接打掉. 每个握手对象只报一次.
     if (confirm_fails == 0 && rekey_hs->key_confirm_failures() != 0) {
       std::fprintf(stderr,
@@ -818,9 +816,8 @@ bool TunnelClient::feed_rekey(std::span<const std::uint8_t> in,
   }
   if (rekey_hs->done() &&
       !ga::wire::session_opts_all_zero(rekey_hs->peer_opts())) {
-    // 对端回了非零选项: rekey 不允许改 FEC
-    // 配置, 这一代不能 stage, 也 不必把 FINISH
-    // 发回去.
+    // 对端回了非零选项: rekey 不允许改 FEC 配置, 这一代不能 stage, 也不必把
+    // FINISH 发回去.
     std::fprintf(stderr,
                  "[rekey] server echoed "
                  "non-zero session options\n");
@@ -857,7 +854,7 @@ void TunnelClient::handle_rekey_timers(double now, std::int64_t tns) {
   //
   // 只有发起方驱动这件事.
   // 首次握手尚未确认时不发起:
-  // 两轮握手会争同一组 变量,
+  // 两轮握手会争同一组变量,
   // 而它们要表达的状态完全不同.
   if (session != nullptr && args.rekey_ms > 0) {
     if (established && rekey_hs == nullptr && !sessions.has_staged() &&
@@ -887,11 +884,8 @@ void TunnelClient::handle_rekey_timers(double now, std::int64_t tns) {
     }
     if (sessions.has_staged()) {
       if (now >= rekey_next_send) {
-        // FINISH 与 PING 一起重发. PING
-        // 才是让服务端提升的那一帧: FINISH
-        // 只让握手状态机走到 done,
-        // 不产生任何回包, 丢一次就要 干等 3
-        // 秒确认超时.
+        // FINISH 与 PING 一起重发. PING 才是让服务端提升的那一帧: FINISH
+        // 只让握手状态机走到 done, 不产生任何回包, 丢一次就要干等 3 秒确认超时.
         if (!rekey_finish.empty()) {
           cable->send(rekey_finish, dst, &err);
         }
@@ -1015,14 +1009,10 @@ void TunnelClient::wait_for_events(double now, std::int64_t& tns,
         wait_until = earlier(wait_until, ms_to_deadline(next_send - now, tns));
       }
     } else {
-      // 代理/映射模式: --timeout-ms 没有意义,
-      // 唯一的退出条件是链路静默 超过 --idle-ms
-      // (判据与服务端同一套). 这里必须显式转成
-      // int64 —
-      // `(args.idle_ms + 1) * 1'000'000` 是两个
-      // int 相乘, 30s 就溢出了, 死线会落到过去,
-      // 于是 poll 恒 0 超时 (空转),
-      // 症状和这次要修的 CPU 问题一模一样.
+      // 代理/映射模式: --timeout-ms 没有意义, 唯一的退出条件是链路静默超过
+      // --idle-ms (判据与服务端同一套). 这里必须显式转成 int64 — `(args.idle_ms
+      // + 1) * 1'000'000` 是两个 int 相乘, 30s 就溢出了, 死线会落到过去, 于是
+      // poll 恒 0 超时 (空转), 症状和这次要修的 CPU 问题一模一样.
       wait_until =
           earlier(wait_until,
                   last_rx_ns + (static_cast<std::int64_t>(args.idle_ms) + 1) *
@@ -1056,7 +1046,7 @@ void TunnelClient::poll_local_socks5(std::int64_t tns) {
   //
   // 必须先于 tx->poll:
   // 这一轮收进来的包能在同一轮发出去,
-  // 否则每个游戏包 都要白等一整轮 (块模式 3ms,
+  // 否则每个游戏包都要白等一整轮 (块模式 3ms,
   // 直通模式 20ms).
   if (socks5 != nullptr) {
     socks5->poll(tns);
@@ -1066,10 +1056,8 @@ void TunnelClient::poll_local_socks5(std::int64_t tns) {
     // 握手一完成就原样送出去 — 按需重连时,
     // 触发连接的那第一个包因此不会丢.
     if (forwarding_ready) {
-      // 每轮上限 64 个. 游戏包是稀疏的 (60pps
-      // 就算高的), 这个上限只在 "本地某个程序灌
-      // burst" 时起作用 —
-      // 那时候我们宁可丢本地包也不拖住 主循环,
+      // 每轮上限 64 个. 游戏包是稀疏的 (60pps 就算高的), 这个上限只在
+      // "本地某个程序灌 burst" 时起作用 — 那时候我们宁可丢本地包也不拖住主循环,
       // 因为主循环里还挂着 FEC 与探活.
       for (int i = 0; i < 64; ++i) {
         sockaddr_storage src{};
@@ -1100,12 +1088,9 @@ void TunnelClient::poll_local_socks5(std::int64_t tns) {
           ++relay_bad;
           continue;
         }
-        // 回程地址只能从"游戏发来的包"里学到:
-        // SOCKS5 的 UDP ASSOCIATE 请求里那个
-        // DST 字段常常是 0.0.0.0:0
-        // (客户端此时还不知道自己的 源端口).
-        // 以实到源地址为准并每包刷新 —
-        // 游戏重启换端口会自动拿到 一条新流.
+        // 回程地址只能从"游戏发来的包"里学到: SOCKS5 的 UDP ASSOCIATE
+        // 请求里那个 DST 字段常常是 0.0.0.0:0 (客户端此时还不知道自己的源端口).
+        // 以实到源地址为准并每包刷新 — 游戏重启换端口会自动拿到一条新流.
         const std::uint32_t fid = flow_for(0, src, tns);
         ga::proxy::write_flow_prefix(fid, env_view, &flow_env);
         // 计数放在真正交给线缆之后:
@@ -1155,11 +1140,9 @@ void TunnelClient::poll_udp_forwards(std::int64_t tns) {
           ++fwd_over;
           continue;
         }
-        // 目标由映射固定. 流 ID
-        // 打上"静态映射"标记,
-        // 服务端的出口中继据此 不淘汰这条流 —
-        // 淘汰等于让游戏服看到全新的源端口 (见
-        // kFlowIdPinned).
+        // 目标由映射固定. 流 ID 打上"静态映射"标记,
+        // 服务端的出口中继据此不淘汰这条流 — 淘汰等于让游戏服看到全新的源端口
+        // (见 kFlowIdPinned).
         if (!ga::proxy::write_flow_envelope(fid | ga::proxy::kFlowIdPinned,
                                             forwards[mi].target, payload,
                                             &flow_env)) {
@@ -1181,10 +1164,8 @@ void TunnelClient::poll_udp_forwards(std::int64_t tns) {
 }
 
 void TunnelClient::poll_tcp_forwards(std::int64_t tns) {
-  // 静态 TCP 映射入口: accept
-  // 到的每条连接是一条独立流. 每轮每映射 上限
-  // 64 个, 防止本地连接风暴把主循环钉在 accept
-  // 上; 流表满由 TcpStreamManager 拒绝 (计
+  // 静态 TCP 映射入口: accept 到的每条连接是一条独立流. 每轮每映射上限 64 个,
+  // 防止本地连接风暴把主循环钉在 accept 上; 流表满由 TcpStreamManager 拒绝 (计
   // rejected_full, 直接关 fd).
   if (forwarding_ready && tcp_mgr != nullptr) {
     for (auto& tf : tcp_forwards) {
@@ -1302,11 +1283,9 @@ void TunnelClient::sample_stats(std::int64_t tns) {
   }
   cable->set_outbound_loss(outbound_loss);
   link_metrics = m;
-  // 空闲回收留在采样周期 (理由见 kMaxRelayFlows
-  // 与 flow_expired).
-  // 删条目时必须同时删反向索引: 只删 game_flows
-  // 的话, 下一次同源查表会 命中一个不存在的 ID,
-  // operator[] 又会静默补一条全零的空条目.
+  // 空闲回收留在采样周期 (理由见 kMaxRelayFlows 与 flow_expired).
+  // 删条目时必须同时删反向索引: 只删 game_flows 的话,
+  // 下一次同源查表会命中一个不存在的 ID, operator[] 又会静默补一条全零的空条目.
   for (auto it = game_flows.begin(); it != game_flows.end();) {
     if (ga::net::flow_expired(
             tns, it->second.last_ns,
@@ -1373,10 +1352,8 @@ void TunnelClient::print_panels(std::int64_t tns) {
     std::fflush(stdout);
   }
   if (socks5 != nullptr) {
-    // 关联数是"有几个应用真的在通过我上网"的证据.
-    // 它掉到 0 而上下行 还在涨,
-    // 说明有程序在用旧的关联 — SOCKS5
-    // 客户端不一定会重连.
+    // 关联数是"有几个应用真的在通过我上网"的证据. 它掉到 0 而上下行还在涨,
+    // 说明有程序在用旧的关联 — SOCKS5 客户端不一定会重连.
     std::printf(
         "[socks5] assoc %d  flows %zu  up %llu "
         " down %llu  bad %llu  "
@@ -1446,11 +1423,9 @@ TunnelClient::ProbeStep TunnelClient::send_timers_and_probe(double now,
     // 不复用旧状态. 时刻抖动, 字节不变.
     next_init = now + retry_jitter_ms(150.0, 400.0);
   }
-  // FINISH 未被确认: 每 200ms 重发一次.
-  // 对端在收到 FINISH 之前会静默丢弃
-  // 我们所有数据帧 — 不重发的话,
-  // 客户端会带着一个"对端不存在"的会话一直 等到
-  // --idle-ms (默认 15s) 才发现,
+  // FINISH 未被确认: 每 200ms 重发一次. 对端在收到 FINISH
+  // 之前会静默丢弃我们所有数据帧 — 不重发的话,
+  // 客户端会带着一个"对端不存在"的会话一直等到 --idle-ms (默认 15s) 才发现,
   // 期间游戏流量全黑洞.
   if (session != nullptr && !established) {
     if (now >= next_finish) {
@@ -1497,8 +1472,7 @@ TunnelClient::ProbeStep TunnelClient::send_timers_and_probe(double now,
         cable->send(sealed, dst, &err);
       }
     }
-    // 块模式下这是"交给 FEC"的时刻, RTT
-    // 因此包含攒批等待 — 那正是要量的 延迟税,
+    // 块模式下这是"交给 FEC"的时刻, RTT 因此包含攒批等待 — 那正是要量的延迟税,
     // 不是测量误差.
     sent_at[seq] = now;
     next_send = now + static_cast<double>(args.interval_ms);
@@ -1633,8 +1607,7 @@ bool TunnelClient::on_handshake_packet(std::span<const std::uint8_t> dg,
     }
     next_send = steady_ms();
     deadline = steady_ms() + static_cast<double>(args.timeout_ms);
-    // 从这一刻起本地入口可以开始送包:
-    // 服务端收到 FINISH 就装会话, 而 线缆保序,
+    // 从这一刻起本地入口可以开始送包: 服务端收到 FINISH 就装会话, 而线缆保序,
     // 之后的业务包一定排在 FINISH 后面.
     forwarding_ready = true;
     last_business_ns = tns;  // 握手等待不算业务空载
@@ -1648,9 +1621,8 @@ bool TunnelClient::on_handshake_packet(std::span<const std::uint8_t> dg,
       }
       tcp_mgr->link_up(tns);
     }
-    // 先别庆祝: FINISH 是"发出即算完成"的,
-    // 对端可能根本没收到. 留一份 原始字节重发,
-    // 收到第一帧认证过的对端帧才算真的通了.
+    // 先别庆祝: FINISH 是"发出即算完成"的, 对端可能根本没收到.
+    // 留一份原始字节重发, 收到第一帧认证过的对端帧才算真的通了.
     finish_msg = reply;
     next_finish = steady_ms() + retry_jitter_ms(150.0, 400.0);
     confirm_deadline = steady_ms() + 3000.0;
@@ -1711,9 +1683,8 @@ void TunnelClient::on_shard(const ga::crypto::OuterHeader& oh,
   ga::crypto::Session* auth_sess = nullptr;
   if (rx->feed(h, body, hit, tns, &whole, &bid, &auth_sess)) {
     maybe_promote(auth_sess, tns, now);
-    // 能解出一整块 = 对端此刻确实在这条线上.
-    // 块模式下这是最可靠的存活 证据, 比 PONG
-    // 还密 (每块一次).
+    // 能解出一整块 = 对端此刻确实在这条线上. 块模式下这是最可靠的存活证据, 比
+    // PONG 还密 (每块一次).
     last_rx_ns = tns;
     last_business_ns = tns;  // 块里装的就是业务帧
     if (!established) {
@@ -1844,13 +1815,10 @@ void TunnelClient::cleanup_and_report() {
       static_cast<unsigned long long>(pongs_seen), rtt_buf);
 
   if (local_ingress) {
-    // 代理/映射模式没有"发了几包回了几包"—
-    // 包是别人给的. 上下行转发量与被拒
-    // 的畸形包才是它的账. SOCKS5 的 bad 不为 0
-    // 通常说明有人把 HTTP 代理流量 发到了 UDP
-    // relay 端口; 静态映射的 over 不为 0
-    // 说明本地源超过了 16 条 静态流上限 (第 17
-    // 个源被丢, 服务端不会看到它).
+    // 代理/映射模式没有"发了几包回了几包"— 包是别人给的.
+    // 上下行转发量与被拒的畸形包才是它的账. SOCKS5 的 bad 不为 0 通常说明有人把
+    // HTTP 代理流量发到了 UDP relay 端口; 静态映射的 over 不为 0
+    // 说明本地源超过了 16 条静态流上限 (第 17 个源被丢, 服务端不会看到它).
     if (socks5 != nullptr) {
       std::printf(
           "socks5: flows %zu  up %llu  down "
@@ -1919,10 +1887,8 @@ bool TunnelClient::run_session() {
     const double now = steady_ms();
     std::int64_t tns = steady_ns();
 
-    // 定时器无条件兑现
-    // (理由与服务端同一段注释): 死线在过去 ⇒
-    // 这一轮一定把 它推走, 否则 poll 的超时恒为
-    // 0, 主循环空转.
+    // 定时器无条件兑现 (理由与服务端同一段注释): 死线在过去 ⇒
+    // 这一轮一定把它推走, 否则 poll 的超时恒为 0, 主循环空转.
     const bool fb_due = tns >= next_fb_ns;
     const bool ping_due = tns >= next_ping_ns;
     if (fb_due) {
@@ -2086,15 +2052,15 @@ int TunnelClient::run(int argc, char** argv, const char* build_rev) {
   // ──────────────────────────────────────────────────────────────
   //
   // 一次尝试 = 一条完整的新连接: 重新解析
-  // --peer (服务端换 IP 后不必重启 客户端),
+  // --peer (服务端换 IP 后不必重启客户端),
   // 重新握手, 重建线缆 — fakeTCP 因此拿到新的
-  // ISN, 旧连接在对端 和内核里都是死的,
+  // ISN, 旧连接在对端和内核里都是死的,
   // 下一轮走完整的认证链路.
   //
   // 本地入口建在循环之外: 端口必须原地不动,
   // 否则游戏看到的是"连接被拒" 而不是"卡一下".
   // 会话失败也不退出进程靠 systemd 重试 —
-  // 那样本地监听会 消失再出现,
+  // 那样本地监听会消失再出现,
   // 重试间隔还不受控. 只有 PSK
   // 不符这类重试无意义的错误才退出.
   monitor_hub = std::make_unique<ga::monitor::MonitorHub>(
@@ -2203,10 +2169,8 @@ int TunnelClient::run(int argc, char** argv, const char* build_rev) {
     }
     prev_established = established;
     wait_for_traffic = on_demand;
-    // 新会话在服务端是全新的:
-    // 流表里没有我们的任何 flow ID.
-    // 本地留着旧映射 只会把回程指向已废弃的流 —
-    // 清了更诚实.
+    // 新会话在服务端是全新的: 流表里没有我们的任何 flow ID.
+    // 本地留着旧映射只会把回程指向已废弃的流 — 清了更诚实.
     game_flows.clear();
     game_src_to_id.clear();
     std::printf(
