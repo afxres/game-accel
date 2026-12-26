@@ -1,3 +1,4 @@
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -151,5 +152,54 @@ TEST_CASE("monitor: watch server pushes snapshots and cleans socket") {
   struct stat st {};
   CHECK(::stat(path.c_str(), &st) != 0);
   CHECK(errno == ENOENT);
+  CHECK(::rmdir(dir) == 0);
+}
+
+TEST_CASE("monitor: hub clamps workers and watch server validates path") {
+  MonitorHub zero(Role::kServer, 0, nullptr);
+  CHECK(zero.snapshot().header.workers == 1);
+  CHECK(zero.snapshot().slots.size() == 1);
+  MonitorHub huge(Role::kServer, 1000, "x");
+  CHECK(huge.snapshot().header.workers == ga::monitor::kMaxWorkers);
+  CHECK(huge.snapshot().slots.size() == ga::monitor::kMaxWorkers);
+
+  WatchServer server;
+  std::string err;
+  CHECK_FALSE(server.start(nullptr, "/tmp/x.sock", &err));
+  CHECK(err == "monitor hub is null");
+
+  err.clear();
+  CHECK_FALSE(server.start(&zero, "", &err));
+  CHECK(err.find("socket path") != std::string::npos);
+
+  const std::string too_long(120, 'x');
+  err.clear();
+  CHECK_FALSE(server.start(&zero, too_long, &err));
+  CHECK(err.find("socket path") != std::string::npos);
+
+  const std::string missing_dir =
+      "/tmp/ga-hub-missing-" + std::to_string(::getpid()) + "/monitor.sock";
+  err.clear();
+  CHECK_FALSE(server.start(&zero, missing_dir, &err));
+  CHECK(err.find("bind") != std::string::npos);
+
+  // 已存在的同名文件/旧 socket 被清掉后重新监听.
+  char dir[] = "/tmp/ga-hub-XXXXXX";
+  REQUIRE(::mkdtemp(dir) != nullptr);
+  const std::string path = std::string(dir) + "/monitor.sock";
+  const int stale = ::open(path.c_str(), O_CREAT | O_WRONLY, 0600);
+  REQUIRE(stale >= 0);
+  ::close(stale);
+  err.clear();
+  REQUIRE(server.start(&zero, path, &err));
+  const int fd = connect_test_unix(path);
+  REQUIRE(fd >= 0);
+  std::vector<std::uint8_t> wire;
+  REQUIRE(recv_frame(fd, &wire));
+  Snapshot s;
+  REQUIRE(ga::monitor::decode_snapshot(wire, &s, &err));
+  CHECK(s.header.workers == 1);
+  ::close(fd);
+  server.stop();
   CHECK(::rmdir(dir) == 0);
 }
