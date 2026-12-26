@@ -111,7 +111,7 @@ class LinkBudget {
   std::int64_t next_deadline_ns() const;
 
  private:
-  void reset_state(std::int64_t now_ns, bool keep_rate);
+  void reset_state(std::int64_t now_ns);
 
   LinkBudgetConfig cfg_{};
   RateProbe probe_;

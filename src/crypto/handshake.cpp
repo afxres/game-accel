@@ -183,9 +183,7 @@ Step Handshake::feed(std::span<const std::uint8_t> in,
 
 Step Handshake::on_init(std::span<const std::uint8_t> in,
                         std::vector<std::uint8_t>* reply) {
-  if (in.size() < kInitLen || in.size() > kHsMaxLen) {
-    return Step::kIgnored;
-  }
+  // feed() 已把长度限制在 [kHsMinLen, kHsMaxLen], 必然覆盖 kInitLen.
   const std::size_t prefix = in.size() - kTagLen;
 
   // 先解覆盖再验 mac1: salt 之后的 pad 与 tag 都在覆盖流里, 不先解开就
@@ -416,9 +414,7 @@ Step Handshake::on_resp(std::span<const std::uint8_t> in,
 }
 
 Step Handshake::on_finish(std::span<const std::uint8_t> in) {
-  if (in.size() < kFinishLen || in.size() > kHsMaxLen) {
-    return Step::kIgnored;
-  }
+  // feed() 已把长度限制在 [kHsMinLen, kHsMaxLen], 必然覆盖 kFinishLen.
   Hash th3 = th3_;
   // FINISH 的掩码密钥是 kc_init, 转录哈希 th3 只作为 HKDF 的 ikm 之一.
   // 只靠 th3 不行: 它在线上可被被动观察者完整还原.

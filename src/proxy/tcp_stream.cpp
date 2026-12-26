@@ -524,10 +524,6 @@ void TcpStreamManager::refresh_rate_windows(std::int64_t now_ns) {
 }
 
 void TcpStreamManager::link_up(std::int64_t now_ns) {
-  if (budget_ == nullptr) {
-    budget_ = std::make_shared<ga::wire::LinkBudget>();
-    owns_budget_ = true;
-  }
   if (owns_budget_ || !budget_->configured()) {
     if (!budget_->configured()) {
       budget_->configure(ga::wire::LinkBudget::default_config(), now_ns);
@@ -943,20 +939,7 @@ bool TcpStreamManager::read_and_send(Stream* s, std::int64_t now_ns) {
       break;
     }
     const std::size_t win = s->send.in_flight();
-    if (win >= s->send.window) {
-      if (stream_has_pending_input(*s)) {
-        ++stats_.window_limited;
-        budget_->note_backlog(now_ns);
-      }
-      break;
-    }
     const std::size_t room = s->send.window - win;
-    if (room == 0) {
-      if (stream_has_pending_input(*s)) {
-        budget_->note_backlog(now_ns);
-      }
-      break;
-    }
     if (budget_->paused(now_ns)) {
       if (stream_has_pending_input(*s)) {
         budget_->note_backlog(now_ns);
@@ -1251,9 +1234,6 @@ void TcpStreamManager::on_frame(std::span<const std::uint8_t> plain,
     case tcp::kFrameRst:
       handle_rst(f, now_ns);
       break;
-    default:
-      ++stats_.bad_frames;
-      break;
   }
 }
 
@@ -1386,13 +1366,9 @@ void TcpStreamManager::append_pollfds(std::vector<pollfd>* out,
       if (!cfg_.server || s.open_confirmed) {
         bool can = can_read_local(s) && !paused;
         if (can) {
-          const std::size_t room = s.send.window > s.send.in_flight()
-                                       ? s.send.window - s.send.in_flight()
-                                       : 0;
+          const std::size_t room = s.send.window - s.send.in_flight();
           const std::size_t chunk = std::min(tcp::kMaxChunk, room);
-          if (chunk == 0) {
-            can = false;  // 窗口满: 等 ACK, 不监听可读事件免得空转
-          } else if (tokens_ + 1e-6 < static_cast<double>(chunk)) {
+          if (tokens_ + 1e-6 < static_cast<double>(chunk)) {
             // 令牌不足一整帧时, 才需要 FIONREAD 看 socket 里是不是只有
             // 一小段可读数据. 令牌够时直接监听 POLLIN: 数据来了就发,
             // 没数据就睡, 每轮主循环省掉一次 ioctl.

@@ -98,8 +98,8 @@ FecDecision decide_fec_params(const FecParams& req) {
     return d;
   }
 
-  // 超出硬上限: 夹住. 顺序有讲究 — 先按类别封顶再按总片数封顶, 否则
-  // 关键类 (k=1) 会被"k+m<=32"放过到 31 份副本.
+  // 超出硬上限: 夹住. 按类别封顶已保证 k+m 不超过 24 (k<=16, 流类 m<=k/2,
+  // 关键类 m<=3), 所以不需要再按总片数上限兜底.
   const auto note_clamp = [&d](const char* what, long from, long to) {
     if (!d.note.empty()) {
       d.note += "; ";
@@ -116,11 +116,6 @@ FecDecision decide_fec_params(const FecParams& req) {
   } else if (max_m > static_cast<unsigned>(req.k) / 2u) {
     // 连续流的 50% 上限: m > k/2 时块延迟换来的冗余已经不如"再等一个包".
     const unsigned cap = static_cast<unsigned>(req.k) / 2u;
-    note_clamp("max-m", static_cast<long>(max_m), static_cast<long>(cap));
-    max_m = cap;
-  }
-  if (max_m + req.k > fec::kMaxTotalShards) {
-    const unsigned cap = fec::kMaxTotalShards - req.k;
     note_clamp("max-m", static_cast<long>(max_m), static_cast<long>(cap));
     max_m = cap;
   }

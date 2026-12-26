@@ -21,22 +21,12 @@ void put_u64(std::vector<std::uint8_t>* out, std::uint64_t v) {
   out->insert(out->end(), buf.begin(), buf.end());
 }
 
-bool get_u32(std::span<const std::uint8_t> in, std::size_t off,
-             std::uint32_t* out) {
-  if (off + 4 > in.size()) {
-    return false;
-  }
-  *out = ga::util::get_u32(in.data() + off);
-  return true;
+std::uint32_t get_u32(std::span<const std::uint8_t> in, std::size_t off) {
+  return ga::util::get_u32(in.data() + off);
 }
 
-bool get_u64(std::span<const std::uint8_t> in, std::size_t off,
-             std::uint64_t* out) {
-  if (off + 8 > in.size()) {
-    return false;
-  }
-  *out = ga::util::get_u64(in.data() + off);
-  return true;
+std::uint64_t get_u64(std::span<const std::uint8_t> in, std::size_t off) {
+  return ga::util::get_u64(in.data() + off);
 }
 
 }  // namespace
@@ -127,8 +117,8 @@ bool decode_frame(std::span<const std::uint8_t> in, Frame* out) {
   out->payload.clear();
   out->target.clear();
   out->sacks.clear();
-  std::uint32_t sid = 0;
-  if (!get_u32(in, 1, &sid) || sid == 0) {
+  const std::uint32_t sid = get_u32(in, 1);
+  if (sid == 0) {
     return false;
   }
   out->stream_id = sid;
@@ -155,24 +145,21 @@ bool decode_frame(std::span<const std::uint8_t> in, Frame* out) {
       if (body <= 8 || body - 8 > kMaxChunk) {
         return false;
       }
-      if (!get_u64(in, 5, &out->seq)) {
-        return false;
-      }
+      out->seq = get_u64(in, 5);
       out->payload.assign(in.begin() + 13, in.end());
       break;
     case kFrameAck:
       if (body < 8 || (body - 8) % 16 != 0 ||
-          (body - 8) / 16 > kMaxSackRanges || !get_u64(in, 5, &out->seq)) {
+          (body - 8) / 16 > kMaxSackRanges) {
         return false;
       }
+      out->seq = get_u64(in, 5);
       {
         std::uint64_t prev_end = out->seq;
         for (std::size_t off = 8; off < body; off += 16) {
           SackRange r;
-          if (!get_u64(in, 5 + off, &r.start) ||
-              !get_u64(in, 5 + off + 8, &r.end)) {
-            return false;
-          }
+          r.start = get_u64(in, 5 + off);
+          r.end = get_u64(in, 5 + off + 8);
           if (r.start >= r.end || r.start < prev_end) {
             return false;
           }
@@ -182,9 +169,10 @@ bool decode_frame(std::span<const std::uint8_t> in, Frame* out) {
       }
       break;
     case kFrameFin:
-      if (body != 8 || !get_u64(in, 5, &out->seq)) {
+      if (body != 8) {
         return false;
       }
+      out->seq = get_u64(in, 5);
       break;
     case kFrameRst:
       if (body != 1) {

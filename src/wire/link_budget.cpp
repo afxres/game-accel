@@ -53,15 +53,11 @@ void LinkBudget::configure(const LinkBudgetConfig& cfg, std::int64_t now_ns) {
   next_tick_ns_ = now_ns;
   loss_ = -1.0;
   probe_.configure(cfg_.probe, now_ns);
-  reset_state(now_ns, false);
+  reset_state(now_ns);
 }
 
-void LinkBudget::reset_state(std::int64_t now_ns, bool keep_rate) {
-  if (!keep_rate) {
-    probe_.configure(cfg_.probe, now_ns);
-  } else {
-    probe_.reset_transient(now_ns);
-  }
+void LinkBudget::reset_state(std::int64_t now_ns) {
+  probe_.configure(cfg_.probe, now_ns);
   last_backlog_ns_ = 0;
   udp_tx_pending_bytes_ = 0.0;
   udp_recent_bps_ = 0.0;
@@ -91,7 +87,7 @@ void LinkBudget::begin_session(const std::string& peer_key,
     next_tick_ns_ = now_ns;
   } else {
     peer_key_ = peer_key;
-    reset_state(now_ns, false);
+    reset_state(now_ns);
   }
   last_seen_ns_ = now_ns;
 }

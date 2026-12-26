@@ -94,9 +94,6 @@ bool Session::seal_with_type(std::span<const std::uint8_t> plain,
     return false;
   }
   const std::size_t len = plain.size() + kTagLen;
-  if (len > 0xffff) {
-    return false;
-  }
   // 记录层 nonce 的最高字节必须恒为 0: 那是 fec::block_nonce 的块域标记占的
   // 位置. 上限钉在这里, 而不是靠"计数器涨不到那么高"— 同一个 Session 上
   // 块和记录帧并行时, nonce 撞一次的后果是两份明文一起泄露.

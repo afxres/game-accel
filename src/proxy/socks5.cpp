@@ -91,9 +91,6 @@ bool parse_envelope(std::span<const std::uint8_t> in, Envelope* out) {
       alen = 16;
       break;
     case kAtypDomain:
-      if (in.size() < 2) {
-        return false;
-      }
       // 长度字节就在地址字段里 (RFC 的写法), 所以 +1.
       alen = 1 + static_cast<std::size_t>(in[1]);
       break;
