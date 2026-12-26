@@ -1369,3 +1369,298 @@ TEST_CASE("TcpStreamManager: 服务端目标解析回调成功与失败") {
   ::close(tfd);
   ::close(lfd);
 }
+
+TEST_CASE("TcpStreamManager: 配置归一化与未 link_up 时的安全默认值") {
+  auto sender = [](std::span<const std::uint8_t>) { return true; };
+  TcpStreamManager::Config cfg;
+  cfg.max_streams = 0;  // -> 1
+  cfg.min_window_bytes = 0;  // -> 16 KiB
+  cfg.max_window_bytes = 0;  // 小于下限: 抬到下限
+  cfg.max_total_window_bytes = 0;
+  cfg.window_rtt_factor = 0.0;  // -> 2.0
+  cfg.window_update_period_ns = 0;
+  cfg.token_burst_ms = 0.0;
+  cfg.min_token_burst_bytes = 0;
+  cfg.max_token_burst_bytes = 0;
+  cfg.max_read_bytes_per_poll = 0;
+  TcpStreamManager mgr(cfg, sender);
+
+  // 尚未 link_up: 预算未配置, 速率与统计查询返回 0, 主循环接口安全.
+  CHECK(mgr.effective_rate_bps() == 0.0);
+  CHECK(mgr.probed_rate_bps() == 0.0);
+  CHECK(mgr.rate_backoffs() == 0);
+  mgr.poll(0);
+  std::vector<pollfd> pfds;
+  mgr.append_pollfds(&pfds, 0);
+  CHECK(pfds.empty());
+  mgr.append_pollfds(nullptr, 0);
+  CHECK(mgr.next_deadline_ns(0) > 0);
+
+  mgr.link_up(0);
+  CHECK(mgr.effective_rate_bps() > 0.0);
+  CHECK(mgr.current_window_bytes() >= 16 * 1024);
+  CHECK(mgr.current_window_bytes() <= ga::proxy::tcp::kMaxWindow);
+
+  // max_streams=0 被归一为 1: 第二条本地连接直接被表满拒绝.
+  int sv[2] = {-1, -1};
+  REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  mgr.on_local_connect(sv[0], socks_target(), 0);
+  CHECK(mgr.active_streams() == 1);
+  int sv2[2] = {-1, -1};
+  REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv2) == 0);
+  mgr.on_local_connect(sv2[0], socks_target(), 0);
+  CHECK(mgr.stats().rejected_full == 1);
+  std::uint8_t rep[10] = {};
+  REQUIRE(::recv(sv2[1], rep, sizeof(rep), 0) ==
+          static_cast<ssize_t>(sizeof(rep)));
+  CHECK(rep[1] == ga::proxy::kRepGeneralFailure);
+  CHECK(::recv(sv2[1], rep, 1, 0) == 0);
+  ::close(sv[1]);
+  ::close(sv2[1]);
+
+  // 超上限的 max_streams / max_window_bytes 也被夹住.
+  TcpStreamManager::Config big;
+  big.max_streams = static_cast<std::size_t>(ga::proxy::tcp::kHardMaxStreams) + 5;
+  big.max_window_bytes = ga::proxy::tcp::kMaxWindow * 2;
+  TcpStreamManager huge(big, sender);
+  huge.link_up(0);
+  CHECK(huge.current_window_bytes() <= ga::proxy::tcp::kMaxWindow);
+}
+
+TEST_CASE("TcpStreamManager: 服务端 socket/connect 失败与墓碑回收") {
+  TcpStreamManager::Config cfg;
+  cfg.server = true;
+  cfg.max_streams = 4;
+  std::vector<std::vector<std::uint8_t>> sent;
+  auto sender = [&](std::span<const std::uint8_t> frame) {
+    sent.emplace_back(frame.begin(), frame.end());
+    return true;
+  };
+
+  // 解析回调给出不支持的地址族: socket() 直接失败, 记 OPEN_ERR 墓碑.
+  TcpStreamManager bad_family(
+      cfg, sender,
+      [](std::span<const std::uint8_t>, std::int64_t, sockaddr_storage* out) {
+        out->ss_family = 99;
+        return true;
+      });
+  bad_family.link_up(0);
+  ga::proxy::tcp::Frame open;
+  open.type = ga::proxy::tcp::kFrameOpen;
+  open.stream_id = 11;
+  open.target = socks_target();
+  bad_family.on_frame(encode_or_fail(open), 0);
+  CHECK(bad_family.stats().open_fail == 1);
+  CHECK(bad_family.stats().connect_fail == 1);
+  CHECK(bad_family.active_streams() == 0);
+  ga::proxy::tcp::Frame err;
+  REQUIRE(ga::proxy::tcp::decode_frame(sent.back(), &err));
+  CHECK(err.type == ga::proxy::tcp::kFrameOpenErr);
+  CHECK(err.stream_id == 11);
+  CHECK(err.rep == ga::proxy::kRepGeneralFailure);
+
+  // 墓碑保留期间重复 OPEN 复用错误码; 过期后被删掉, 同 id 重新尝试.
+  open.stream_id = 12;
+  bad_family.on_frame(encode_or_fail(open), 1 * kMs);
+  CHECK(bad_family.stats().open_fail == 2);
+  CHECK(bad_family.stats().duplicate_open == 0);
+  const std::uint64_t before = bad_family.stats().open_fail;
+  bad_family.poll(ga::proxy::tcp::kTombstoneNs + 2 * kMs);
+  bad_family.on_frame(encode_or_fail(open), ga::proxy::tcp::kTombstoneNs + 3 * kMs);
+  CHECK(bad_family.stats().open_fail == before + 1);
+  CHECK(bad_family.stats().duplicate_open == 0);
+
+  // 合法 IPv4 广播地址: connect() 立即失败, 不走 EINPROGRESS.
+  sockaddr_storage bcast{};
+  auto* b4 = reinterpret_cast<sockaddr_in*>(&bcast);
+  b4->sin_family = AF_INET;
+  b4->sin_port = htons(80);
+  b4->sin_addr.s_addr = htonl(INADDR_BROADCAST);
+  std::vector<std::vector<std::uint8_t>> sent2;
+  auto sender2 = [&](std::span<const std::uint8_t> frame) {
+    sent2.emplace_back(frame.begin(), frame.end());
+    return true;
+  };
+  TcpStreamManager bcast_mgr(
+      cfg, sender2,
+      [&](std::span<const std::uint8_t>, std::int64_t,
+          sockaddr_storage* out) {
+        *out = bcast;
+        return true;
+      });
+  bcast_mgr.link_up(0);
+  open.stream_id = 21;
+  bcast_mgr.on_frame(encode_or_fail(open), 0);
+  CHECK(bcast_mgr.stats().open_fail == 1);
+  CHECK(bcast_mgr.stats().connect_fail == 1);
+  CHECK(bcast_mgr.active_streams() == 0);
+  REQUIRE(ga::proxy::tcp::decode_frame(sent2.back(), &err));
+  CHECK(err.type == ga::proxy::tcp::kFrameOpenErr);
+  CHECK(err.stream_id == 21);
+  CHECK((err.rep == ga::proxy::kRepNetworkUnreachable ||
+         err.rep == ga::proxy::kRepGeneralFailure));
+
+  // 断链时清掉墓碑流 (close_fd 分支), 重新 link_up 后同 id 不命中旧墓碑.
+  bcast_mgr.link_down(1 * kMs);
+  CHECK(bcast_mgr.stats().link_down_closed == 0);
+  bcast_mgr.set_sender(sender2);
+  bcast_mgr.link_up(2 * kMs);
+  const std::uint64_t failed_before = bcast_mgr.stats().open_fail;
+  bcast_mgr.on_frame(encode_or_fail(open), 3 * kMs);
+  CHECK(bcast_mgr.stats().open_fail == failed_before + 1);
+  CHECK(bcast_mgr.stats().duplicate_open == 0);
+}
+
+TEST_CASE("TcpStreamManager: 服务端 kConnecting 期间的坏帧与就绪转换") {
+  std::uint16_t port = 0;
+  const int lfd = make_tcp_listener(&port);
+  REQUIRE(lfd >= 0);
+  std::vector<std::vector<std::uint8_t>> sent;
+  auto sender = [&](std::span<const std::uint8_t> frame) {
+    sent.emplace_back(frame.begin(), frame.end());
+    return true;
+  };
+  TcpStreamManager::Config cfg;
+  cfg.server = true;
+  cfg.connect_timeout_ns = 10 * kMs;
+  TcpStreamManager mgr(
+      cfg, sender,
+      [&](std::span<const std::uint8_t>, std::int64_t,
+          sockaddr_storage* out) {
+        *out = ga::test::loopback_addr(port);
+        return true;
+      });
+  mgr.link_up(0);
+  ga::proxy::tcp::Frame open;
+  open.type = ga::proxy::tcp::kFrameOpen;
+  open.stream_id = 5;
+  open.target = ipv4_target(port);
+  mgr.on_frame(encode_or_fail(open), 0);
+  // 非阻塞 connect 刚发起: 仍在 kConnecting, 死线给 connect_timeout.
+  REQUIRE(mgr.stats().open_ok == 0);
+  CHECK(mgr.next_deadline_ns(0) == 10 * kMs);
+  std::vector<pollfd> pfds;
+  mgr.append_pollfds(&pfds, 0);
+  REQUIRE(pfds.size() == 1);
+  CHECK((pfds[0].events & POLLOUT) != 0);
+
+  // 服务端流还没对本端确认: 收到 OPEN_OK / OPEN_ERR 都按坏帧计, 不改变状态.
+  ga::proxy::tcp::Frame ok;
+  ok.type = ga::proxy::tcp::kFrameOpenOk;
+  ok.stream_id = 5;
+  mgr.on_frame(encode_or_fail(ok), 1 * kMs);
+  CHECK(mgr.stats().bad_frames == 1);
+  ga::proxy::tcp::Frame err;
+  err.type = ga::proxy::tcp::kFrameOpenErr;
+  err.stream_id = 5;
+  err.rep = ga::proxy::kRepConnectionRefused;
+  mgr.on_frame(encode_or_fail(err), 1 * kMs);
+  CHECK(mgr.stats().bad_frames == 2);
+
+  // 推进一轮: 本端 connect 完成, 进入 kOpen 并发 OPEN_OK.
+  mgr.poll(2 * kMs);
+  CHECK(mgr.stats().open_ok == 1);
+  ga::proxy::tcp::Frame out;
+  REQUIRE(ga::proxy::tcp::decode_frame(sent.back(), &out));
+  CHECK(out.type == ga::proxy::tcp::kFrameOpenOk);
+  CHECK(out.stream_id == 5);
+  // 已建立的流再收到 OPEN_OK 仍是坏帧.
+  mgr.on_frame(encode_or_fail(ok), 3 * kMs);
+  CHECK(mgr.stats().bad_frames == 3);
+  mgr.link_down(4 * kMs);
+  ::close(lfd);
+}
+
+TEST_CASE("TcpStreamManager: 回复失败与本地刷写失败都计入 fd_errors") {
+  std::vector<std::vector<std::uint8_t>> sent;
+  auto sender = [&](std::span<const std::uint8_t> frame) {
+    sent.emplace_back(frame.begin(), frame.end());
+    return true;
+  };
+  TcpStreamManager::Config cfg;
+  TcpStreamManager mgr(cfg, sender);
+  mgr.link_up(0);
+
+  // 本地应用在 OPEN_OK 到达前已关闭: SOCKS 应答写失败, 流被回收.
+  int sv[2] = {-1, -1};
+  REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  mgr.on_local_connect(sv[0], socks_target(), 0);
+  ::close(sv[1]);
+  ga::proxy::tcp::Frame ok;
+  ok.type = ga::proxy::tcp::kFrameOpenOk;
+  ok.stream_id = 1;
+  mgr.on_frame(encode_or_fail(ok), 1 * kMs);
+  CHECK(mgr.stats().fd_errors == 1);
+  CHECK(mgr.stats().open_ok == 0);
+  CHECK(mgr.active_streams() == 0);
+
+  // 已建立流在刷写到本地 socket 时出错: 计 fd_errors, 发 RST 并清流.
+  int sv2[2] = {-1, -1};
+  REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv2) == 0);
+  open_stream_ok(&mgr, sv2, 2, 2 * kMs);
+  ::close(sv2[1]);
+  sent.clear();
+  ga::proxy::tcp::Frame data;
+  data.type = ga::proxy::tcp::kFrameData;
+  data.stream_id = 2;
+  data.seq = 0;
+  data.payload = {1, 2, 3};
+  mgr.on_frame(encode_or_fail(data), 3 * kMs);
+  CHECK(mgr.stats().fd_errors == 2);
+  CHECK(mgr.stats().rx_data_bytes == 3);
+  CHECK(mgr.stats().reset_sent == 1);
+  CHECK(mgr.active_streams() == 0);
+  REQUIRE(!sent.empty());
+  ga::proxy::tcp::Frame rst;
+  REQUIRE(ga::proxy::tcp::decode_frame(sent.back(), &rst));
+  CHECK(rst.type == ga::proxy::tcp::kFrameRst);
+  CHECK(rst.stream_id == 2);
+}
+
+TEST_CASE("TcpStreamManager: 延迟 ACK 批量阈值、死线与非法的 FIN") {
+  std::vector<std::vector<std::uint8_t>> sent;
+  auto sender = [&](std::span<const std::uint8_t> frame) {
+    sent.emplace_back(frame.begin(), frame.end());
+    return true;
+  };
+  TcpStreamManager mgr(TcpStreamManager::Config{}, sender);
+  mgr.link_up(0);
+  int sv[2] = {-1, -1};
+  REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  open_stream_ok(&mgr, sv, 1, 0);
+  sent.clear();
+  const std::uint64_t acks_after_open = mgr.stats().acks_sent;
+
+  // 单个按序 DATA 不立刻 ACK, 5ms 延迟 ACK 死线到点才回.
+  ga::proxy::tcp::Frame data;
+  data.type = ga::proxy::tcp::kFrameData;
+  data.stream_id = 1;
+  data.seq = 0;
+  data.payload = {0x41};
+  mgr.on_frame(encode_or_fail(data), 1 * kMs);
+  CHECK(mgr.stats().acks_sent == acks_after_open);
+  CHECK(mgr.next_deadline_ns(1 * kMs) == 6 * kMs);
+  mgr.poll(6 * kMs);
+  CHECK(mgr.stats().acks_sent == acks_after_open + 1);
+
+  // 8 个按序 DATA 触发批量 ACK.
+  for (int i = 0; i < 8; ++i) {
+    ga::proxy::tcp::Frame d;
+    d.type = ga::proxy::tcp::kFrameData;
+    d.stream_id = 1;
+    d.seq = 1 + static_cast<std::uint64_t>(i);
+    d.payload = {0x42};
+    mgr.on_frame(encode_or_fail(d), (10 + i) * kMs);
+  }
+  CHECK(mgr.stats().acks_sent == acks_after_open + 2);
+
+  // 超出接收窗口的 FIN 是坏帧, 不结束流也不发 ACK.
+  ga::proxy::tcp::Frame bad_fin;
+  bad_fin.type = ga::proxy::tcp::kFrameFin;
+  bad_fin.stream_id = 1;
+  bad_fin.seq = ga::proxy::tcp::kMaxWindow * 2;
+  mgr.on_frame(encode_or_fail(bad_fin), 30 * kMs);
+  CHECK(mgr.stats().bad_frames == 1);
+  CHECK(mgr.active_streams() == 1);
+  ::close(sv[1]);
+}

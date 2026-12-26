@@ -181,3 +181,27 @@ TEST_CASE("RateProbe: 空载 RTT 越线不暂停也不阻塞抬速") {
   p.on_feedback(250 * kMs, true, true, false, 0.0, 0, 0);
   CHECK(p.rate_bps() > 4'000'000.0);
 }
+
+TEST_CASE("RateProbe: 未配置调用安全且抬速被上限夹住") {
+  RateProbe p;
+  p.note_congestion(100);
+  p.on_rtt_sample(10, 20, true);
+  p.on_feedback(30, true, true, true, 1000.0, 0, 0);
+  CHECK(p.rate_bps() == 0.0);
+  CHECK_FALSE(p.congested(30));
+  CHECK_FALSE(p.paused(30));
+  CHECK(p.rtt_threshold_ns() == 0);
+
+  RateProbeConfig c;
+  c.initial_bps = 1'000'000.0;
+  c.min_bps = 100'000.0;
+  c.max_bps = 1'100'000.0;
+  RateProbe q;
+  q.configure(c, 0);
+  CHECK(q.rate_bps() == doctest::Approx(1'000'000.0));
+  q.on_rtt_sample(10 * kMs, 0, true);
+  q.on_feedback(200 * kMs, true, true, false, 0.0, 0, 0);
+  CHECK(q.rate_bps() == doctest::Approx(1'100'000.0));  // 抬速被上限夹住
+  q.note_congestion(300 * kMs);
+  CHECK(q.rate_bps() < 1'100'000.0);
+}

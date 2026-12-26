@@ -1,4 +1,5 @@
 #include <cstdint>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -263,4 +264,57 @@ TEST_CASE("SendPacer 有 stream 在跑时 RTT 越线仍会退让") {
   p.on_rtt_sample(300'000'000, 300'000'000);
   CHECK(p.congested(300'000'000));
   CHECK(p.stats().rate_bps < 4'000'000.0);
+}
+
+TEST_CASE("SendPacer 未启用与空帧/零批量入队保护") {
+  SendPacer p;
+  p.enqueue(frame(10, 0x11, SendClass::kStream), 0);
+  std::vector<OutFrame> batch;
+  batch.push_back(frame(1, 0x22, SendClass::kStream));
+  p.enqueue_stream_batch(std::move(batch), 0);
+  std::vector<std::vector<std::uint8_t>> out;
+  p.poll(0, &out);
+  p.on_feedback(false, 0.0, 0);
+  p.on_rtt_sample(10, 0);
+  CHECK(p.idle());
+  CHECK(p.queue_bytes() == 0);
+  CHECK(p.next_deadline_ns(0) == std::numeric_limits<std::int64_t>::max());
+  p.flush(&out);
+  p.flush(nullptr);
+
+  // 已启用: 空帧, 空批量, 全零长度批量都被拒, poll(nullptr) 安全, 非正 RTT 忽略.
+  SendPacer q;
+  q.configure(cfg_for(8'000'000.0), 0);
+  q.enqueue(OutFrame{}, 0);
+  q.enqueue(OutFrame{}, 1);
+  CHECK(q.idle());
+  q.enqueue_stream_batch({}, 0);
+  std::vector<OutFrame> zero_batch;
+  OutFrame zero;
+  zero.cls = SendClass::kStream;
+  zero_batch.push_back(std::move(zero));
+  q.enqueue_stream_batch(std::move(zero_batch), 0);
+  CHECK(q.idle());
+  q.enqueue(frame(10, 0x33, SendClass::kStream), 0);
+  CHECK(q.queue_bytes() == 10);
+  q.poll(0, nullptr);
+  q.on_rtt_sample(0, 0);
+  q.on_rtt_sample(-1, 0);
+  out.clear();
+  q.flush(&out);
+  CHECK(out.size() == 1);
+
+  // critical 队列非空时死线就是当前时刻.
+  SendPacer r;
+  r.configure(cfg_for(8'000'000.0), 0);
+  r.enqueue(frame(100, 0xC0, SendClass::kCritical), 0);
+  CHECK(r.next_deadline_ns(123) == 123);
+
+  // stream 份额为 0 时无法算出等待时间, 返回最大死线.
+  PaceConfig c = cfg_for(8'000'000.0);
+  c.stream_share = 0.0;
+  SendPacer s;
+  s.configure(c, 0);
+  s.enqueue(frame(100, 0xD0, SendClass::kStream), 0);
+  CHECK(s.next_deadline_ns(0) == std::numeric_limits<std::int64_t>::max());
 }

@@ -692,6 +692,46 @@ TEST_CASE("tunnel cli: fec-target range and err-free overloads") {
   CHECK_FALSE(ga::cli::validate_tunnel_args(invalid));
 }
 
+TEST_CASE("tunnel cli: watch-socket 路径校验与 log-ms 范围") {
+  rejects({"--watch-socket", ""}, "--watch-socket needs a path");
+  rejects({"--watch-socket", std::string(108, 'x')},
+          "--watch-socket path must be at most 107 bytes");
+  TunnelArgs ok;
+  std::string err;
+  const std::string longest(107, 'x');
+  REQUIRE(parse({"--watch-socket", longest}, &ok, &err));
+  CHECK(ok.watch_socket == longest);
+
+  TunnelArgs a;
+  a.log_ms = 99;
+  CHECK_FALSE(ga::cli::validate_tunnel_args(a, &err));
+  CHECK(err == "--log-ms must be in 100..60000");
+  a.log_ms = 60001;
+  CHECK_FALSE(ga::cli::validate_tunnel_args(a, &err));
+  CHECK(err == "--log-ms must be in 100..60000");
+  a.log_ms = 10000;
+  CHECK(ga::cli::validate_tunnel_args(a, &err));
+
+  // socks5 与 tcp-forward 同端口且任一方是通配地址时也要报冲突.
+  auto spec = [](int port, const std::string& bind) {
+    return bind + ":" + std::to_string(port) +
+           "=203.0.113.10:" + std::to_string(port);
+  };
+  TunnelArgs wild_socks;
+  REQUIRE(parse({"--socks5", "0.0.0.0:27015", "--tcp-forward",
+                 spec(27015, "127.0.0.1")},
+                &wild_socks, &err));
+  CHECK_FALSE(ga::cli::validate_tunnel_args(wild_socks, &err));
+  CHECK(err.find("conflicts with --tcp-forward") != std::string::npos);
+
+  TunnelArgs wild_fwd;
+  REQUIRE(parse({"--socks5", "127.0.0.1:27015", "--tcp-forward",
+                 spec(27015, "0.0.0.0")},
+                &wild_fwd, &err));
+  CHECK_FALSE(ga::cli::validate_tunnel_args(wild_fwd, &err));
+  CHECK(err.find("conflicts with --tcp-forward") != std::string::npos);
+}
+
 TEST_CASE("tunnel cli: help is filtered by role") {
   const std::string srv = ga::cli::tunnel_help(ga::cli::OptScope::kServer);
   const std::string cli = ga::cli::tunnel_help(ga::cli::OptScope::kClient);

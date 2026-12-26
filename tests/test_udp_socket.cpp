@@ -1,9 +1,11 @@
+#include <fcntl.h>
 #include <sys/socket.h>
 
 #include <array>
 #include <cerrno>
 #include <cstdint>
 #include <string>
+#include <utility>
 
 #include "doctest.h"
 #include "net/udp_socket.h"
@@ -129,5 +131,40 @@ TEST_SUITE("udp_socket") {
     CHECK_FALSE(ga::net::resolve_peer("", 80, &ss));
     // 不存在的名字 (RFC 2606 保留 TLD), 解析失败必须返回 false.
     CHECK_FALSE(ga::net::resolve_peer("does-not-exist.invalid:1234", 80, &ss));
+  }
+
+  TEST_CASE("default socket guards and move assignment") {
+    ga::net::UdpSocket s;
+    CHECK(s.fd() < 0);
+    CHECK(s.local_port() == 0);
+    s.set_buffers(1024, 1024);  // fd < 0: 直接返回
+
+    std::array<std::uint8_t, 4> buf{};
+    sockaddr_storage peer{};
+    CHECK(s.recv(buf, &peer, 0) == -1);
+    CHECK(errno == EBADF);
+    CHECK(s.send(buf, peer) == -1);
+    CHECK(errno == EBADF);
+
+    // 非法地址文本: bind 失败并留下 EINVAL, 不发包也不崩.
+    ga::net::UdpSocket bad;
+    CHECK_FALSE(bad.bind(0, "not-an-ip"));
+    CHECK(errno == EINVAL);
+
+    // 移动赋值先关掉目标原来的 fd, 再接管源 fd; 源对象回到无效状态.
+    Loopback a;
+    Loopback b;
+    REQUIRE(a.ready);
+    REQUIRE(b.ready);
+    const int old_fd = a.rx.fd();
+    const std::uint16_t new_port = b.rx.local_port();
+    const std::uint16_t old_port = a.rx.local_port();
+    CHECK(old_port != new_port);
+    a.rx = std::move(b.rx);
+    CHECK(::fcntl(old_fd, F_GETFD) == -1);
+    CHECK(errno == EBADF);
+    CHECK(a.rx.local_port() == new_port);
+    CHECK(b.rx.fd() < 0);
+    CHECK(b.rx.local_port() == 0);
   }
 }

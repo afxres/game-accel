@@ -626,3 +626,77 @@ TEST_CASE("socks5: 控制连接的各种畸形输入") {
     ::close(c);
   }
 }
+
+TEST_CASE("socks5: 辅助函数空输入、不支持命令与分片域名请求") {
+  // 写失败应答时 fd 无效直接返回 false; 未监听的服务器 poll 是空操作.
+  CHECK_FALSE(ga::proxy::send_socks5_reply(-1, ga::proxy::kRepGeneralFailure));
+  {
+    Socks5Server idle;
+    CHECK(idle.poll(0) == 0);
+    CHECK(idle.associations() == 0);
+  }
+
+  // 流信封外层目标地址族不受支持: 写不出去, 不产出半条信封.
+  {
+    sockaddr_storage weird{};
+    weird.ss_family = AF_UNIX;
+    std::vector<std::uint8_t> buf;
+    const std::uint8_t payload[1] = {0x42};
+    CHECK_FALSE(
+        ga::proxy::write_flow_envelope(7, weird, payload, &buf));
+  }
+
+  // 不存在的域名解析失败返回 false (RFC 2606 保留 TLD).
+  {
+    sockaddr_storage resolved{};
+    CHECK_FALSE(
+        ga::proxy::resolve_domain("does-not-exist.invalid", 53, &resolved));
+  }
+
+  // BIND (0x02) 明确拒绝: 回 0x07 后关闭连接.
+  {
+    Socks5Server srv;
+    std::string err;
+    REQUIRE(srv.listen(0, "127.0.0.1", &err));
+    const int c = connect_loopback(srv.port());
+    REQUIRE(c >= 0);
+    REQUIRE(greet(&srv, c));
+    const std::uint8_t req[10] = {ga::proxy::kSocksVersion, 0x02, 0x00,
+                                  ga::proxy::kAtypIpv4, 0, 0, 0, 0, 0, 0};
+    REQUIRE(::send(c, req, sizeof(req), MSG_NOSIGNAL) ==
+            static_cast<ssize_t>(sizeof(req)));
+    std::vector<std::uint8_t> rep;
+    REQUIRE(pump_until_reply(&srv, c, &rep, 10));
+    CHECK(rep[1] == ga::proxy::kRepCmdNotSupported);
+    CHECK(read_eof(c));
+    ::close(c);
+  }
+
+  // 域名请求只到了 ATYP 还没到长度字节: 必须继续等, 补齐后正常授权.
+  {
+    Socks5Server srv;
+    std::string err;
+    REQUIRE(srv.listen(0, "127.0.0.1", &err));
+    srv.set_relay_endpoint(loopback_addr(40010));
+    const int c = connect_loopback(srv.port());
+    REQUIRE(c >= 0);
+    REQUIRE(greet(&srv, c));
+    const std::uint8_t head[4] = {ga::proxy::kSocksVersion,
+                                  ga::proxy::kCmdUdpAssociate, 0,
+                                  ga::proxy::kAtypDomain};
+    REQUIRE(::send(c, head, sizeof(head), MSG_NOSIGNAL) ==
+            static_cast<ssize_t>(sizeof(head)));
+    pump_only(&srv, 10);
+    pollfd p{c, POLLIN, 0};
+    CHECK(::poll(&p, 1, 0) == 0);
+    const std::uint8_t rest[7] = {4, 't', 'e', 's', 't', 0x1F, 0x90};
+    REQUIRE(::send(c, rest, sizeof(rest), MSG_NOSIGNAL) ==
+            static_cast<ssize_t>(sizeof(rest)));
+    std::vector<std::uint8_t> rep;
+    REQUIRE(pump_until_reply(&srv, c, &rep, 10));
+    CHECK(rep[1] == ga::proxy::kRepSuccess);
+    ::close(c);
+    pump_only(&srv, 20);
+    CHECK(srv.associations() == 0);
+  }
+}

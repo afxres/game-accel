@@ -214,3 +214,38 @@ TEST_CASE("LinkBudget: 同一 (now, rtt) 样本去重") {
   CHECK(b.probe_stats().backed_off == 0);
   CHECK_FALSE(b.paused(100 * kMs));
 }
+
+TEST_CASE("LinkBudget: 未配置、延迟配置与零配置默认值") {
+  LinkBudget b;
+  CHECK(b.rate_bps() == 0.0);
+  CHECK(b.tcp_budget_bps() == 0.0);
+  CHECK_FALSE(b.paused(0));
+  CHECK_FALSE(b.congested(0));
+  const LinkBudgetStats s = b.stats(0);
+  CHECK(s.rate_bps == 0.0);
+  CHECK(s.tcp_budget_bps == 0.0);
+  CHECK_FALSE(s.have_rtt);
+
+  // 未显式 configure 时 begin_session 会自动按默认探测参数配置.
+  b.begin_session("192.0.2.1", 0);
+  CHECK(b.configured());
+  CHECK(b.rate_bps() == doctest::Approx(320'000.0));
+  CHECK(b.tcp_budget_bps() > 0.0);
+
+  // 非正 RTT 样本被忽略.
+  b.on_rtt_sample(0, 1 * kMs);
+  b.on_rtt_sample(-1, 2 * kMs);
+  CHECK_FALSE(b.stats(2 * kMs).have_rtt);
+
+  // tick/backlog_hold/tau 为 0 时填回默认值, 积压探测仍能抬速.
+  LinkBudgetConfig c = LinkBudget::default_config();
+  c.tick_ns = 0;
+  c.backlog_hold_ns = 0;
+  c.udp_rate_tau_ns = 0;
+  LinkBudget z;
+  z.configure(c, 0);
+  z.note_backlog(1 * kMs);
+  z.on_rtt_sample(3 * kMs, 1 * kMs);
+  z.tick(100 * kMs);
+  CHECK(z.rate_bps() > 4'000'000.0);
+}

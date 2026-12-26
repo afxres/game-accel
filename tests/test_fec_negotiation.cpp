@@ -247,3 +247,24 @@ TEST_CASE("rekey opts: 只接受全零并拒绝非零回显") {
   CHECK(cli2.done());
   CHECK_FALSE(ga::wire::session_opts_all_zero(cli2.peer_opts()));
 }
+
+TEST_CASE("fec opts: 空输出指针与多项夹住备注拼接") {
+  // 空输出指针不写入, 也不崩.
+  ga::wire::encode_fec_params(base(), nullptr);
+  FecParams out;
+  std::array<std::uint8_t, kFecParamsLen> bytes{};
+  CHECK_FALSE(ga::wire::decode_fec_params(bytes, nullptr));
+
+  // 同时触发 max-m 与 shard-max 夹住: 两条备注用分号拼在一起.
+  FecParams p = base();
+  p.k = 6;
+  p.max_m = 9;
+  p.shard_max = 9999;
+  const auto d = ga::wire::decide_fec_params(p);
+  CHECK(d.ok);
+  CHECK(d.effective.max_m == 3);
+  CHECK(d.effective.shard_max == ga::wire::kMaxShardBody);
+  CHECK(d.note.find("max-m") != std::string::npos);
+  CHECK(d.note.find("; ") != std::string::npos);
+  CHECK(d.note.find("shard-max") != std::string::npos);
+}

@@ -316,3 +316,327 @@ TEST_CASE("tcp protocol: ACK 采样数据面 RTT, 重传过的段不采") {
   CHECK_FALSE(k.on_ack(0, 50 * kMs, std::span<const SackRange>(&r, 1)));
   CHECK(k.rtt_sample_ns == 30 * kMs);
 }
+
+TEST_CASE("tcp protocol: 编码器拒绝非法字段并清理输出") {
+  std::vector<std::uint8_t> wire(3, 0xAA);
+  Frame f;
+  f.type = kFrameOpen;
+  f.stream_id = 1;
+  CHECK_FALSE(encode_frame(f, &wire));  // 空 target
+  CHECK(wire.empty());
+  f.target.assign(kMaxTargetLen + 1, 1);
+  CHECK_FALSE(encode_frame(f, &wire));  // 超长 target
+  CHECK(wire.empty());
+
+  f = Frame{};
+  f.type = kFrameData;
+  f.stream_id = 1;
+  CHECK_FALSE(encode_frame(f, &wire));  // 空 payload
+  f.payload.assign(kMaxChunk + 1, 1);
+  CHECK_FALSE(encode_frame(f, &wire));  // 超长 payload
+  CHECK(wire.empty());
+
+  f = Frame{};
+  f.type = kFrameAck;
+  f.stream_id = 1;
+  f.sacks.resize(kMaxSackRanges + 1);
+  for (std::size_t i = 0; i < f.sacks.size(); ++i) {
+    f.sacks[i] = SackRange{i * 2, i * 2 + 1};
+  }
+  CHECK_FALSE(encode_frame(f, &wire));  // SACK 区间过多
+  f.sacks.resize(1);
+  f.sacks[0] = SackRange{0, 1};
+  CHECK_FALSE(encode_frame(f, nullptr));
+
+  f = Frame{};
+  f.type = 0x7f;
+  f.stream_id = 1;
+  CHECK_FALSE(encode_frame(f, &wire));  // 未知类型
+  CHECK(wire.empty());
+
+  std::vector<std::uint8_t> data_wire;
+  const std::uint8_t one = 1;
+  const std::span<const std::uint8_t> one_span(&one, 1);
+  const std::vector<std::uint8_t> huge(kMaxChunk + 1, 1);
+  CHECK_FALSE(encode_data_frame(0, 0, one_span, &data_wire));
+  CHECK_FALSE(encode_data_frame(1, 0, {}, &data_wire));
+  CHECK_FALSE(encode_data_frame(1, 0, huge, &data_wire));
+  CHECK_FALSE(encode_data_frame(1, 0, one_span, nullptr));
+  REQUIRE(encode_data_frame(1, 5, one_span, &data_wire));
+  Frame out;
+  REQUIRE(decode_frame(data_wire, &out));
+  CHECK(out.type == kFrameData);
+  CHECK(out.stream_id == 1);
+  CHECK(out.seq == 5);
+  CHECK(out.payload == std::vector<std::uint8_t>{1});
+}
+
+TEST_CASE("tcp protocol: 解码器拒绝长度/类型/字段非法的帧") {
+  Frame out;
+  auto make = [](std::uint8_t type, const std::vector<std::uint8_t>& body) {
+    std::vector<std::uint8_t> v{type, 0, 0, 0, 1};
+    v.insert(v.end(), body.begin(), body.end());
+    return v;
+  };
+
+  CHECK_FALSE(decode_frame(std::span<const std::uint8_t>{}, &out));
+  CHECK_FALSE(decode_frame(bytes({kFrameOpenOk, 0, 0, 0, 1}), nullptr));
+  CHECK_FALSE(decode_frame(bytes({kFrameOpenOk, 0, 0, 0, 0}), &out));
+
+  // OPEN: body 为空或超过 kMaxTargetLen 都拒绝.
+  CHECK_FALSE(decode_frame(make(kFrameOpen, {}), &out));
+  CHECK_FALSE(
+      decode_frame(make(kFrameOpen, std::vector<std::uint8_t>(kMaxTargetLen + 1,
+                                                              0x41)),
+                   &out));
+
+  // OPEN_OK 必须无 body; OPEN_ERR 必须恰好 1 字节.
+  CHECK_FALSE(decode_frame(make(kFrameOpenOk, {0}), &out));
+  CHECK_FALSE(decode_frame(make(kFrameOpenErr, {}), &out));
+  CHECK_FALSE(decode_frame(make(kFrameOpenErr, {1, 2}), &out));
+  CHECK(decode_frame(make(kFrameOpenErr, {5}), &out));
+  CHECK(out.rep == 5);
+
+  // DATA: body 必须 > 8 (含 seq) 且 payload <= kMaxChunk.
+  CHECK_FALSE(decode_frame(make(kFrameData, std::vector<std::uint8_t>(8, 0)),
+                           &out));
+  CHECK_FALSE(
+      decode_frame(make(kFrameData, std::vector<std::uint8_t>(8 + kMaxChunk + 1,
+                                                              0)),
+                   &out));
+
+  // ACK: body 至少 8 字节, 其余按 16 字节的 SACK 区间对齐且数量受限.
+  CHECK_FALSE(decode_frame(make(kFrameAck, {}), &out));
+  CHECK_FALSE(decode_frame(make(kFrameAck, std::vector<std::uint8_t>(9, 0)),
+                           &out));
+  CHECK_FALSE(
+      decode_frame(make(kFrameAck, std::vector<std::uint8_t>(
+                                       (kMaxSackRanges + 1) * 16, 0)),
+                   &out));
+  auto put64 = [](std::vector<std::uint8_t>* v, std::uint64_t x) {
+    for (int i = 7; i >= 0; --i) {
+      v->push_back(
+          static_cast<std::uint8_t>((x >> static_cast<unsigned>(i * 8)) & 0xff));
+    }
+  };
+  std::vector<std::uint8_t> ack_body;
+  put64(&ack_body, 0);  // seq
+  put64(&ack_body, 5);
+  put64(&ack_body, 5);  // start >= end
+  CHECK_FALSE(decode_frame(make(kFrameAck, ack_body), &out));
+
+  ack_body.clear();
+  put64(&ack_body, 0);
+  put64(&ack_body, 10);
+  put64(&ack_body, 20);
+  put64(&ack_body, 15);  // start < 上一区间 end (重叠)
+  put64(&ack_body, 25);
+  CHECK_FALSE(decode_frame(make(kFrameAck, ack_body), &out));
+
+  // FIN 必须恰好 8 字节; RST 必须恰好 1 字节.
+  CHECK_FALSE(decode_frame(make(kFrameFin, {}), &out));
+  CHECK_FALSE(decode_frame(make(kFrameFin, std::vector<std::uint8_t>(9, 0)),
+                           &out));
+  CHECK_FALSE(decode_frame(make(kFrameRst, {}), &out));
+  CHECK_FALSE(decode_frame(make(kFrameRst, {1, 2}), &out));
+  CHECK(decode_frame(make(kFrameRst, {0x07}), &out));
+  CHECK(out.rep == 0x07);
+
+  // 未知类型即便长度合法也拒绝.
+  CHECK_FALSE(decode_frame(make(0x7f, {0}), &out));
+}
+
+TEST_CASE("tcp protocol: 发送侧重传查询与 FIN 边界") {
+  SendState s;
+  s.queue_fin();
+  s.queue_fin();  // 重复 queue_fin 不推进 fin_seq
+  CHECK(s.fin_queued);
+  CHECK(s.fin_seq == 0);
+  CHECK(s.max_ack() == 1);
+
+  // append_retransmit_ids 空指针安全; max_count=0 时把 FIN 也带出.
+  s.append_retransmit_ids(nullptr);
+  std::vector<RetxId> ids;
+  s.append_retransmit_ids(&ids);
+  REQUIRE(ids.size() == 1);
+  CHECK(ids[0].fin);
+  CHECK(ids[0].seq == 0);
+  ids.clear();
+  s.append_retransmit_ids(&ids);  // 已入队, 不重复
+  CHECK(ids.empty());
+
+  CHECK(s.retx_needed(0, true));
+  CHECK_FALSE(s.retx_needed(1, true));
+  CHECK_FALSE(s.retx_needed(0, false));
+  s.mark_retx_sent(99, true);  // 不匹配的 FIN 序号清不掉排队标记
+  ids.clear();
+  s.append_retransmit_ids(&ids);
+  CHECK(ids.empty());
+  s.mark_retx_sent(0, true);
+  ids.clear();
+  s.append_retransmit_ids(&ids);
+  REQUIRE(ids.size() == 1);
+  CHECK_FALSE(s.discard_if_sacked(0, true));
+  CHECK(s.discard_if_sacked(123, false));  // 已不在表里
+
+  SendState d;
+  CHECK(d.queue_data(bytes({1, 2})));
+  CHECK(d.queue_data(bytes({3, 4})));
+  d.mark_data_sent(2, 50);  // 队尾快路径
+  d.mark_data_sent(0, 60);  // 非队尾: 线性回退
+  d.mark_data_sent(99, 70);  // 找不到: 无副作用
+  CHECK(d.unacked.front().sent_ns == 60);
+  CHECK(d.unacked.back().sent_ns == 50);
+  CHECK(d.find_segment(0) != nullptr);
+  CHECK(d.find_segment(1) == nullptr);
+  CHECK(d.find_segment(99) == nullptr);
+
+  // 非法 SACK 区间 (start >= end) 跳过; 合法区间照常标记.
+  const SackRange bad{5, 5};
+  const SackRange good{2, 4};
+  const SackRange sacks[2] = {bad, good};
+  CHECK_FALSE(d.on_ack(0, 80, std::span<const SackRange>(sacks, 2)));
+  CHECK_FALSE(d.unacked.front().sacked);
+  CHECK(d.unacked.back().sacked);
+  CHECK_FALSE(d.retx_needed(2, false));
+  CHECK(d.retx_needed(0, false));
+  CHECK_FALSE(d.retx_needed(10, false));
+
+  ids.clear();
+  d.append_retransmit_ids(&ids);
+  REQUIRE(ids.size() == 1);
+  CHECK(ids[0].seq == 0);
+  CHECK_FALSE(d.discard_if_sacked(0, false));  // 未 SACK: 保留
+  CHECK(d.discard_if_sacked(99, false));       // 已被累计 ACK 移除
+  // 对已 SACK 段调用 discard 会清掉重传排队标记并返回 true.
+  SendState e;
+  CHECK(e.queue_data(bytes({1, 2})));
+  const SackRange all{0, 2};
+  CHECK_FALSE(e.on_ack(0, 100, std::span<const SackRange>(&all, 1)));
+  ids.clear();
+  e.append_retransmit_ids(&ids);  // 已 SACK, 不应入选
+  CHECK(ids.empty());
+  CHECK(e.discard_if_sacked(0, false));
+  e.mark_retx_sent(0, false);
+  CHECK(e.unacked.front().retransmitted);
+  e.mark_retx_sent(99, false);  // 不存在序号: 无副作用
+
+  // 上限只取最早缺口时, FIN 不会挤进 max_count 之外.
+  SendState m;
+  CHECK(m.queue_data(bytes({1})));
+  m.queue_fin();
+  ids.clear();
+  m.append_retransmit_ids(&ids, 1);
+  REQUIRE(ids.size() == 1);
+  CHECK_FALSE(ids[0].fin);
+  ids.clear();
+  m.append_retransmit_ids(&ids, 2);
+  REQUIRE(ids.size() == 1);
+  CHECK(ids[0].fin);
+}
+
+TEST_CASE("tcp protocol: 接收侧重叠裁剪、FIN 与消费边界") {
+  RecvState r;
+  bool accepted = true;
+  CHECK_FALSE(r.on_data(0, {}, &accepted));
+  CHECK_FALSE(accepted);
+  CHECK_FALSE(r.on_data(0, std::vector<std::uint8_t>(kMaxChunk + 1, 1),
+                        &accepted));
+  CHECK(r.on_data(0, bytes({1, 2, 3, 4}), nullptr));  // accepted_new 可为空
+
+  // 完全重复与部分重叠都算合法帧, 但不接受新数据.
+  r.consume(2);  // 段 0 被切成 2..4
+  CHECK(r.rcv_nxt == 2);
+  CHECK(r.on_data(1, bytes({2, 3, 4}), &accepted));
+  CHECK_FALSE(accepted);
+  CHECK(r.head().size() == 2);
+
+  // 落在 rcv_nxt 之前且越过 rcv_nxt 的段裁掉旧字节后作为新段接收.
+  r.consume(2);
+  CHECK(r.rcv_nxt == 4);
+  CHECK(r.on_data(2, bytes({1, 2, 3, 4}), &accepted));
+  CHECK(accepted);
+  REQUIRE(r.head().size() == 2);
+  CHECK(r.head()[0] == 3);
+  CHECK(r.head()[1] == 4);
+  CHECK(r.rcv_nxt == 4);
+  r.consume(2);
+  CHECK(r.head().empty());
+
+  // 与前一段重叠 (lower_bound 指向更后面的段) 时也当重复忽略.
+  RecvState ov;
+  CHECK(ov.on_data(5, bytes({1, 2, 3, 4, 5}), &accepted));
+  CHECK(ov.on_data(20, bytes({1, 2, 3, 4, 5}), &accepted));
+  CHECK(ov.on_data(8, bytes({9}), &accepted));
+  CHECK_FALSE(accepted);
+  CHECK(ov.head().empty());
+
+  // head 只在段正好从 rcv_nxt 开始时交付; consume(0)/空/越界都不动.
+  RecvState c;
+  c.consume(0);
+  c.consume(1);
+  CHECK(c.on_data(2, bytes({1, 2}), &accepted));
+  CHECK(c.head().empty());
+  c.consume(1);  // 首段不从 rcv_nxt 开始: 不消费
+  CHECK(c.rcv_nxt == 0);
+  RecvState split;
+  CHECK(split.on_data(0, bytes({1, 2, 3, 4, 5, 6}), &accepted));
+  split.consume(2);
+  CHECK(split.rcv_nxt == 2);
+  REQUIRE(split.head().size() == 4);
+  CHECK(split.head()[0] == 3);
+  split.consume(9);  // 超过首段长度: 不消费
+  CHECK(split.rcv_nxt == 2);
+
+  // fin_at 之后越过 FIN 的 DATA 拒绝; 完全在 FIN 之前的 DATA 仍接受.
+  RecvState f;
+  CHECK(f.on_fin(3, &accepted));
+  CHECK(accepted);
+  CHECK_FALSE(f.on_data(2, bytes({3, 4}), &accepted));
+  CHECK(f.on_data(1, bytes({9, 9}), &accepted));
+  CHECK(accepted);
+  CHECK(f.on_data(0, bytes({1}), &accepted));
+  CHECK(accepted);
+  CHECK(f.head().size() == 1);
+  f.consume(1);
+  CHECK(f.head().size() == 2);  // 衔接进 1..3
+  f.consume(2);
+  CHECK(f.fin_ready());
+  f.apply_fin();
+  CHECK(f.fin_applied);
+
+  // FIN 应用后的重复 DATA: 完全在 FIN 之前算合法重复, 否则拒绝.
+  CHECK_FALSE(f.on_data(4, bytes({1}), &accepted));
+  CHECK_FALSE(f.on_data(3, bytes({1}), &accepted));
+  CHECK(f.on_data(2, bytes({3}), &accepted));
+  CHECK_FALSE(accepted);
+
+  // 已消费过的 FIN 重复到达仍返回 true, 更旧的 FIN 拒绝; 窗口外 FIN 拒绝.
+  RecvState d;
+  CHECK(d.on_data(0, bytes({1, 2}), &accepted));
+  d.consume(2);
+  CHECK(d.on_fin(1, &accepted));  // 2 正是已消费的 FIN 序号
+  CHECK_FALSE(accepted);
+  CHECK_FALSE(d.on_fin(0, &accepted));
+  CHECK_FALSE(d.on_fin(2 + kMaxWindow + 1, &accepted));
+
+  // fin_at 已存在: 相同序号重复接受 (不算新), 不同序号拒绝.
+  RecvState same;
+  CHECK(same.on_fin(5, &accepted));
+  CHECK(accepted);
+  CHECK(same.on_fin(5, &accepted));
+  CHECK_FALSE(accepted);
+  CHECK_FALSE(same.on_fin(6, &accepted));
+
+  // sack_ranges 的空指针与 max=0 保护.
+  RecvState sr;
+  CHECK(sr.on_data(3, bytes({1, 2}), &accepted));
+  std::vector<SackRange> ranges;
+  sr.sack_ranges(1, nullptr);
+  sr.sack_ranges(0, &ranges);
+  CHECK(ranges.empty());
+  sr.sack_ranges(1, &ranges);
+  REQUIRE(ranges.size() == 1);
+  CHECK(ranges[0].start == 3);
+  CHECK(ranges[0].end == 5);
+}

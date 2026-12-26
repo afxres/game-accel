@@ -1,10 +1,20 @@
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <array>
 #include <cstdint>
-#include <span>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
 #include <vector>
 
 #include "doctest.h"
 #include "fec/shard.h"
+#include "net/cable.h"
 #include "tools/cli.h"
 #include "tunnel/probe.h"
 #include "tunnel/runtime.h"
@@ -19,7 +29,9 @@ using ga::tunnel::decode_probe;
 using ga::tunnel::encode_probe;
 using ga::tunnel::fec_params_from_args;
 using ga::tunnel::foreach_frame;
+using ga::tunnel::load_psk;
 using ga::tunnel::make_tunnel_block_config;
+using ga::tunnel::peer_path_key;
 using ga::tunnel::Probe;
 
 TEST_SUITE("tunnel_runtime") {
@@ -156,5 +168,101 @@ TEST_SUITE("tunnel_runtime") {
     no_fec.shard_max = 1200;
     apply_relay_defaults(&no_fec);
     CHECK(no_fec.shard_max == 1200);
+  }
+
+  TEST_CASE("peer_path_key 只取对端 IP 文本, IPv4/IPv6 都可表示") {
+    sockaddr_storage v4{};
+    auto* in4 = reinterpret_cast<sockaddr_in*>(&v4);
+    in4->sin_family = AF_INET;
+    in4->sin_port = htons(12345);
+    in4->sin_addr.s_addr = htonl(0xc000020au);
+    CHECK(peer_path_key(v4) == "192.0.2.10");
+
+    sockaddr_storage v6{};
+    auto* in6 = reinterpret_cast<sockaddr_in6*>(&v6);
+    in6->sin6_family = AF_INET6;
+    in6->sin6_port = htons(12345);
+    REQUIRE(::inet_pton(AF_INET6, "2001:db8::1", &in6->sin6_addr) == 1);
+    CHECK(peer_path_key(v6) == "2001:db8::1");
+
+    sockaddr_storage other{};
+    other.ss_family = AF_UNIX;
+    CHECK_FALSE(peer_path_key(other).empty());
+  }
+
+  TEST_CASE("load_psk 的缺失/权限/格式错误与正常文件") {
+    ga::cli::TunnelArgs args;
+    ga::crypto::Psk psk{};
+    CHECK_FALSE(load_psk(args, &psk));
+
+    args.psk_file = "/tmp/ga-psk-nonexistent-" + std::to_string(::getpid());
+    CHECK_FALSE(load_psk(args, &psk));
+
+    char dir[] = "/tmp/ga-psk-XXXXXX";
+    REQUIRE(::mkdtemp(dir) != nullptr);
+    const std::string path = std::string(dir) + "/psk";
+    const std::string hex(64, 'a');
+    std::FILE* f = std::fopen(path.c_str(), "w");
+    REQUIRE(f != nullptr);
+    REQUIRE(std::fwrite(hex.data(), 1, hex.size(), f) == hex.size());
+    std::fclose(f);
+
+    // 组/其他用户可读的文件必须拒绝.
+    REQUIRE(::chmod(path.c_str(), 0644) == 0);
+    args.psk_file = path;
+    CHECK_FALSE(load_psk(args, &psk));
+
+    REQUIRE(::chmod(path.c_str(), 0600) == 0);
+    CHECK(load_psk(args, &psk));
+    CHECK(psk[0] == 0xaa);
+    CHECK(psk[31] == 0xaa);
+
+    // 命令行 hex 路径也按同样格式校验.
+    args.psk_file.clear();
+    args.psk_hex = "xyz";
+    CHECK_FALSE(load_psk(args, &psk));
+    args.psk_hex = hex;
+    CHECK(load_psk(args, &psk));
+    CHECK(psk[0] == 0xaa);
+    ::unlink(path.c_str());
+    ::rmdir(dir);
+  }
+
+  TEST_CASE("wait_ms_until 向上取整并夹到最大空闲等待") {
+    using ga::tunnel::earlier;
+    using ga::tunnel::wait_ms_until;
+    CHECK(wait_ms_until(ga::tunnel::kNoDeadline, 0) ==
+          ga::tunnel::kMaxIdleWaitMs);
+    CHECK(wait_ms_until(100, 100) == 0);
+    CHECK(wait_ms_until(99, 100) == 0);
+    CHECK(wait_ms_until(1, 0) == 1);
+    CHECK(wait_ms_until(1'000'000, 0) == 1);
+    CHECK(wait_ms_until(1'000'001, 0) == 2);
+    CHECK(wait_ms_until(250'000'000, 0) == 250);
+    CHECK(wait_ms_until(10'000'000'000, 0) == ga::tunnel::kMaxIdleWaitMs);
+    CHECK(earlier(5, 9) == 5);
+    CHECK(earlier(9, 5) == 5);
+    CHECK(ga::tunnel::ms_to_deadline(1.5, 100) == 1'500'100);
+    CHECK(ga::tunnel::ms_to_deadline(-1.0, 100) == -999'900);
+
+    // 空 fd 集合退化成 sleep; 死线已过也至少睡 1ms, 不空转.
+    std::vector<pollfd> none;
+    ga::tunnel::wait_events(&none, /*deadline_ns=*/0, /*now=*/100);
+    ga::tunnel::wait_events(&none, /*deadline_ns=*/101, /*now=*/100);
+  }
+
+  TEST_CASE("send_shards 超长片报错, consume_feedback 拒绝畸形帧") {
+    auto cable = ga::net::make_cable(ga::net::CableKind::kUdp);
+    REQUIRE(cable != nullptr);
+    sockaddr_storage to{};
+    to.ss_family = AF_INET;
+    std::string err;
+    const std::vector<std::uint8_t> too_big(2000, 0x5a);
+    const std::vector<std::vector<std::uint8_t>> shards{too_big};
+    ga::tunnel::send_shards(*cable, to, shards, nullptr, &err);
+    CHECK(err.find("exceeds cable payload cap") != std::string::npos);
+    CHECK(err.find("2000") != std::string::npos);
+
+    CHECK_FALSE(ga::tunnel::consume_feedback({}, nullptr, 0));
   }
 }

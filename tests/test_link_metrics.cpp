@@ -72,4 +72,32 @@ TEST_SUITE("link_metrics") {
     CHECK(d.mdev_ms(2100 * ms, &out));
     CHECK(out == doctest::Approx(10.0));
   }
+
+  TEST_CASE("RttMdev 忽略非正样本并拒绝空输出指针") {
+    RttMdev d;
+    d.configure(1000);
+    const std::int64_t ms = 1'000'000;
+    d.add(0, 0);
+    d.add(0, -5 * ms);  // 非正 RTT 不入环
+    double out = -1.0;
+    CHECK_FALSE(d.mdev_ms(0, &out));
+    CHECK_FALSE(d.mdev_ms(0, nullptr));
+    d.add(1 * ms, 5 * ms);
+    d.add(2 * ms, 7 * ms);
+    CHECK(d.mdev_ms(2 * ms, &out));
+    CHECK(out == doctest::Approx(1.0));
+    CHECK_FALSE(d.mdev_ms(2 * ms, nullptr));
+  }
+
+  TEST_CASE("probe_loss 样本不足时未知") {
+    using ga::tunnel::probe_loss;
+    CHECK_FALSE(probe_loss(0, 0).known);
+    CHECK_FALSE(probe_loss(1, 0).known);  // 最近一发还在路上, 分母为 0
+    const auto r = probe_loss(10, 8);
+    CHECK(r.known);
+    CHECK(r.value == doctest::Approx(1.0 / 9.0));  // 9 个已定论, 丢 1
+    const auto capped = probe_loss(5, 99);  // 回收数超过已定论数: 夹住
+    CHECK(capped.known);
+    CHECK(capped.value == doctest::Approx(0.0));
+  }
 }
