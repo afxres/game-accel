@@ -186,6 +186,8 @@ done
 
 if [ "$TIER" = standard ] || [ "$TIER" = full ]; then
   run_rootless regress-rekey
+  run_rootless regress-rekey-failure
+  run_rootless regress-reconnect-socks
   for script in "${ROOT_FAST_SCRIPTS[@]}"; do
     run_root "$script"
   done

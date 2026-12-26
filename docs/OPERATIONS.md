@@ -27,7 +27,7 @@ ctest --test-dir build --output-on-failure
 
 `ga watch` 的纯渲染逻辑在 `tools/watch_render.*`, `tests/test_watch_render.cpp` 直接构造
 `monitor::Snapshot` 覆盖布局与尺寸断点 (列/区块降级, 两位小数与小数点对齐, 多 worker,
-`--ascii`/`NO_COLOR`); 真实终端交互与缩放仍在 `scripts/regress-watch.sh` 的 pty 段.
+`--ascii`/`NO_COLOR`); 真实终端交互, 缩放, 自动发现, 断开重连与 build mismatch 重载仍在 `scripts/regress-watch.sh` 的 pty 段.
 
 ### 1.2 跨机构建 (钉 ABI)
 

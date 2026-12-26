@@ -339,6 +339,8 @@ ga watch --refresh-ms 1000                              # 刷新周期 100..5000
 字符与颜色: 默认用 UTF-8 制表符/块字符/Braille 点阵; `--ascii` 或 `GA_WATCH_ASCII=1` 切换 ASCII 回退;
 `NO_COLOR` 非空时关闭颜色. `--once` 和 `--once --recent-average` 仍输出无 ANSI 的纯文本快照,
 供脚本与回归使用; `--recent-average` 必须配合 `--once`.
+不传 `--socket` 时自动扫描 `/run/ga-*/monitor.sock`; `GA_WATCH_RUN_DIR` 非空时改扫该目录下的
+`ga-*/monitor.sock` (测试/开发用).
 
 监控 socket 绑定失败时进程只打一行 `[monitor] disabled: ...` 并继续跑隧道, 不拖垮数据面;
 `ga watch --once` 遇到连不上或 build id 不一致会明确报错并非 0 退出. 协议是同版本内部

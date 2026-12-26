@@ -12,7 +12,9 @@
 # with its tail cut off (the silent-truncation bug, see docs/PITFALLS.md 的
 # "超长 datagram 被静默截断"一节 — its silent form showed up at the far end
 # as an AEAD failure, with `bad 0` and nothing else);
-# 3. neither end reports an authentication failure.
+# 3. neither end reports an authentication failure;
+# 4. a domain-name envelope (ATYP=3, localhost) is resolved on the exit side,
+#    echoed and counted back on the client panel.
 #
 # `--fec` is kept on purpose so the block-mode panel (`[FEC]`) is covered too;
 # passthrough mode only prints the `[CABLE]` periodic line.
@@ -106,6 +108,10 @@ s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 # 所以它们走 k=1 关键类 (最多 4 份); 1600 超长, 必须被 trunc 挡掉.
 for ch, n in (('A', 1400), ('B', 1600), ('C', 1400), ('D', 900)):
     s.sendto(b'\x00\x00\x00' + dst + ch.encode() * n, ('127.0.0.1', relay))
+# 域名信封两条: 第一条触发出口侧解析, 第二条命中缓存; 都应原样回显.
+dom = b'\x03' + bytes([9]) + b'localhost' + struct.pack('!H', tgt)
+for ch in ('E', 'F'):
+    s.sendto(b'\x00\x00\x00' + dom + ch.encode() * 100, ('127.0.0.1', relay))
 PY
 sleep 3
 
@@ -122,11 +128,11 @@ pad=$(field "$PANEL" pad)
 printf '%s\n' "panel: ${PANEL:-<none>}"
 [ -n "$PANEL" ] && ok "client panel printed" || bad "client panel printed"
 
-[ "${up:-0}" = 3 ] &&
-  ok "three in-MTU payloads went up (up=$up)" ||
-  bad "three in-MTU payloads went up" "up=${up:-?}"
+[ "${up:-0}" = 5 ] &&
+  ok "five in-MTU payloads went up (3 IPv4 + 2 domain, up=$up)" ||
+  bad "five in-MTU payloads went up" "up=${up:-?}"
 
-[ "${down:-0}" -ge 3 ] 2>/dev/null &&
+[ "${down:-0}" -ge 5 ] 2>/dev/null &&
   ok "their echoes came back (down=$down)" ||
   bad "their echoes came back" "down=${down:-?}"
 
@@ -155,6 +161,9 @@ grep -qx 1400 "$TGT_LOG" &&
 grep -qx 900 "$TGT_LOG" &&
   ok "target saw the 900-byte payload" ||
   bad "target saw the 900-byte payload" "$(tr '\n' ' ' <"$TGT_LOG")"
+[ "$(grep -cx 100 "$TGT_LOG")" -ge 2 ] &&
+  ok "target saw both domain-envelope payloads (100 bytes each)" ||
+  bad "target saw both domain-envelope payloads" "$(tr '\n' ' ' <"$TGT_LOG")"
 grep -qx 1490 "$TGT_LOG" &&
   bad "target never saw a truncated 1490-byte payload" ||
   ok "target never saw a truncated 1490-byte payload"

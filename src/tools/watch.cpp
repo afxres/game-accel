@@ -57,7 +57,11 @@ std::string base_name(const std::string& path) {
 
 std::vector<std::string> discover_sockets() {
   std::vector<std::string> out;
-  DIR* dir = ::opendir("/run");
+  // 自动发现默认扫描 /run; 测试或开发机可用 GA_WATCH_RUN_DIR 指向别的根目录.
+  const char* env_dir = std::getenv("GA_WATCH_RUN_DIR");
+  const std::string base =
+      env_dir != nullptr && env_dir[0] != '\0' ? env_dir : "/run";
+  DIR* dir = ::opendir(base.c_str());
   if (dir == nullptr) {
     return out;
   }
@@ -66,7 +70,7 @@ std::vector<std::string> discover_sockets() {
     if (name.rfind("ga-", 0) != 0) {
       continue;
     }
-    const std::string path = "/run/" + name + "/monitor.sock";
+    const std::string path = base + "/" + name + "/monitor.sock";
     struct stat st{};
     if (::stat(path.c_str(), &st) == 0 && S_ISSOCK(st.st_mode)) {
       out.push_back(path);
