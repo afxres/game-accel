@@ -41,9 +41,10 @@ class TcpStreamManager {
     std::shared_ptr<ga::wire::LinkBudget> link_budget;
     // 动态发送窗口: 按 TCP 预算速率 * 数据面 RTT * window_rtt_factor 计算,
     // 夹在 [min_window_bytes, max_window_bytes], 会话内所有流合计不超过
-    // max_total_window_bytes (按活跃流数均分).
+    // max_total_window_bytes. 总窗口只在有未确认段或待读数据的流之间均分,
+    // 空闲长连接只保留 min_window_bytes, 不摊薄活跃流.
     std::size_t min_window_bytes = 16 * 1024;
-    std::size_t max_window_bytes = 2 * 1024 * 1024;
+    std::size_t max_window_bytes = tcp::kMaxWindow;
     std::size_t max_total_window_bytes = 8 * 1024 * 1024;
     double window_rtt_factor = 2.0;
     std::int64_t window_update_period_ns = 100'000'000;

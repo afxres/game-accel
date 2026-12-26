@@ -244,6 +244,69 @@ TEST_CASE("TcpStreamManager: 低速率与低 RTT 时窗口守住下限") {
 }
 
 
+TEST_CASE("TcpStreamManager: 空闲长连接不摊薄活跃流窗口") {
+  auto budget = std::make_shared<LinkBudget>();
+  budget->configure(LinkBudget::default_config(), 0);
+  budget->begin_session("192.0.2.10", 0);
+
+  TcpStreamManager::Config cfg;
+  cfg.link_budget = budget;
+  cfg.min_window_bytes = 16 * 1024;
+  cfg.max_window_bytes = 512 * 1024;
+  cfg.max_total_window_bytes = 512 * 1024;
+  cfg.window_rtt_factor = 100.0;  // 原始窗口远大于上限, 只看均分口径.
+
+  int peers[4] = {-1, -1, -1, -1};
+  {
+    std::vector<std::vector<std::uint8_t>> sent;
+    auto sender = [&](std::span<const std::uint8_t> frame) {
+      sent.emplace_back(frame.begin(), frame.end());
+      return true;
+    };
+    TcpStreamManager mgr(cfg, sender);
+    mgr.link_up(0);
+
+    // 开 4 条流: 3 条空闲长连接, 第 4 条随后有数据要发.
+    for (int i = 0; i < 4; ++i) {
+      int sv[2] = {-1, -1};
+      REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+      peers[i] = sv[1];
+      mgr.on_local_connect(sv[0], socks_target(), 0);
+      ga::proxy::tcp::Frame ok;
+      ok.type = ga::proxy::tcp::kFrameOpenOk;
+      ok.stream_id = static_cast<std::uint32_t>(i + 1);
+      std::vector<std::uint8_t> wire;
+      REQUIRE(ga::proxy::tcp::encode_frame(ok, &wire));
+      mgr.on_frame(wire, 0);
+      std::uint8_t rep[10] = {};
+      REQUIRE(::recv(peers[i], rep, sizeof(rep), 0) ==
+              static_cast<ssize_t>(sizeof(rep)));
+    }
+    // 3 条空闲流不占份额: 上限全给唯一活跃流.
+    mgr.poll(100 * kMs);
+    CHECK(mgr.current_window_bytes() == 512 * 1024);
+
+    const std::vector<std::uint8_t> data(100, 0x44);
+    REQUIRE(::send(peers[3], data.data(), data.size(), 0) ==
+            static_cast<ssize_t>(data.size()));
+    mgr.poll(200 * kMs);
+    CHECK(mgr.current_window_bytes() == 512 * 1024);
+    CHECK(mgr.stats().tx_data_bytes == data.size());
+
+    // 第 2 条流也有积压后, 两条活跃流平分总窗口.
+    const std::vector<std::uint8_t> more(100, 0x55);
+    REQUIRE(::send(peers[0], more.data(), more.size(), 0) ==
+            static_cast<ssize_t>(more.size()));
+    mgr.poll(300 * kMs);
+    CHECK(mgr.current_window_bytes() == 256 * 1024);
+  }
+  for (int fd : peers) {
+    if (fd >= 0) {
+      ::close(fd);
+    }
+  }
+}
+
 TEST_CASE("TcpStreamManager: static forward does not write SOCKS replies") {
   int sv[2] = {-1, -1};
   REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);

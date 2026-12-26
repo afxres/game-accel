@@ -568,7 +568,8 @@ UDP stream 实际用量)` 再按丢包样本温和折扣 (>=3% / >=8% / >=15% �
 不在 `CABLE` 行里混入估计值, 也不让 `[tcp]`/`[FEC]` 两处各自猜一份.
 
 **窗口, RTT 与重传**: TCP 每流窗口 = TCP 预算速率 x 2 x (srtt + min(4*rttvar, srtt)),
-夹在 `[16 KiB, 2 MiB]`, 会话内活跃流平分 `max_total_window_bytes` (8 MiB); 接收端按
+夹在 `[16 KiB, 4 MiB]`, 会话内总窗口 `max_total_window_bytes` (8 MiB) 只在有未确认段或
+本地还有待读数据的流之间均分, 空闲长连接只保留 16 KiB; 接收端按
 4 MiB 验收乱序段. srtt/rttvar 与 RTO 取 **ACK 实测的数据面 RTT** (从首次发出到被累计
 ACK/SACK 覆盖的时间, 重传过的段按 Karn 跳过), 不拿 PING/PONG 的低延迟样本代替 — 后者
 可能绕开数据队列, 会把窗口和 RTO 都算小. RTO = 2 x (srtt + min(4*rttvar, srtt)), 夹在
@@ -611,6 +612,13 @@ Mbps, 窗口约 0.8-1.2 MiB. `perf` 采样 (cpu-clock, 9s) 同一时刻客户端
 约 10%; 同一条路径直连内核 TCP 约 385-425 Mbps (上行) / 566-649 Mbps (下行), 差距仍来自
 单线程用户态每包 syscall/网络栈成本 (raw socket 每包一次 sendto/recvfrom + netfilter).
 因此这是一条"能用"的尽力而为通道, 不是线速替代.
+
+**空闲长连接摊薄窗口** (WSL 主机经客户端到出口节点, 路径 RTT ~134ms, 游戏平台常驻
+16-20 条空闲长连接): 旧口径按全部活流均分 8 MiB, 每流窗口只有 410-524 KiB, 单流 TCP
+下载 64 MiB 实测 3.05 MB/s, 服务端 `wlim` 每 10s 涨上千; 改为只在有未确认段或待读数据
+的流之间均分, 把单流上限放到 4 MiB 后, 256 MiB 单流下载 19.5 MB/s (约 156 Mbps, 此时
+`tcp_bud` 162 Mbps 已含 10% 丢包折扣), `win` 4.0 MiB, `wlim` 13, `thr` 55418, 两端
+CPU 约 12%.
 
 **单机 1 Gbps 探测上限的 profiling 与热路径优化** (本机 netns fakeTCP 无丢包, 单条
 双向回显流, Release 构建, 压测端发送 1 MiB 块持续 9s): 把 `--probe-max-kbps` 设到

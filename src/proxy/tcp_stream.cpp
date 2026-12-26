@@ -484,13 +484,20 @@ void TcpStreamManager::refresh_rate_windows(std::int64_t now_ns) {
   const double rtt_s =
       std::clamp(static_cast<double>(srtt + extra) / 1e9, 0.001, 1.0);
   double raw = rate * rtt_s * cfg_.window_rtt_factor;
-  std::size_t active = 0;
-  for (const auto& entry : streams_) {
-    if (entry.second.state != State::kOpenErr) {
-      ++active;
+  // 只让真正有数据要发的流平分总窗口: 有未确认段, 或本地 fd 可读但还没发出去.
+  // 游戏平台常驻十几条空闲长连接, 按全部活流均分会把 8 MiB 摊成每流几百 KiB,
+  // 高 RTT 路径上单流吞吐就被压成窗口/RTT (134ms 下只有 ~3 MB/s).
+  std::vector<Stream*> sharing;
+  for (auto& entry : streams_) {
+    Stream& s = entry.second;
+    if (s.state == State::kOpenErr) {
+      continue;
+    }
+    if (s.send.has_unacked() || stream_has_pending_input(s)) {
+      sharing.push_back(&s);
     }
   }
-  const std::size_t shares = std::max<std::size_t>(1, active);
+  const std::size_t shares = std::max<std::size_t>(1, sharing.size());
   const std::size_t per_stream_total =
       std::max(cfg_.min_window_bytes, cfg_.max_total_window_bytes / shares);
   const std::size_t cap = std::min(cfg_.max_window_bytes, per_stream_total);
@@ -505,11 +512,14 @@ void TcpStreamManager::refresh_rate_windows(std::int64_t now_ns) {
   const std::int64_t base_rto = base_rto_ns();
   for (auto& entry : streams_) {
     Stream& s = entry.second;
-    s.send.window = current_window_bytes_;
+    s.send.window = floor;
     s.send.base_rto_ns = base_rto;
     if (!s.send.has_unacked()) {
       s.send.rto_ns = base_rto;
     }
+  }
+  for (Stream* s : sharing) {
+    s->send.window = current_window_bytes_;
   }
 }
 
