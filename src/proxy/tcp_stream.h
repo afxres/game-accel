@@ -29,8 +29,8 @@ class TcpStreamManager {
   struct Config {
     bool server = false;
     std::size_t max_streams = static_cast<std::size_t>(tcp::kDefaultMaxStreams);
-    // 连续无数据超时. 0 = 关闭. 流表满时优先回收超过该阈值的连接;
-    // 无候选则拒绝新流.
+    // 连续无数据超时. 0 = 关闭. 超时流由定时扫描回收; 表满准入前也会先
+    // 清扫一遍, 仍满则拒绝新流.
     std::int64_t idle_timeout_ns = tcp::kDefaultIdleNs;
     std::int64_t open_timeout_ns = tcp::kOpenTimeoutNs;
     std::int64_t connect_timeout_ns = tcp::kConnectTimeoutNs;

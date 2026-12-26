@@ -19,8 +19,8 @@ namespace ga::tools {
 
 using ga::net::kMaxDatagram;
 
-// Phase 0 smoke test: proves the socket layer gets bytes in and out, with no
-// QUIC involvement. Deliberately loopback-only so nothing touches the wire.
+// UDP echo probe: proves the UDP socket layer gets bytes in and out.
+// Deliberately loopback-only so nothing touches the wire.
 int cmd_udp_echo(int argc, char** argv) {
   uint16_t listen_port = 0;
   std::string peer_spec;

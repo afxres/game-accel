@@ -17,9 +17,9 @@ inline constexpr std::size_t kMaxDatagram = 1500;
 // Thin wrapper over a non-blocking UDP socket.
 //
 // Deliberately owns nothing but the fd: no buffering, no protocol state.
-// The whole point of this layer is that the QUIC stack above gets bytes in
-// and bytes out, so that a second carrier (raw-socket fakeTCP) can be
-// injected later without touching the QUIC code.
+// The layer above only sees bytes in and bytes out; the raw-socket fakeTCP
+// carrier is a sibling behind the Cable interface (net/cable.h), so swapping
+// carriers does not touch the session state machine.
 class UdpSocket {
  public:
   UdpSocket() = default;
@@ -49,9 +49,8 @@ class UdpSocket {
   // Sends one datagram. Returns bytes sent or -1.
   ssize_t send(std::span<const uint8_t> data, const sockaddr_storage& peer);
 
-  // Enables kernel GRO/GSO style batching hints where available. Cheap, but
-  // only meaningful once throughput matters; kept explicit so it is not a
-  // hidden difference between test and production.
+  // Sets kernel socket receive/send buffer sizes (SO_RCVBUF / SO_SNDBUF).
+  // A non-positive value leaves that direction unchanged.
   void set_buffers(int rcvbuf_bytes, int sndbuf_bytes);
 
   int fd() const { return fd_; }

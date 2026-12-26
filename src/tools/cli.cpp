@@ -458,8 +458,8 @@ const OptDef kOptions[] = {
      [](const TunnelArgs& a) { return std::to_string(a.tcp_max_streams); },
      apply_tcp_max_streams, OptScope::kBoth},
     {"--tcp-idle-ms", "<ms>",
-     "reclaim stream after this long without data, 0 = off; when full, reclaim "
-     "over-threshold streams first",
+     "reclaim stream after this long without data, 0 = off; full table sweeps "
+     "idle streams then rejects new ones",
      [](const TunnelArgs& a) { return std::to_string(a.tcp_idle_ms); },
      apply_tcp_idle, OptScope::kBoth},
     {"--tcp-rate-kbps", "<kbps>",
