@@ -1,6 +1,6 @@
 # 运维: 构建, 测试台, 升级与回滚
 
-**安装/防火墙**在根 `README.md` (`## 部署`); 构建, 测试台, 上真机的纪律, 升级回滚与多实例在本文.
+**安装**在根 `README.md` (`## 部署`); 防火墙, 构建, 测试台, 上真机的纪律, 升级回滚与多实例在本文.
 机器名与地址一律用代号 (定义见 `AGENTS.md` 的"脱敏"一节), 真实主机名与 IP 不入库; **不留两端现状快照**,
 端口, 路径, 版本以现场配置为准.
 出问题时先看 `PITFALLS.md`, 那里按症状索引.
@@ -35,7 +35,7 @@ ctest --test-dir build --output-on-failure
 直接拿开发机编的二进制能跑是"恰好没用到新符号", 不是保证; 就地编译慢且环境不可控. 所以用容器钉 ABI:
 
 ```bash
-scripts/build-trixie.sh       # podman + debian:trixie, 产物 build-trixie/ga (容器内跑过 selftest)
+scripts/build-trixie.sh  # podman + debian:trixie, 产物 build-trixie/ga (容器内跑过 selftest)
 # 部署: 两端用同一个二进制
 scp build-trixie/ga node-b:/tmp/ga
 ssh node-b 'sudo install -m755 /tmp/ga /opt/ga/bin/ga'
@@ -65,12 +65,12 @@ userspace 看到段之前就已经发出去了. `scripts/netns-lab.sh` 用两个
 分到各自的内核里, 形态与真实部署 (客户端机器 ↔ VPS) 一致, 并且**完全不碰宿主网络**.
 
 ```bash
-sudo scripts/netns-lab.sh up                 # ga-srv 10.99.0.1 / ga-cli 10.99.0.2
+sudo scripts/netns-lab.sh up            # ga-srv 10.99.0.1 / ga-cli 10.99.0.2
 sudo scripts/netns-lab.sh status
-sudo scripts/netns-lab.sh rstdrop both       # 在两个 ns 的 output 链丢掉 sport=4042 的 RST
+sudo scripts/netns-lab.sh rstdrop both  # 在两个 ns 的 output 链丢掉 sport=4042 的 RST
 sudo scripts/netns-lab.sh exec srv -- ./build/ga tcp-accept --port 4042
 sudo scripts/netns-lab.sh exec cli -- ./build/ga tcp-connect --peer 10.99.0.1:4042
-sudo scripts/netns-lab.sh down               # 删 ns, veth/路由/表随之消失
+sudo scripts/netns-lab.sh down          # 删 ns, veth/路由/表随之消失
 ```
 
 `rstdrop` 的作用: 内核收到一个没人监听的 SYN (或一个不属于任何 socket 的 SYN-ACK) 会回 RST,
@@ -94,17 +94,62 @@ sudo scripts/netns-lab.sh down               # 删 ns, veth/路由/表随之消�
 1. **不扫端口.** fakeTCP 只发往配置里写死的端口. 让 raw socket 向未知端口发 SYN, 在 IDS 看来就是端口扫描.
 2. **不压测.** 单条连接, 速率 ≤2 Mbps, 包率 ≤1000pps. 要测吞吐就在 loopback 上测.
 3. **防火墙规则精确到源 / 目的 / 端口.** 无差别 `-j DROP` 会把自己的 SSH 一起断掉. 抑制内核 RST 是
-   **出向**规则 (写成 INPUT 就自断隧道, 症状见 `PITFALLS.md` 的"环境陷阱"一节); 规则语法见 `README.md` 的
+   **出向**规则 (写成 INPUT 就自断隧道, 症状见 `PITFALLS.md` 的"环境陷阱"一节); 规则语法见本文的
    "防火墙"一节. 手工加的规则要配 `trap ... EXIT` 清理, 别指望下次登录还记得.
 4. **先在 loopback 跑通, 再上公网.** 任何新功能的第一轮测试都在 `127.0.0.1`.
 5. **不对第三方目标做任何测试.** 只连自己那两台机器.
 
 `iptables` / `nft` 通常在 `/usr/sbin`, 而普通用户的 PATH 不含 (这个假阴性见 `PITFALLS.md` 的"工具给出的错结论"一节).
 上真机后同一条规则**两端都要配**, 缺一边就会被自己的内核删掉半连接; 两种后端的写法见
-`README.md` 的"防火墙"一节.
+本文的"防火墙"一节.
 
 真机上还应收窄源地址 (nft 模板里加 `ip saddr <对端地址>`, iptables 规则里加 `-s <对端地址>`,
-写法见 `README.md` 的"防火墙"一节); 无差别丢 RST 会影响宿主其它 TCP 流.
+写法见本文的"防火墙"一节); 无差别丢 RST 会影响宿主其它 TCP 流.
+
+### 防火墙: nft 与 iptables 两种后端
+
+`FW_BACKEND=auto|nft|iptables|none`, 默认 `auto`: **有 nft 就用 nft, 否则用 iptables**.
+没有 `nft` 命令的机器退回 iptables. 两种后端的形态与取舍见 `docs/DESIGN.md` 的
+"部署脚本与防火墙"一节.
+
+- **nft** 走 `nftables.conf` 模板 (`__TABLE__` / `__PORT__` 由 `run.sh` 用 `sed` 注入后
+  `nft -f -`).
+- **iptables** 走独立链 (不用 `iptables-restore`, 不会清掉宿主已有规则); 只在记录型 shim
+  上验过命令序列与幂等逻辑, 真机启用前按 `docs/DESIGN.md` 的"部署脚本与防火墙"一节核对.
+- 规则本身两端一样: `-p tcp --sport <port> --tcp-flags RST RST -j DROP`, 丢的是**本机发出的**
+  RST, 不是入包.
+
+公网服务端还应给入向端口加一条初始 SYN 限速: 伪造 SYN 会占住一个 worker 直到三次握手
+超时 (程序已按源 IP 限制未认证并发槽位, 并把等最终 ACK 的超时压到 2s; 但分布式伪造源
+地址只能在包到达 worker 之前限掉). nft 示例 (端口换成实际 LISTEN):
+
+```
+table ip ga_syn_limit {
+  chain input {
+    type filter hook input priority 0; policy accept;
+    tcp dport 4042 tcp flags & (fin | syn | rst | ack) == syn limit rate 20/second burst 40 packets accept
+    tcp dport 4042 tcp flags & (fin | syn | rst | ack) == syn drop
+  }
+}
+```
+
+只丢超过速率的裸 SYN, 不碰已建立会话的数据段与 ACK; 客户端侧匹配不到入向裸 SYN,
+装上也无害. `FW_BACKEND=nft` 时可把它并进 `deploy/nftables.conf` 的同一张表.
+
+装规则失败一律显式退出, 不是继续跑: 继续跑的表现是"两边都在发包, 都没有日志, 就是不通",
+比启动失败难查一个数量级.
+
+`FW_NAME` 在 nft 下是表名, 在 iptables 下是链名, 默认服务端 `ga`, 客户端按 profile 生成
+`ga_<name>`, 同机部署不会互相覆盖. 想收窄匹配范围可在模板里加 `ip saddr <对端>` — 无差别丢 RST 会
+影响宿主其它 TCP 流的半连接清理 (见上文"在共享 IP 的 VPS 上的纪律"). 多实例的命名冲突见
+"多实例: 一台客户端挂多个服务端"一节.
+
+旧的 `NFT_ENABLE` / `NFT_TABLE` 仍被读取 (`FW_*` 未设置时回退), 所以上一版 conf 不用改
+就能跑.
+
+非 root 路径有两条: `FW_ENABLE=0` + 预先用 firewall 模板装好规则; 或
+`setcap cap_net_raw,cap_net_admin+ep /opt/ga/bin/ga`. systemd 单元用
+`AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN`, 不必以 root 跑守护进程.
 
 ## 4. 升级与回滚
 
@@ -116,8 +161,8 @@ scripts/build-trixie.sh
 scp build-trixie/ga node-b:/tmp/ga
 ssh node-b 'sudo install -m755 /tmp/ga /opt/ga/bin/ga && sudo systemctl restart ga-client@<profile>'
 # 再从 node-b 把同一个二进制送到 node-a, 装好后 restart ga-server
-sha256sum /opt/ga/bin/ga     # 两端必须一致
-/opt/ga/bin/ga version       # commit 行应是同一修订 (含未提交改动的 -dirty 后缀)
+sha256sum /opt/ga/bin/ga  # 两端必须一致
+/opt/ga/bin/ga version    # commit 行应是同一修订 (含未提交改动的 -dirty 后缀)
 ```
 
 `ga version` 会输出编译进二进制的 git 提交 hash: 提交之后线上二进制报的仍是旧提交 (工作区有改动时带 `-dirty` 后缀), 所以每次提交后要考虑重新构建并重新部署两端, 别让线上停在旧提交上.
@@ -153,14 +198,14 @@ sudo cp /opt/ga/bin/ga "/opt/ga/bin/ga.pre-$(date +%Y%m%d-%H%M)"
 ```bash
 # node-a (服务端)
 sudo systemctl status ga-server
-sudo journalctl -u ga-server -f            # 面板默认 10 秒一行 (--log-ms), 标签带 worker 号 [srvN]
-sudo systemctl restart ga-server           # 也是"清认领槽"的手段, 见 PITFALLS 的"环境陷阱"一节
+sudo journalctl -u ga-server -f                                             # 面板默认 10 秒一行 (--log-ms), 标签带 worker 号 [srvN]
+sudo systemctl restart ga-server                                            # 也是"清认领槽"的手段, 见 PITFALLS 的"环境陷阱"一节
 
 # node-b (客户端)
 sudo systemctl status ga-client@<profile>
-sudo journalctl -u ga-client@<profile> -f   # 默认 10 秒一行; 实时细节用 ga watch
-sudo ga watch                              # 本机所有实例的实时表格/趋势图 (q 退出)
-sudo ga watch --once --socket /run/ga-server/monitor.sock  # 一次实时纯文本快照
+sudo journalctl -u ga-client@<profile> -f                                   # 默认 10 秒一行; 实时细节用 ga watch
+sudo ga watch                                                               # 本机所有实例的实时表格/趋势图 (q 退出)
+sudo ga watch --once --socket /run/ga-server/monitor.sock                   # 一次实时纯文本快照
 sudo ga watch --once --recent-average --socket /run/ga-server/monitor.sock  # --log-ms 窗口平均
 ```
 
@@ -175,7 +220,7 @@ sudo ga watch --once --recent-average --socket /run/ga-server/monitor.sock  # --
 ## 6. 部署前检查
 
 1. **端口被占**: 先 `ss -lntup` 再定端口, 否则表现为"连上了但没流量" (见 `PITFALLS.md` 的"环境陷阱"一节).
-2. **RST 抑制 / PSK / 启动限流**: 按 `README.md` 的"部署"一节逐项核对.
+2. **RST 抑制 / PSK / 启动限流**: 按本文的"防火墙"一节与 `README.md` 的"部署"一节逐项核对.
 
 ## 7. 多实例: 一台客户端挂多个服务端
 
@@ -184,17 +229,17 @@ sudo ga watch --once --recent-average --socket /run/ga-server/monitor.sock  # --
 全搅在一起. 服务端不参与这件事, 仍然一台一个.
 
 ```
-/opt/ga/bin/ga                  # 共享
+/opt/ga/bin/ga                   # 共享
 /opt/ga/{run.sh,teardown.sh,lib.sh,nftables.conf}
-/opt/ga/profiles/<name>/ga.conf # 0700 目录, 0600 配置
-/opt/ga/profiles/<name>/psk     # 每个 profile 一把, 不共享
+/opt/ga/profiles/<name>/ga.conf  # 0700 目录, 0600 配置
+/opt/ga/profiles/<name>/psk      # 每个 profile 一把, 不共享
 ```
 
 ```bash
-sudo deploy/install.sh --profile lab /opt/ga client   # 建目录, 拷模板; 没有 psk 会 exit 1 (预期)
+sudo deploy/install.sh --profile lab /opt/ga client  # 建目录, 拷模板; 没有 psk 会 exit 1 (预期)
 sudo $EDITOR /opt/ga/profiles/lab/ga.conf
 # 把服务端 psk 拷到 /opt/ga/profiles/lab/psk (scp + install 两步见 README 的"部署"一节)
-sudo deploy/install.sh --profile lab /opt/ga client   # 有 psk 后再跑一次, 注册 ga-client@.service
+sudo deploy/install.sh --profile lab /opt/ga client  # 有 psk 后再跑一次, 注册 ga-client@.service
 sudo systemctl enable --now ga-client@lab
 journalctl -u ga-client@lab -f
 ```

@@ -24,7 +24,7 @@
 
 ## 1. 分层与边界
 
-文件级清单见根目录 `README.md` 的"目录"; 这一节只记每层为什么这样切.
+文件级清单见本节末尾的"文件清单"; 这一节只记每层为什么这样切.
 
 `metrics/loss_monitor` 刻意不持有 socket, 不看包内容: 它只吃事件 (到片 / 结算块 / 记账字节),
 出统计与控制决策. 所以 FEC 层还没写就能先验收控制环, 也便于单测.
@@ -80,6 +80,82 @@ fakeTCP shard 丢包率, 高峰期限速/降级主要打在 ICMP 上; 判断重�
 于是 seq 在**发送时**推进, 不像真 TCP 那样等确认. 真 TCP 要留住 snd_nxt 以便重发; 我们只借用
 它的旧值当标签, 不回退它 — 回退会让后续新帧写进对端已收过的序空间.
 
+### 文件清单
+
+```
+src/main.cpp                 子命令入口 (参数分派, usage, version 与覆盖率钩子)
+src/util/bytes.h             大端编解码原语 (put/get u16/u32/u64), 握手/反馈/流帧/选项共用
+src/util/clock.h             单调/墙钟时间换算 (纳秒与毫秒), 主循环/线缆/监控共用
+src/net/addr.*               IPv4 文本格式化, 路由源地址查询, 回环判定
+src/net/udp_socket.*         非阻塞 UDP 封装 (喂字节/吐字节, 不带协议状态)
+src/net/tcp_listener.*       非阻塞 TCP 监听/accept 封装 (只持 fd, 供 --tcp-forward 用)
+src/net/forward_spec.h       静态 UDP/TCP 端口映射 spec 解析 (同一语法)
+src/net/flow_table.h         流表的准入/淘汰策略 (静态流上限, 空闲超时判定; 纯策略, 可单测)
+src/net/accept_gate.*        多客户端接入闸门: 按对端认领槽位, 同源 IP 限制未认证并发, 静默槽抢占
+src/net/probe_gate.h         rekey 探针的固定窗口配额门 (50ms 窗口内最多 8 次)
+src/net/cable.*              线缆抽象: UdpCable (透传)/ FakeTcpCable (握手封装在 open 内, 收侧自行交付)
+src/metrics/loss_monitor.*   观测层: 四个丢包率, 游程聚集度, 倍率控制环 (不依赖网络对象)
+src/crypto/keys.*            EVP 原语封装: HKDF-SHA256, ChaCha20-Poly1305, X25519, PSK 编解码
+src/crypto/record.*          外层头 seed|masked, 帧格式, nonce 推导, 8192 位重放窗口 (先查后提交)
+src/crypto/handshake.*       三帧随机定长握手 (128–255 B), 转录哈希, 四把密钥的派生, 握手状态机
+src/crypto/session.*         记录层 (外层头 unwrap, seal/open, 填充帧, 块模式, 统计)
+src/crypto/session_set.*     多代会话集 (cur/staged/retired), rekey 提升判据与按代试解
+src/fec/gf256.*              GF(2^8) 表, Cauchy 行, 求逆 (纯数学, 无任何依赖)
+src/fec/block_codec.*        系统化 (k,m) RS: 编码 / 从任意 k 片重组
+src/fec/shard.h              片头 11 字节 (内层校验, 线上被外层掩码覆盖), 块级 AAD, 块号→nonce
+src/wire/block_link.h        块层公共配置/统计与 BlockSender/BlockReceiver/LayeredSender 接口
+src/wire/block_sender.cpp    发送侧攒块 → 加密 → 切片 → 校验 → 交织 → 发, 反馈对账
+src/wire/block_receiver.cpp  接收侧槽位, 重组, 交付, 观测结算与反馈
+src/wire/critical_parity.cpp 关键类自适应副本控制环 (m 升档/退回判据)
+src/wire/layered_sender.cpp  分层发送器 (关键流副本 / 连续流块编码, 共用一条块号序列)
+src/wire/feedback.*          接收侧观测回传 (44 字节累计计数器, 含分类交付数), 发送侧据差值定倍率
+src/wire/send_pacer.*        发送侧整形: 有界优先级队列 + stream 令牌桶 (critical 直发) + RTT 退让
+src/wire/link_budget.*       路径共享预算: 探测速率, UDP/TCP 分配与丢包折扣, `[link]` 快照同源
+src/wire/rate_probe.*        速率探测环: 积压且 RTT 干净才抬速, 越线暂停/退让/冷却
+src/wire/fec_negotiation.*   会话选项: 客户端的 FEC 请求 / 服务端的校验与夹住 / 定长编解码
+src/tunnel/probe.*           PING/PONG 探活载荷编解码与发送
+src/tunnel/exit_relay.*      出口中继流表 / DNS 缓存 / 目标解析 (一条流一个 UDP socket)
+src/tunnel/link_metrics.*    链路观测窗口: rtt / 丢包率 / 线速与对账
+src/tunnel/panels.*          [FEC]/[CABLE]/[link]/[tcp] 周期面板打印
+src/tunnel/monitor_slot.*    把运行时计数装进 SlotSnapshot (watch 数据源)
+src/tunnel/runtime.*         隧道两端共用: 块层配置翻译, PSK 读取, 丢片模拟, 事件等待, 帧拼接
+src/tunnel/server.*          `ga tunnel-server`: worker 池与 serve_one_client
+src/tunnel/client.*          `ga tunnel-client`: 握手/重连/本地入口/主循环
+src/tools/fec_selftest.*     FEC 层自检项 (`ga selftest` 调用)
+src/tools/fec_sim.*          `ga fec-sim` 离线验证台
+src/tools/fec_test_util.h    自检与 fec-sim 共用的内存会话对/线上片解析
+src/tools/selftest.*         `ga selftest` 纯函数检查 (crypto/carrier/fec/relay/面板格式)
+src/tools/raw_diag.*         `ga raw-*` / `ga tcp-*` fakeTCP 诊断命令
+src/tools/socks_probe.*      `ga socks-probe probe/echo`
+src/tools/stats_sim.*        `ga stats-sim` 离线核算
+src/tools/udp_echo.*         `ga udp-echo` loopback 冒烟
+src/tools/keygen.*           `ga keygen` PSK 生成
+src/tools/cli.*              隧道两端的参数表: 解析、角色过滤 (client/server) 与 `--help` 同源
+src/tools/format.h           速率文本自动单位 (Kbps/Mbps), 累计流量单位 (B..PB), 日志与 watch 共用
+src/monitor/monitor.*        本地监控快照结构, GAW1 线格式与编解码 (同版本)
+src/monitor/hub.*            进程内槽位快照 hub + 只读 Unix socket 推送线程
+src/tools/watch.*            `ga watch` 客户端: 自动发现, 仪表盘 TUI (overview/focus/chart/detail) 与 --once/--recent-average
+src/tools/watch_render.*     面板渲染入口 (render_tui / render_once)
+src/tools/watch_render_common.* 面板共用: 行缓冲/边框/数值格式/指标映射
+src/tools/watch_render_overview.cpp / _focus.cpp / _chart.cpp / _detail.cpp  各面板块 (单测直接构造快照覆盖)
+src/proxy/socks5.*           SOCKS5 控制状态机 (UDP ASSOCIATE + CONNECT 移交) + 隧道载荷信封
+src/proxy/tcp_protocol.*     TCP 流代理帧编解码与收发窗口/乱序/FIN 纯状态机
+src/proxy/tcp_stream.*       TCP 流表: SOCKS CONNECT / 静态 TCP 映射 / 出口目标桥接, 流上限/空闲回收/令牌桶
+src/carrier/tcp_header.*     fakeTCP 的 IPv4+TCP 头构造/解析, seq 回绕算术, ISN, 窗口缩放, SYN 选项
+src/carrier/tcp_state.*      最小 TCP 状态机 (三次握手 + seq/ack 推进; 无重传, 无流控)
+src/carrier/raw_tcp_socket.* raw socket + BPF 过滤 + GRO 拆包
+scripts/netns-lab.sh         双 namespace 测试台 (用法见 docs/OPERATIONS.md)
+scripts/                     其余为开发脚本: 提交前体检 (check-*.sh)、回归 (regress-*.sh, 共用 regress-lib.sh; 全量三档入口 regress-all.sh) 与老发行版构建 (build-trixie.sh)
+                             体检与回归的选跑/断言/root 要求见 AGENTS.md 的"提交前检查"一节与各脚本头部; 构建用法见 docs/OPERATIONS.md
+deploy/install.sh            自包含安装: 二进制/配置/PSK/服务单元 (不覆盖已有配置与密钥; --profile 装多实例之一)
+deploy/run.sh                读 ga.conf → 装 RST 抑制规则 (nft / iptables) → exec bin/ga; GA_DRY_RUN=1 只打印命令行; 带 profile 时锚到 profiles/<name>/
+deploy/nftables.conf         nft 后端的 RST 抑制模板 (__TABLE__ / __PORT__ 由 run.sh 注入)
+deploy/ga-server.service     systemd 单元 (ambient capabilities, 不以 root 跑)
+deploy/ga-client@.service    客户端单元模板 (systemd 实例名即 profile; 同样不以 root 跑, 关掉启动限流, 多一个低端口能力)
+deploy/lib.sh                配置解析与防火墙后端选择 (run.sh / teardown.sh 共用)
+deploy/teardown.sh           撤掉 RST 抑制规则; 幂等且永不失败, 由 ExecStopPost 调用
+docs/                        见 README.md 开头的文档表, 各文件用途不在这里重复
+```
 
 ## 2. 传输层
 
@@ -735,7 +811,7 @@ TCP 段在记录层 AEAD 之外, 构造合法形状的伪造段不需要 PSK; �
 - **不完整握手的占位**: 服务端等最终 ACK 的超时从 4s 压到 2s; `AcceptGate` 对同一源 IP
   最多放 `kMaxPendingPerIp` 个未认证槽位 (已认证会话与被顶掉的旧槽不占额度), 同 IP
   换源端口伪造 SYN 只能占住有限 worker. 分布式伪造源地址仍只能靠部署侧限速: 公网服务端
-  入向端口加初始 SYN 的 nftables rate limit, 写法见 `README.md` 的"防火墙"一节.
+  入向端口加初始 SYN 的 nftables rate limit, 写法见 `docs/OPERATIONS.md` 的"防火墙"一节.
 
 **残余风险**: 校验和与窗口上限挡的是无状态伪造与损坏; 能观察到 seq/ack 的 on-path 攻击者
 仍能构造"形状完全合法"的段 (真实 TCP 同样如此), 载荷完整性仍由记录层 AEAD 保证.
@@ -950,9 +1026,9 @@ shim 跑两遍, 确认第一次 `-N` 建链, 第二次不再建, OUTPUT 只挂�
 零调用; 非法 `FW_BACKEND` exit 2. 在只有 iptables 的机器上启用前先跑一遍:
 
 ```
-sudo iptables -nL GA_RST                    # 规则在不在
+sudo iptables -nL GA_RST  # 规则在不在
 sudo iptables -C OUTPUT -j GA_RST && echo hooked
-sudo iptables -V                            # legacy 还是 nf_tables
+sudo iptables -V          # legacy 还是 nf_tables
 ```
 
 ### 停止时的清理: exec 会吞掉 trap

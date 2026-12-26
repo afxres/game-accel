@@ -255,11 +255,11 @@ socket; 部署脚本 `deploy/run.sh` 默认按实例传入 `/run/ga-<role>[-<pro
 它只接受本机 Unix socket 连接, 不监听网络端口; 用 `sudo ga watch` (或 `ga` 用户) 查看.
 
 ```bash
-ga watch                               # 自动发现 /run/ga-*/monitor.sock
-ga watch --socket /tmp/ga.sock         # 手动/开发机
-ga watch --once --socket /tmp/ga.sock  # 一次实时纯文本快照, 适合脚本
+ga watch                                                # 自动发现 /run/ga-*/monitor.sock
+ga watch --socket /tmp/ga.sock                          # 手动/开发机
+ga watch --once --socket /tmp/ga.sock                   # 一次实时纯文本快照, 适合脚本
 ga watch --once --recent-average --socket /tmp/ga.sock  # --log-ms 窗口平均值, 同周期日志
-ga watch --refresh-ms 1000             # 刷新周期 100..5000, 默认 500
+ga watch --refresh-ms 1000                              # 刷新周期 100..5000, 默认 500
 ```
 
 `ga watch` 连上后会立刻收到完整快照, 之后每次守护进程采样周期 (默认 `--stats-ms 2000`)
@@ -342,8 +342,8 @@ ga watch --refresh-ms 1000             # 刷新周期 100..5000, 默认 500
 安装 (`deploy/` 里的文件随仓库走, 重装覆盖的是二进制与脚本, 不是配置):
 
 ```
-sudo deploy/install.sh                                 # 服务端 → /opt/ga
-sudo deploy/install.sh --profile <name> /opt/ga client # 客户端 → /opt/ga/profiles/<name>
+sudo deploy/install.sh                                  # 服务端 → /opt/ga
+sudo deploy/install.sh --profile <name> /opt/ga client  # 客户端 → /opt/ga/profiles/<name>
 ```
 
 **`psk` 只在服务端生成, 客户端一律从服务端拷.** PSK 是对称的, 两端必须逐字节相同;
@@ -354,142 +354,21 @@ sudo deploy/install.sh --profile <name> /opt/ga client # 客户端 → /opt/ga/p
 ```
 scp <server>:/opt/ga/psk /tmp/ga-psk
 sudo install -m600 /tmp/ga-psk /opt/ga/profiles/<name>/psk && rm -f /tmp/ga-psk
-sudo deploy/install.sh --profile <name> /opt/ga client   # 再跑一次, 这次会保留拷进来的 psk
+sudo deploy/install.sh --profile <name> /opt/ga client  # 再跑一次, 这次会保留拷进来的 psk
 ```
 
-配置不进二进制, 也不 `source`; `GA_DRY_RUN=1 /opt/ga/run.sh` 只打印将要执行的命令行,
-不需要 root; 重装不覆盖 `ga.conf` 与 `psk` (要轮换就显式删文件再装). 这几条取舍与防火墙
-后端的形态见 `docs/DESIGN.md` 的"部署脚本与防火墙"一节.
+重装不覆盖 `ga.conf` 与 `psk` (要轮换就显式删文件再装); 核对命令行可用
+`GA_DRY_RUN=1 /opt/ga/run.sh`, 只打印将要执行的命令行, 不需要 root. 配置解析与脚本取舍见
+`docs/DESIGN.md` 的"部署脚本与防火墙"一节.
 
-### 防火墙: nft 与 iptables 两种后端
+fakeTCP 两端都要抑制本机发出的 RST; `run.sh` 按 `ga.conf` 的 `FW_BACKEND` / `FW_NAME`
+安装 nft 或 iptables 规则, 细节 (含后端选择, 非 root 路径与公网 SYN 限速模板) 见
+`docs/OPERATIONS.md` 的"防火墙"一节.
 
-`FW_BACKEND=auto|nft|iptables|none`, 默认 `auto`: **有 nft 就用 nft, 否则用 iptables**.
-没有 `nft` 命令的机器退回 iptables.
-
-- **nft** 走 `nftables.conf` 模板 (`__TABLE__` / `__PORT__` 由 `run.sh` 用 `sed` 注入后
-  `nft -f -`).
-- **iptables** 走独立链 (不用 `iptables-restore`, 不会清掉宿主已有规则).
-- 规则本身两端一样: `-p tcp --sport <port> --tcp-flags RST RST -j DROP`, 丢的是**本机发出的**
-  RST, 不是入包.
-
-公网服务端还应给入向端口加一条初始 SYN 限速: 伪造 SYN 会占住一个 worker 直到三次握手
-超时 (程序已按源 IP 限制未认证并发槽位, 并把等最终 ACK 的超时压到 2s; 但分布式伪造源
-地址只能在包到达 worker 之前限掉). nft 示例 (端口换成实际 LISTEN):
-
-```
-table ip ga_syn_limit {
-  chain input {
-    type filter hook input priority 0; policy accept;
-    tcp dport 4042 tcp flags & (fin | syn | rst | ack) == syn limit rate 20/second burst 40 packets accept
-    tcp dport 4042 tcp flags & (fin | syn | rst | ack) == syn drop
-  }
-}
-```
-
-只丢超过速率的裸 SYN, 不碰已建立会话的数据段与 ACK; 客户端侧匹配不到入向裸 SYN,
-装上也无害. `FW_BACKEND=nft` 时可把它并进 `deploy/nftables.conf` 的同一张表.
-
-装规则失败一律显式退出, 不是继续跑: 继续跑的表现是"两边都在发包, 都没有日志, 就是不通",
-比启动失败难查一个数量级.
-
-`FW_NAME` 在 nft 下是表名, 在 iptables 下是链名, 默认服务端 `ga`, 客户端按 profile 生成
-`ga_<name>`, 同机部署不会互相覆盖. 想收窄匹配范围可在模板里加 `ip saddr <对端>` — 无差别丢 RST 会
-影响宿主其它 TCP 流的半连接清理 (细节见 `docs/OPERATIONS.md` 的"在共享 IP 的 VPS 上的纪律"一节).
-
-旧的 `NFT_ENABLE` / `NFT_TABLE` 仍被读取 (`FW_*` 未设置时回退), 所以上一版 conf 不用改
-就能跑. iptables 侧只在记录型 shim 上验过命令序列与幂等逻辑, 真机启用前先核对规则
-(验证边界与核对命令见 `docs/DESIGN.md` 的"部署脚本与防火墙"一节).
-
-非 root 路径有两条: `FW_ENABLE=0` + 预先用 firewall 模板装好规则; 或
-`setcap cap_net_raw,cap_net_admin+ep /opt/ga/bin/ga`. systemd 单元用
-`AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN`, 不必以 root 跑守护进程.
-
-### 两端各有一个 systemd 单元
-
-`deploy/ga-server.service` 与 `deploy/ga-client@.service` 骨架相同 (`User=ga`, ambient
-capabilities, `ExecStart=run.sh` + `ExecStopPost=teardown.sh`). 客户端只有**模板单元**一种形态:
-`ga-client@<profile>` 通过 `%i` 决定读哪份配置, 单实例就是"只有一个 profile"的退化情况,
-不再有第二套单元文件. 两处差异 (客户端关闭启动限流, 多一个 `NET_BIND_SERVICE`) 与
-`ExecStopPost` 的理由见 `docs/DESIGN.md` 的"部署脚本与防火墙"一节.
+客户端单元只有 `ga-client@<profile>` 模板形态 (单实例即只有一个 profile); 两端单元的
+差异与理由见 `docs/DESIGN.md` 的"部署脚本与防火墙"一节.
 
 装完先用 `ga socks-probe` 跑一遍 (两端都不需要额外部署).
 
-## 目录
-
-```
-src/main.cpp                 子命令入口 (参数分派, usage, version 与覆盖率钩子)
-src/util/bytes.h             大端编解码原语 (put/get u16/u32/u64), 握手/反馈/流帧/选项共用
-src/util/clock.h             单调/墙钟时间换算 (纳秒与毫秒), 主循环/线缆/监控共用
-src/net/addr.*               IPv4 文本格式化, 路由源地址查询, 回环判定
-src/net/udp_socket.*         非阻塞 UDP 封装 (喂字节/吐字节, 不带协议状态)
-src/net/tcp_listener.*       非阻塞 TCP 监听/accept 封装 (只持 fd, 供 --tcp-forward 用)
-src/net/forward_spec.h       静态 UDP/TCP 端口映射 spec 解析 (同一语法)
-src/net/flow_table.h         流表的准入/淘汰策略 (静态流上限, 空闲超时判定; 纯策略, 可单测)
-src/net/accept_gate.*        多客户端接入闸门: 按对端认领槽位, 同源 IP 限制未认证并发, 静默槽抢占
-src/net/probe_gate.h         rekey 探针的固定窗口配额门 (50ms 窗口内最多 8 次)
-src/net/cable.*              线缆抽象: UdpCable (透传)/ FakeTcpCable (握手封装在 open 内, 收侧自行交付)
-src/metrics/loss_monitor.*   观测层: 四个丢包率, 游程聚集度, 倍率控制环 (不依赖网络对象)
-src/crypto/keys.*            EVP 原语封装: HKDF-SHA256, ChaCha20-Poly1305, X25519, PSK 编解码
-src/crypto/record.*          外层头 seed|masked, 帧格式, nonce 推导, 8192 位重放窗口 (先查后提交)
-src/crypto/handshake.*       三帧随机定长握手 (128–255 B), 转录哈希, 四把密钥的派生, 握手状态机
-src/crypto/session.*         记录层 (外层头 unwrap, seal/open, 填充帧, 块模式, 统计)
-src/crypto/session_set.*     多代会话集 (cur/staged/retired), rekey 提升判据与按代试解
-src/fec/gf256.*              GF(2^8) 表, Cauchy 行, 求逆 (纯数学, 无任何依赖)
-src/fec/block_codec.*        系统化 (k,m) RS: 编码 / 从任意 k 片重组
-src/fec/shard.h              片头 11 字节 (内层校验, 线上被外层掩码覆盖), 块级 AAD, 块号→nonce
-src/wire/block_link.h        块层公共配置/统计与 BlockSender/BlockReceiver/LayeredSender 接口
-src/wire/block_sender.cpp    发送侧攒块 → 加密 → 切片 → 校验 → 交织 → 发, 反馈对账
-src/wire/block_receiver.cpp  接收侧槽位, 重组, 交付, 观测结算与反馈
-src/wire/critical_parity.cpp 关键类自适应副本控制环 (m 升档/退回判据)
-src/wire/layered_sender.cpp  分层发送器 (关键流副本 / 连续流块编码, 共用一条块号序列)
-src/wire/feedback.*          接收侧观测回传 (44 字节累计计数器, 含分类交付数), 发送侧据差值定倍率
-src/wire/send_pacer.*        发送侧整形: 有界优先级队列 + stream 令牌桶 (critical 直发) + RTT 退让
-src/wire/link_budget.*       路径共享预算: 探测速率, UDP/TCP 分配与丢包折扣, `[link]` 快照同源
-src/wire/rate_probe.*        速率探测环: 积压且 RTT 干净才抬速, 越线暂停/退让/冷却
-src/wire/fec_negotiation.*   会话选项: 客户端的 FEC 请求 / 服务端的校验与夹住 / 定长编解码
-src/tunnel/probe.*           PING/PONG 探活载荷编解码与发送
-src/tunnel/exit_relay.*      出口中继流表 / DNS 缓存 / 目标解析 (一条流一个 UDP socket)
-src/tunnel/link_metrics.*    链路观测窗口: rtt / 丢包率 / 线速与对账
-src/tunnel/panels.*          [FEC]/[CABLE]/[link]/[tcp] 周期面板打印
-src/tunnel/monitor_slot.*    把运行时计数装进 SlotSnapshot (watch 数据源)
-src/tunnel/runtime.*         隧道两端共用: 块层配置翻译, PSK 读取, 丢片模拟, 事件等待, 帧拼接
-src/tunnel/server.*          `ga tunnel-server`: worker 池与 serve_one_client
-src/tunnel/client.*          `ga tunnel-client`: 握手/重连/本地入口/主循环
-src/tools/fec_selftest.*     FEC 层自检项 (`ga selftest` 调用)
-src/tools/fec_sim.*          `ga fec-sim` 离线验证台
-src/tools/fec_test_util.h    自检与 fec-sim 共用的内存会话对/线上片解析
-src/tools/selftest.*         `ga selftest` 纯函数检查 (crypto/carrier/fec/relay/面板格式)
-src/tools/raw_diag.*         `ga raw-*` / `ga tcp-*` fakeTCP 诊断命令
-src/tools/socks_probe.*      `ga socks-probe probe/echo`
-src/tools/stats_sim.*        `ga stats-sim` 离线核算
-src/tools/udp_echo.*         `ga udp-echo` loopback 冒烟
-src/tools/keygen.*           `ga keygen` PSK 生成
-src/tools/cli.*              隧道两端的参数表: 解析、角色过滤 (client/server) 与 `--help` 同源
-src/tools/format.h           速率文本自动单位 (Kbps/Mbps), 累计流量单位 (B..PB), 日志与 watch 共用
-src/monitor/monitor.*        本地监控快照结构, GAW1 线格式与编解码 (同版本)
-src/monitor/hub.*            进程内槽位快照 hub + 只读 Unix socket 推送线程
-src/tools/watch.*            `ga watch` 客户端: 自动发现, 仪表盘 TUI (overview/focus/chart/detail) 与 --once/--recent-average
-src/tools/watch_render.*     面板渲染入口 (render_tui / render_once)
-src/tools/watch_render_common.* 面板共用: 行缓冲/边框/数值格式/指标映射
-src/tools/watch_render_overview.cpp / _focus.cpp / _chart.cpp / _detail.cpp  各面板块 (单测直接构造快照覆盖)
-src/proxy/socks5.*           SOCKS5 控制状态机 (UDP ASSOCIATE + CONNECT 移交) + 隧道载荷信封
-src/proxy/tcp_protocol.*     TCP 流代理帧编解码与收发窗口/乱序/FIN 纯状态机
-src/proxy/tcp_stream.*       TCP 流表: SOCKS CONNECT / 静态 TCP 映射 / 出口目标桥接, 流上限/空闲回收/令牌桶
-src/carrier/tcp_header.*     fakeTCP 的 IPv4+TCP 头构造/解析, seq 回绕算术, ISN, 窗口缩放, SYN 选项
-src/carrier/tcp_state.*      最小 TCP 状态机 (三次握手 + seq/ack 推进; 无重传, 无流控)
-src/carrier/raw_tcp_socket.* raw socket + BPF 过滤 + GRO 拆包
-scripts/netns-lab.sh         双 namespace 测试台 (用法见 docs/OPERATIONS.md)
-scripts/                     其余为开发脚本: 提交前体检 (check-*.sh)、回归 (regress-*.sh, 共用 regress-lib.sh; 全量三档入口 regress-all.sh) 与老发行版构建 (build-trixie.sh)
-                             体检与回归的选跑/断言/root 要求见 AGENTS.md 的"提交前检查"一节与各脚本头部; 构建用法见 docs/OPERATIONS.md
-deploy/install.sh            自包含安装: 二进制/配置/PSK/服务单元 (不覆盖已有配置与密钥; --profile 装多实例之一)
-deploy/run.sh                读 ga.conf → 装 RST 抑制规则 (nft / iptables) → exec bin/ga; GA_DRY_RUN=1 只打印命令行; 带 profile 时锚到 profiles/<name>/
-deploy/nftables.conf         nft 后端的 RST 抑制模板 (__TABLE__ / __PORT__ 由 run.sh 注入)
-deploy/ga-server.service     systemd 单元 (ambient capabilities, 不以 root 跑)
-deploy/ga-client@.service    客户端单元模板 (systemd 实例名即 profile; 同样不以 root 跑, 关掉启动限流, 多一个低端口能力)
-deploy/lib.sh                配置解析与防火墙后端选择 (run.sh / teardown.sh 共用)
-deploy/teardown.sh           撤掉 RST 抑制规则; 幂等且永不失败, 由 ExecStopPost 调用
-docs/                        见文首"文档"表, 各文件用途不在这里重复
-```
-
-每个目录为什么这样切分 (`metrics` 不持有 socket, `crypto` 只认不透明字节块, `tcp_state`
-不做重传) 见 `docs/DESIGN.md` 的"分层与边界"与"传输层"两节.
+文件级清单与每层为什么这样切分 (`metrics` 不持有 socket, `crypto` 只认不透明字节块,
+`tcp_state` 不做重传) 见 `docs/DESIGN.md` 的"分层与边界"与"传输层"两节.

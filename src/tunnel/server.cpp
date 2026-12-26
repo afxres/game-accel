@@ -81,7 +81,7 @@ namespace {
 // 它原先只存在于这个文件里, 测试够不着, 只能塞进 `ga selftest`.
 // 服务端等最终 ACK 的窗口. 2s 足够覆盖客户端收到 SYN|ACK 后立即回 ACK 的
 // 正常路径; 缩短占位时间, 降低伪造 SYN 占满 worker 池的成本 (公网仍建议在
-// 入向端口加 SYN 限速, 见 README.md 的"防火墙"一节).
+// 入向端口加 SYN 限速, 见 docs/OPERATIONS.md 的"防火墙"一节).
 constexpr int kServerTcpAckTimeoutMs = 2000;
 constexpr std::int64_t kPreAuthTimeoutMs = 5000;
 using ga::net::AcceptGate;
