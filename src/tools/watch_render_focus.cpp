@@ -284,11 +284,10 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
     switch (row) {
       case 1: {
         focus_bar_row(&L, 4, "TX", fmt_rate_long(up_m), up_m / rate_m,
-                      st.accent_strong, 100.0 * up_m / rate_m, "", 0, th.panel,
-                      st, gl);
+                      tx_style(st), 100.0 * up_m / rate_m, "", 0, th.panel, st,
+                      gl);
         if (proto) {
-          proto_row(&P, "TCP TX", tcp_up, up_m, st.accent_strong, th.panel, st,
-                    gl);
+          proto_row(&P, "TCP TX", tcp_up, up_m, tx_style(st), th.panel, st, gl);
         }
         if (split) {
           budget_text(&R, "probe R", s->link_rate_bps / 1e6, 100.0,
@@ -298,11 +297,11 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
       }
       case 2: {
         focus_bar_row(&L, 4, "RX", fmt_rate_long(down_m), down_m / rate_m,
-                      st.blue_strong, 100.0 * down_m / rate_m, "", 0, th.panel,
+                      rx_style(st), 100.0 * down_m / rate_m, "", 0, th.panel,
                       st, gl);
         if (proto) {
-          proto_row(&P, "TCP RX", tcp_down, down_m, st.blue_strong, th.panel,
-                    st, gl);
+          proto_row(&P, "TCP RX", tcp_down, down_m, rx_style(st), th.panel, st,
+                    gl);
         }
         if (split) {
           budget_text(&R, "UDP cap", s->udp_cap_bps / 1e6,
@@ -341,8 +340,7 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
           L.add(thr_txt, st.primary_soft, th.panel);
         }
         if (proto) {
-          proto_row(&P, "UDP TX", udp_up, up_m, st.accent_strong, th.panel, st,
-                    gl);
+          proto_row(&P, "UDP TX", udp_up, up_m, tx_style(st), th.panel, st, gl);
         }
         if (split) {
           const bool discounted = loss >= 3.0;
@@ -374,8 +372,8 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
           }
         }
         if (proto) {
-          proto_row(&P, "UDP RX", udp_down, down_m, st.blue_strong, th.panel,
-                    st, gl);
+          proto_row(&P, "UDP RX", udp_down, down_m, rx_style(st), th.panel, st,
+                    gl);
         }
         break;
       }

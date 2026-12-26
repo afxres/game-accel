@@ -30,9 +30,14 @@ if ! "$PODMAN" image exists "$IMAGE" >/dev/null 2>&1; then
 fi
 
 GIT_REV=$(git -C "$SRC" describe --always --dirty 2>/dev/null || echo unknown)
-echo "building ga in $IMAGE (rev $GIT_REV) ..."
+GIT_SHORT=$(git -C "$SRC" rev-parse --short=7 HEAD 2>/dev/null || echo unknown)
+BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+BUILD_ID="${GIT_SHORT}@${BUILD_TIME}"
+echo "building ga in $IMAGE (rev $GIT_REV, built $BUILD_TIME) ..."
 "$PODMAN" run --rm \
   -e GA_GIT_REV="$GIT_REV" \
+  -e GA_BUILD_TIME="$BUILD_TIME" \
+  -e GA_BUILD_ID="$BUILD_ID" \
   -v "$SRC":/src:ro \
   -v "$OUT":/out \
   "$IMAGE" bash -c '

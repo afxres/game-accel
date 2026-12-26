@@ -40,6 +40,9 @@ ga::monitor::SlotSnapshot make_monitor_slot(
   s.rloss_pct = m.rloss_10s_known ? m.rloss_10s : -1.0;
   s.ploss_pct = m.ploss_10s_known ? m.ploss_10s : -1.0;
   s.hbloss_pct = m.hbloss_10s_known ? m.hbloss_10s : -1.0;
+  s.peer_ploss_pct = m.peer_ploss_pct;
+  s.peer_closs_pct = m.peer_closs_pct;
+  s.peer_hbloss_pct = m.peer_hbloss_pct;
 
   if (tcp_mgr != nullptr && tcp_on) {
     const auto& ts = tcp_mgr->stats();

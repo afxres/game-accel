@@ -12,7 +12,8 @@
 
 namespace ga::watch {
 
-constexpr std::size_t kMaxHistory = 120;
+constexpr std::size_t kMaxHistory = 240;
+constexpr int kMetricCount = 5;
 constexpr int kDefaultRefreshMs = 500;
 constexpr int kMinRefreshMs = 100;
 constexpr int kMaxRefreshMs = 5000;
@@ -21,10 +22,18 @@ struct ChartSample {
   std::int64_t t_ns = 0;
   double link_mbps = 0.0;
   double tcp_mbps = 0.0;
+  double udp_cap_mbps = 0.0;
   double up_mbps = 0.0;
   double down_mbps = 0.0;
   double rtt_ms = -1.0;
-  double loss_pct = -1.0;
+  double rtt_base_ms = -1.0;
+  double rtt_thr_ms = -1.0;
+  double ploss_pct = -1.0;
+  double closs_pct = -1.0;
+  double hbloss_pct = -1.0;
+  double peer_ploss_pct = -1.0;
+  double peer_closs_pct = -1.0;
+  double peer_hbloss_pct = -1.0;
 };
 
 struct Conn {
@@ -34,7 +43,7 @@ struct Conn {
   std::vector<std::uint8_t> buf;
   monitor::Snapshot snap;
   bool have = false;
-  // daemon 的 build hash 与本进程不同; 交互模式据此尝试 re-exec
+  // daemon 的 build id 与本进程不同; 交互模式据此尝试 re-exec
   // 磁盘上的新二进制.
   bool build_mismatch = false;
   std::int64_t last_rx_ns = 0;

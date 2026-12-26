@@ -208,10 +208,15 @@ try:
                    "CHART", "DETAIL", "TCP", "UDP", "PIN", "server", "client"):
         if needle not in plain:
             raise SystemExit("tui missing " + needle)
+    if "TX throughput" in plain or "RX throughput" in plain:
+        raise SystemExit("standalone TX/RX charts still present")
+    s.wait_plain(
+        lambda p: any("\u2800" <= ch <= "\u28ff" for ch in p),
+        "braille chart glyphs")
     s.wait_plain(focus_has("server"), "focus server worker 1/1")
 
     s.send(b"c")
-    s.wait("TCP budget (Mbps)")
+    s.wait("budgets (Mbps)")
     s.send(b"C")
     s.wait("link + TX/RX (Mbps)")
 

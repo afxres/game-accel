@@ -162,10 +162,10 @@ scp build-trixie/ga node-b:/tmp/ga
 ssh node-b 'sudo install -m755 /tmp/ga /opt/ga/bin/ga && sudo systemctl restart ga-client@<profile>'
 # 再从 node-b 把同一个二进制送到 node-a, 装好后 restart ga-server
 sha256sum /opt/ga/bin/ga  # 两端必须一致
-/opt/ga/bin/ga version    # commit 行应是同一修订 (含未提交改动的 -dirty 后缀)
+/opt/ga/bin/ga version    # commit 与 built (ISO 构建时间) 两端应一致
 ```
 
-`ga version` 会输出编译进二进制的 git 提交 hash: 提交之后线上二进制报的仍是旧提交 (工作区有改动时带 `-dirty` 后缀), 所以每次提交后要考虑重新构建并重新部署两端, 别让线上停在旧提交上.
+`ga version` 会输出编译进二进制的 git 提交 hash 与 ISO 构建时间: 提交之后线上二进制报的仍是旧提交 (工作区有改动时带 `-dirty` 后缀). 监控 build 校验用短 commit 加构建时间, 所以同一 dirty 修订重编也会得到不同 build id 并触发 `ga watch` 自动 re-exec; 每次重编后仍要重新部署两端, 别让线上停在旧构建上.
 
 客户端有几个 profile 就重启几个 (`ga-client@<profile-a>`, `ga-client@<profile-b>`, ...); 二进制是共享的,
 所以升级必须让所有实例都重启, 否则一半新一半旧.

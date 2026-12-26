@@ -57,7 +57,9 @@ inline constexpr std::size_t kRecordInnerLen = 11;
 inline constexpr std::size_t kOuterShardHdrLen = 11;
 
 // 控制帧 (FEEDBACK/PING/PONG) 的线上总长区间. pad 追加在 tag 之后, 不被认证,
-// 只用来把"固定 80 / 44 字节"这个特征抹掉. 数据帧与填充帧不允许 pad.
+// 只用来把"固定 80 / 66 字节"这个特征抹掉: FEEDBACK 是 20 B 外层头 + 44 B 载荷
+// + 16 B tag = 80 B, PING/PONG 是 20 + 30 + 16 = 66 B, 填充后落在 [80,127].
+// 数据帧与填充帧不允许 pad.
 inline constexpr std::size_t kControlWireMin = 80;
 inline constexpr std::size_t kControlWireMax = 127;
 

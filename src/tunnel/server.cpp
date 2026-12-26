@@ -197,6 +197,7 @@ class ServerSession {
   LinkWindow link_win;
   RttMdev rtt_mdev;
   PeerFrameLoss frame_loss;
+  PeerObservation peer_obs;
   double last_tcp_loss = -1.0;
   int sample_ms = 0;
   LinkMetrics link_metrics;
@@ -323,6 +324,7 @@ void ServerSession::init_metrics() {
   link_win = LinkWindow{};
   rtt_mdev.configure(args.log_ms);
   frame_loss = PeerFrameLoss{};
+  peer_obs = PeerObservation{};
   last_tcp_loss = -1.0;
   // 采样周期取 stats_ms 与 log_ms 的较小值: 日志周期比采样周期短时, 每次
   // 打日志前也必须已有足够新的采样; 默认 2s 采样 / 10s 日志.
@@ -670,8 +672,9 @@ void ServerSession::maybe_send_ping(std::int64_t tns, bool ping_due) {
   // 面板额外闸一道 session != nullptr: 八个 worker 里没接上客户端的那些要是也
   // 每周期打印, 真会话的那两行会被淹掉 (这个文件里反复付过这笔账).
   if (ping_due && session != nullptr && have_from) {
+    ++pings_sent;
     send_ping(*cable, last_from, session,
-              Probe{++pings_sent, tns, cable->rx_frames()}, &ping_scratch,
+              make_probe(pings_sent, tns, *cable, link_metrics), &ping_scratch,
               &err);
   }
 }
@@ -715,6 +718,11 @@ void ServerSession::sample_stats(std::int64_t tns) {
     double mdev_ms = -1.0;
     if (rtt_mdev.mdev_ms(tns, &mdev_ms)) {
       m.rtt_mdev_ms = mdev_ms;
+    }
+    if (peer_obs.report_ns >= 0 && tns - peer_obs.report_ns <= kRttStaleNs) {
+      m.peer_ploss_pct = peer_obs.ploss_pct;
+      m.peer_closs_pct = peer_obs.closs_pct;
+      m.peer_hbloss_pct = peer_obs.hbloss_pct;
     }
     // 重传比例取实测出方向帧丢包率的一半 (kRetxScale).
     //
@@ -1101,11 +1109,13 @@ bool ServerSession::on_record(const ga::crypto::OuterHeader& oh,
   if (handle_ping(plain, type, &probe)) {
     if (probe.seq != 0) {
       frame_loss.report(tns, probe.rx_frames, cable->tx_frames());
+      note_peer_probe(probe, tns, &peer_obs);
     }
     // 回 PONG 用原样序号和时间戳: RTT 由发起端算, 回程不需要再记一次时钟;
     // 序号原样带回, 发起端才有办法把 PONG 和某一发 PING 对上.
+    const Probe local = make_probe(0, tns, *cable, link_metrics);
     err.clear();
-    send_pong(*cable, from, session, probe, &ping_scratch, &err);
+    send_pong(*cable, from, session, probe, local, &ping_scratch, &err);
     last_from = from;
     have_from = true;
     return true;
@@ -1127,6 +1137,7 @@ bool ServerSession::on_record(const ga::crypto::OuterHeader& oh,
     if (probe.seq != 0) {
       ++pongs_seen;
       frame_loss.report(tns, probe.rx_frames, cable->tx_frames());
+      note_peer_probe(probe, tns, &peer_obs);
     }
     last_from = from;
     have_from = true;

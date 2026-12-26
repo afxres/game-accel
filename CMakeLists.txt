@@ -37,8 +37,11 @@ target_compile_options(
 
 add_executable(ga src/main.cpp)
 target_link_libraries(ga PRIVATE ga_core)
-# 版本信息里嵌构建时的 git 修订. 发布容器内没有 git, 由 build-trixie.sh 在宿主机
-# 算出后经 GA_GIT_REV 传入; 本地构建直接从仓库读, 读不到就写 unknown.
+# 版本信息里嵌构建时的 git 修订与 ISO 构建时间. 发布容器内没有 git, 由
+# build-trixie.sh 在宿主机算出后经 GA_GIT_REV / GA_BUILD_TIME / GA_BUILD_ID 传入;
+# 本地构建直接从仓库读, 读不到就写 unknown. 监控校验用的 build id 由短 commit
+# 加构建时间组成 (<= 31 字节, 适配 monitor 头的 kBuildMax), 同一 dirty 修订重编
+# 也会得到不同的 build id.
 if(DEFINED ENV{GA_GIT_REV} AND NOT "$ENV{GA_GIT_REV}" STREQUAL "")
   set(GA_GIT_REV "$ENV{GA_GIT_REV}")
 else()
@@ -56,8 +59,36 @@ else()
     endif()
   endif()
 endif()
-message(STATUS "git revision: ${GA_GIT_REV}")
-target_compile_definitions(ga PRIVATE GA_GIT_REV="${GA_GIT_REV}")
+if(DEFINED ENV{GA_BUILD_TIME} AND NOT "$ENV{GA_BUILD_TIME}" STREQUAL "")
+  set(GA_BUILD_TIME "$ENV{GA_BUILD_TIME}")
+else()
+  string(TIMESTAMP GA_BUILD_TIME "%Y-%m-%dT%H:%M:%SZ" UTC)
+endif()
+if(DEFINED ENV{GA_BUILD_ID} AND NOT "$ENV{GA_BUILD_ID}" STREQUAL "")
+  set(GA_BUILD_ID "$ENV{GA_BUILD_ID}")
+else()
+  find_package(Git QUIET)
+  set(GA_GIT_SHORT "unknown")
+  if(GIT_FOUND)
+    execute_process(
+      COMMAND
+        "${GIT_EXECUTABLE}" -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse --short=7
+        HEAD
+      OUTPUT_VARIABLE GA_GIT_SHORT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET
+    )
+    if(NOT GA_GIT_SHORT)
+      set(GA_GIT_SHORT "unknown")
+    endif()
+  endif()
+  set(GA_BUILD_ID "${GA_GIT_SHORT}@${GA_BUILD_TIME}")
+endif()
+message(STATUS "git revision: ${GA_GIT_REV} (built ${GA_BUILD_TIME})")
+target_compile_definitions(
+  ga
+  PRIVATE
+    GA_GIT_REV="${GA_GIT_REV}" GA_BUILD_TIME="${GA_BUILD_TIME}"
+    GA_BUILD_ID="${GA_BUILD_ID}"
+)
 target_compile_options(
   ga
   PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror

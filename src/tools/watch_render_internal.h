@@ -53,6 +53,9 @@ struct Styles {
 };
 
 Styles make_styles(const Theme& th);
+// 方向配色唯一出处: RX 用 blue, TX 用 purple (accent 留给标题/高亮).
+inline Style tx_style(const Styles& st) { return st.purple_strong; }
+inline Style rx_style(const Styles& st) { return st.blue_strong; }
 inline Style with_bold(Style s, bool bold) {
   s.bold = bold;
   return s;
@@ -178,8 +181,15 @@ void put(UiLine* l, std::string_view text, int width, bool right, int fg,
          int bg, bool bold = false);
 void put(UiLine* l, std::string_view text, int width, bool right, Style st,
          int bg);
+struct PanelSpan {
+  std::string text;
+  Style style;
+};
 void panel_top(std::vector<std::string>* out, const Theme& th, const Glyphs& gl,
                int cols, const std::string& title, const std::string& right);
+void panel_top_parts(std::vector<std::string>* out, const Theme& th,
+                     const Glyphs& gl, int cols, const std::string& title,
+                     const std::vector<PanelSpan>& right);
 void panel_rule(std::vector<std::string>* out, const Theme& th,
                 const Glyphs& gl, int cols);
 template <typename Fn>
@@ -216,7 +226,7 @@ std::string fmt_volume(std::uint64_t bytes);
 std::string fmt_uptime(std::int64_t ns);
 std::string local_hms();
 
-extern const char* const kMetricNames[6];
+extern const char* const kMetricNames[kMetricCount];
 double metric_value(const ChartSample& s, int metric);
 Style metric_style(int metric, const Styles& st);
 double nice_ceiling(double v);

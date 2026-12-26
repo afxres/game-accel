@@ -146,13 +146,23 @@ void put(UiLine* l, std::string_view text, int width, bool right, Style st,
   put(l, text, width, right, st.fg, bg, st.bold);
 }
 
-void panel_top(std::vector<std::string>* out, const Theme& th, const Glyphs& gl,
-               int cols, const std::string& title, const std::string& right) {
+void panel_top_parts(std::vector<std::string>* out, const Theme& th,
+                     const Glyphs& gl, int cols, const std::string& title,
+                     const std::vector<PanelSpan>& right) {
   const Styles st = make_styles(th);
   const int mid_w = std::max(0, cols - 4);
-  const int rw =
-      right.empty() ? 0
-                    : std::min(text_cols(right), std::max(0, (mid_w - 10) / 2));
+  int desired = 0;
+  for (const PanelSpan& part : right) {
+    desired += text_cols(part.text);
+  }
+  int rw = 0;
+  if (desired > 0) {
+    const int title_full = text_cols(title);
+    const int with_title = mid_w - 7 - title_full;
+    const int cap =
+        with_title >= 0 ? with_title : std::max(0, (mid_w - 10) / 2);
+    rw = std::min(desired, cap);
+  }
   UiLine mid(mid_w, th.panel, th.color);
   mid.add(gl.h, st.border, th.panel);
   mid.add(" ", st.value, th.panel);
@@ -164,7 +174,19 @@ void panel_top(std::vector<std::string>* out, const Theme& th, const Glyphs& gl,
   if (rw > 0 && mid.remaining() >= rw + 3) {
     mid.repeat(gl.h, mid.remaining() - rw - 3, st.border, th.panel);
     mid.add(" ", st.value, th.panel);
-    mid.add(clip_cols(right, rw), st.subtitle, th.panel);
+    int left = rw;
+    for (const PanelSpan& part : right) {
+      if (left <= 0) {
+        break;
+      }
+      const std::string_view t = clip_cols(part.text, left);
+      if (t.empty()) {
+        break;
+      }
+      const int tw = text_cols(t);
+      mid.add(t, part.style, th.panel);
+      left -= tw;
+    }
     mid.add(" ", st.value, th.panel);
     mid.add(gl.h, st.border, th.panel);
   } else {
@@ -178,6 +200,15 @@ void panel_top(std::vector<std::string>* out, const Theme& th, const Glyphs& gl,
   row.add(gl.tr, st.border, th.panel);
   row.add(" ", st.value, th.bg);
   out->push_back(row.finish(st.value, th.bg));
+}
+
+void panel_top(std::vector<std::string>* out, const Theme& th, const Glyphs& gl,
+               int cols, const std::string& title, const std::string& right) {
+  std::vector<PanelSpan> parts;
+  if (!right.empty()) {
+    parts.push_back({right, make_styles(th).subtitle});
+  }
+  panel_top_parts(out, th, gl, cols, title, parts);
 }
 
 void panel_rule(std::vector<std::string>* out, const Theme& th,
@@ -351,9 +382,23 @@ std::string local_hms() {
 // ── 指标定义 ────────────────────────────────────────────────────────────────
 
 const char* const kMetricNames[] = {
-    "link + TX/RX (Mbps)",  "TCP budget (Mbps)", "TX throughput (Mbps)",
-    "RX throughput (Mbps)", "RTT (ms)",          "loss (%)",
+    "link + TX/RX (Mbps)", "budgets (Mbps)", "loss (%)",
+    "peer loss (%)",       "RTT (ms)",
 };
+
+namespace {
+
+double max_valid_loss(double a, double b, double c) {
+  double out = -1.0;
+  for (const double v : {a, b, c}) {
+    if (std::isfinite(v) && v >= 0.0) {
+      out = std::max(out, v);
+    }
+  }
+  return out;
+}
+
+}  // namespace
 
 double metric_value(const ChartSample& s, int metric) {
   switch (metric) {
@@ -362,13 +407,12 @@ double metric_value(const ChartSample& s, int metric) {
     case 1:
       return s.tcp_mbps;
     case 2:
-      return s.up_mbps;
+      return max_valid_loss(s.ploss_pct, s.closs_pct, s.hbloss_pct);
     case 3:
-      return s.down_mbps;
+      return max_valid_loss(s.peer_ploss_pct, s.peer_closs_pct,
+                            s.peer_hbloss_pct);
     case 4:
       return s.rtt_ms;
-    case 5:
-      return s.loss_pct;
     default:
       return 0.0;
   }
@@ -381,13 +425,11 @@ Style metric_style(int metric, const Styles& st) {
     case 1:
       return st.good_strong;
     case 2:
-      return st.blue_strong;
+      return st.bad_strong;
     case 3:
       return st.purple_strong;
-    case 4:
-      return st.warn_strong;
     default:
-      return st.bad_strong;
+      return st.warn_strong;
   }
 }
 

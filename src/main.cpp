@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <string>
 
+#include "monitor/monitor.h"
 #include "tools/cli.h"
 #include "tools/fec_sim.h"
 #include "tools/keygen.h"
@@ -20,9 +21,14 @@
 
 namespace {
 
+static_assert(sizeof(GA_BUILD_ID) <= ga::monitor::kBuildMax,
+              "GA_BUILD_ID does not fit in monitor SnapshotHeader::build");
+constexpr char kBuildId[] = GA_BUILD_ID;
+
 int cmd_version() {
   std::printf("ga 0.0.4\n");
   std::printf("commit   %s\n", GA_GIT_REV);
+  std::printf("built    %s\n", GA_BUILD_TIME);
   std::printf("openssl  %s\n", OpenSSL_version(OPENSSL_VERSION));
   std::printf("protocol ga/5 (psk + ephemeral x25519, chacha20-poly1305)\n");
   std::printf(
@@ -138,10 +144,10 @@ int main(int argc, char** argv) {
     return ga::tools::cmd_keygen(argc - 2, argv + 2);
   }
   if (cmd == "tunnel-server") {
-    return ga::tunnel::cmd_tunnel_server(argc - 2, argv + 2, GA_GIT_REV);
+    return ga::tunnel::cmd_tunnel_server(argc - 2, argv + 2, kBuildId);
   }
   if (cmd == "tunnel-client") {
-    return ga::tunnel::cmd_tunnel_client(argc - 2, argv + 2, GA_GIT_REV);
+    return ga::tunnel::cmd_tunnel_client(argc - 2, argv + 2, kBuildId);
   }
   if (cmd == "raw-listen") {
     return ga::tools::cmd_raw_listen(argc - 2, argv + 2);
@@ -159,7 +165,7 @@ int main(int argc, char** argv) {
     return ga::tools::cmd_socks_probe(argc - 2, argv + 2);
   }
   if (cmd == "watch") {
-    return ga::watch::cmd_watch(argc - 2, argv + 2, GA_GIT_REV);
+    return ga::watch::cmd_watch(argc - 2, argv + 2, kBuildId);
   }
   if (cmd == "stats-sim") {
     return ga::tools::cmd_stats_sim(argc - 2, argv + 2);

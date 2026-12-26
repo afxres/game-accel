@@ -37,6 +37,8 @@ expect_status 0 "$BIN" version
 "$BIN" version >"$TMP/ver" || fail "version output"
 grep -qE '^commit   [^[:space:]]+$' "$TMP/ver" ||
   fail "version output has no commit line"
+grep -qE '^built    [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' \
+  "$TMP/ver" || fail "version output has no ISO build time"
 expect_status 0 "$BIN" --version
 expect_status 0 "$BIN" -v
 expect_status 2 "$BIN"

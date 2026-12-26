@@ -224,10 +224,18 @@ void apply_snapshot(Conn* c, const monitor::Snapshot& snap, bool paused) {
     cs.t_ns = c->last_rx_ns;
     cs.link_mbps = sl.link_rate_bps / 1e6;
     cs.tcp_mbps = sl.tcp_budget_bps / 1e6;
+    cs.udp_cap_mbps = sl.udp_cap_bps / 1e6;
     cs.up_mbps = direction_up(snap.header, sl);
     cs.down_mbps = direction_down(snap.header, sl);
     cs.rtt_ms = sl.rtt_ms;
-    cs.loss_pct = sl.loss_pct >= 0.0 ? sl.loss_pct : sl.hbloss_pct;
+    cs.rtt_base_ms = sl.rtt_base_ms;
+    cs.rtt_thr_ms = sl.rtt_thr_ms;
+    cs.ploss_pct = sl.ploss_pct;
+    cs.closs_pct = sl.closs_pct;
+    cs.hbloss_pct = sl.hbloss_pct;
+    cs.peer_ploss_pct = sl.peer_ploss_pct;
+    cs.peer_closs_pct = sl.peer_closs_pct;
+    cs.peer_hbloss_pct = sl.peer_hbloss_pct;
     auto& h = c->history[i];
     h.push_back(cs);
     if (h.size() > kMaxHistory) {
@@ -691,12 +699,12 @@ int cmd_watch(int argc, char** argv, const char* build) {
             continue;
           }
           if (k == 'c') {
-            metric = (metric + 1) % 6;
+            metric = (metric + 1) % kMetricCount;
             dirty = true;
             continue;
           }
           if (k == 'C') {
-            metric = (metric + 5) % 6;
+            metric = (metric + kMetricCount - 1) % kMetricCount;
             dirty = true;
             continue;
           }

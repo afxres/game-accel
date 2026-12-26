@@ -53,27 +53,25 @@ std::vector<std::string> render_tui(const RenderCtx& ctx) {
   bool show_detail = false;
   int plot_h = 1;
   int chart_stack = 0;
-  const bool tile_charts = ctx.cols >= 160 && rem >= 18;
+  const int tile_rows = (kMetricCount + 1) / 2;
+  const bool tile_charts = ctx.cols >= 160 && rem >= 6 + tile_rows * 6;
   if (tile_charts) {
-    if (rem >= 24) {  // 3 行图 (每格 >=3) + detail 6
-      show_detail = true;
-      plot_h = std::clamp((rem - 6) / 3 - 3, 3, 10);
-    } else {
-      plot_h = std::clamp(rem / 3 - 3, 3, 10);
-    }
+    // tile_rows 行图 (每格 >=3) + detail 6; 余量全部给图高, 不留底部空带.
+    show_detail = true;
+    plot_h = std::max(3, (rem - 6) / tile_rows - 3);
   } else if (rem >= 12 && (ctx.cols < 113 || rem >= 18)) {
     // 高度足够但不够两列: 单列纵向继续堆, 每张至少 3 行图 (总高 6).
     // 宽终端 (>=113) 优先保住 6 行 DETAIL, 只有余量 >=12 时才叠第二张.
     // 113 是三列 DETAIL 不截断中列的最小宽度 (inner=107, 中列 35 列).
     show_detail = ctx.cols >= 113;
     const int usable = rem - (show_detail ? 6 : 0);
-    chart_stack = std::clamp(usable / 6, 2, 6);
-    plot_h = std::clamp(usable / chart_stack - 3, 3, 10);
+    chart_stack = std::clamp(usable / 6, 2, kMetricCount);
+    plot_h = std::max(3, usable / chart_stack - 3);
   } else if (ctx.cols >= 113 && rem >= 12) {
     show_detail = true;
-    plot_h = std::clamp(rem - 9, 3, 10);
+    plot_h = std::max(3, rem - 9);
   } else {
-    plot_h = std::clamp(rem - 3, 1, 10);
+    plot_h = std::max(1, rem - 3);
   }
 
   build_overview(&lines, ctx, disp_n, win_start);

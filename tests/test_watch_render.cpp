@@ -70,10 +70,18 @@ void fill_history(Conn* c, std::size_t w, int n) {
     cs.t_ns = kNowNs - static_cast<std::int64_t>(n - i) * 500'000'000LL;
     cs.link_mbps = 20.0;
     cs.tcp_mbps = 18.0;
+    cs.udp_cap_mbps = 14.0;
     cs.up_mbps = 2.0 + 0.05 * static_cast<double>(i);
     cs.down_mbps = 8.0 + 0.25 * static_cast<double>(i);
     cs.rtt_ms = 12.0;
-    cs.loss_pct = 0.0;
+    cs.rtt_base_ms = 2.0;
+    cs.rtt_thr_ms = 22.0;
+    cs.ploss_pct = 0.0;
+    cs.closs_pct = 0.0;
+    cs.hbloss_pct = 0.0;
+    cs.peer_ploss_pct = 0.0;
+    cs.peer_closs_pct = 0.0;
+    cs.peer_hbloss_pct = 0.0;
     h.push_back(cs);
   }
 }
@@ -337,6 +345,34 @@ const std::string* find_line(const std::vector<std::string>& lines,
   return nullptr;
 }
 
+bool has_braille(const std::string& s) {
+  for (std::size_t i = 0; i + 2 < s.size(); ++i) {
+    const unsigned char b0 = static_cast<unsigned char>(s[i]);
+    const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+    if (b0 == 0xE2 && b1 >= 0xA0 && b1 <= 0xA3) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string strip_sgr(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (std::size_t i = 0; i < s.size();) {
+    if (s[i] == '\x1b') {
+      const std::size_t end = s.find('m', i);
+      if (end == std::string::npos) {
+        break;
+      }
+      i = end + 1;
+    } else {
+      out.push_back(s[i++]);
+    }
+  }
+  return out;
+}
+
 }  // namespace
 
 TEST_CASE("watch render: full 118x40 dashboard has aligned sections") {
@@ -585,8 +621,25 @@ TEST_CASE("watch render: focus rates keep 2 decimals and right-align") {
   }
 
   // DETAIL 的 CARRIER 列四行都以一个空格开头, 左对齐.
-  const std::string* c_hbloss = find_line(lines, "hbloss");
-  const std::string* c_rtt = find_line(lines, "rtt ");
+  // 图表标题统计里也可能出现 hbloss, 这里只从 DETAIL 面板里找.
+  const std::string* c_hbloss = nullptr;
+  const std::string* c_rtt = nullptr;
+  bool in_detail = false;
+  for (const std::string& line : lines) {
+    if (line.find("DETAIL") != std::string::npos) {
+      in_detail = true;
+      continue;
+    }
+    if (!in_detail) {
+      continue;
+    }
+    if (c_hbloss == nullptr && line.find("hbloss") != std::string::npos) {
+      c_hbloss = &line;
+    }
+    if (c_rtt == nullptr && line.find("rtt ") != std::string::npos) {
+      c_rtt = &line;
+    }
+  }
   REQUIRE(c_hbloss != nullptr);
   REQUIRE(c_rtt != nullptr);
   const auto carrier_col = [](const std::string& line) {
@@ -817,6 +870,38 @@ TEST_CASE("watch render: semantic colors and weights follow TUI language") {
   CHECK_FALSE(st.bold);
 }
 
+TEST_CASE("watch render: focus RX and TX bars use swapped colors") {
+  std::vector<Conn> conns;
+  conns.push_back(make_server_multi("eq-srv-multi"));
+  const auto lines = render(conns, 118, 40, 0, 0, 0, false, true, false);
+  const struct {
+    const char* needle;
+    int fg;
+  } cases[] = {
+      {"100.00 Mbps", 75},   // RX: blue
+      {"12.34 Mbps", 75},    // TCP RX: blue
+      {"30.00 Mbps", 75},    // UDP RX: blue
+      {"3.00 Mbps", 141},    // TX: purple
+      {"1.25 Mbps", 141},    // TCP TX: purple
+      {"500.00 Kbps", 141},  // UDP TX: purple
+  };
+  for (const auto& cs : cases) {
+    const std::string* line = find_line(lines, cs.needle);
+    REQUIRE(line != nullptr);
+    const std::size_t value = line->find(cs.needle);
+    REQUIRE(value != std::string::npos);
+    const std::size_t bar =
+        line->find('#', value + std::string(cs.needle).size());
+    REQUIRE(bar != std::string::npos);
+    char ch = 0;
+    int bg = -1;
+    int fg = -1;
+    REQUIRE(cell_at(*line, visible_col(*line, bar), &ch, &bg, &fg));
+    CHECK(ch == '#');
+    CHECK(fg == cs.fg);
+  }
+}
+
 TEST_CASE("watch render: all sizes use theme palette and non-bold structural lines") {
   std::vector<Conn> conns;
   conns.push_back(make_server_multi("eq-srv-multi"));
@@ -961,10 +1046,11 @@ TEST_CASE("watch render: size breakpoints degrade deterministically") {
     // 顶栏时钟只在 >=76 列显示.
     const bool has_clock = lines[0].find(':') != std::string::npos;
     CHECK(has_clock == (cols >= 76));
-    // CHART 右侧统计: >=108 才带 max.
+    // CHART 右侧统计: 多序列统计与 UTF-8 同格式, 不再是旧的 max/now 口径.
     const std::string* chart = find_line(lines, "CHART");
     REQUIRE(chart != nullptr);
-    CHECK((chart->find(" max ") != std::string::npos) == (cols >= 108));
+    CHECK(chart->find("probe R") != std::string::npos);
+    CHECK(chart->find(" max ") == std::string::npos);
     // OVERVIEW: 新列变宽后 WIN 在 >=114 才保留; 窄屏按顺序收起.
     const std::string* head = find_line(lines, "INSTANCE");
     REQUIRE(head != nullptr);
@@ -1041,18 +1127,371 @@ TEST_CASE("watch render: ascii and color fallbacks") {
   CHECK(line_widths_ok(utf8, 118));
 }
 
-TEST_CASE("watch render: wide terminal tiles all six charts") {
+TEST_CASE("watch render: utf8 charts use braille glyphs") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-game"));
+  const auto plain = render(conns, 118, 60, 0, 0, 0, false, false, true);
+  CHECK(line_widths_ok(plain, 118));
+  const auto wide_plain = render(conns, 220, 60, 0, 0, 0, false, false, true);
+  CHECK(line_widths_ok(wide_plain, 220));
+  CHECK(has_braille(join_lines(wide_plain)));
+  const auto lines = render(conns, 118, 60, 0, 0, 0, false, true, true);
+  int chart_count = 0;
+  bool all_charts_braille = true;
+  bool first_chart = true;
+  std::string overlay_raw;
+  for (std::size_t i = 0; i < lines.size(); ++i) {
+    if (lines[i].find("CHART ") == std::string::npos) {
+      continue;
+    }
+    ++chart_count;
+    bool has = false;
+    for (std::size_t j = i + 1; j < lines.size(); ++j) {
+      if (lines[j].find("\xE2\x95\xB0") != std::string::npos) {
+        break;
+      }
+      if (first_chart) {
+        overlay_raw += lines[j];
+      }
+      if (has_braille(lines[j])) {
+        has = true;
+      }
+    }
+    first_chart = false;
+    if (!has) {
+      all_charts_braille = false;
+    }
+  }
+  CHECK(chart_count == 5);
+  CHECK(all_charts_braille);
+  CHECK(overlay_raw.find("38;5;220") != std::string::npos);
+  CHECK(overlay_raw.find("38;5;75") != std::string::npos);
+  CHECK(overlay_raw.find("38;5;141") != std::string::npos);
+  const auto ascii = render(conns, 118, 60);
+  CHECK_FALSE(has_braille(join_lines(ascii)));
+  conns[0].history[0].clear();
+  const auto empty = render(conns, 118, 60, 0, 0, 0, false, false, true);
+  CHECK(line_widths_ok(empty, 118));
+  CHECK(join_lines(empty).find("collecting samples...") != std::string::npos);
+  const std::string* empty_axis = find_line(empty, "now");
+  REQUIRE(empty_axis != nullptr);
+  const std::string empty_plain = strip_sgr(*empty_axis);
+  CHECK(empty_plain.find("-120s") == std::string::npos);
+  CHECK(empty_plain.find('-') != std::string::npos);
+}
+
+TEST_CASE("watch render: utf8 budgets and rtt charts draw three series") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-game"));
+  const auto lines = render(conns, 118, 60, 0, 0, 0, false, true, true);
+  auto panel = [&](const char* name) {
+    std::pair<bool, std::string> out{false, {}};
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+      if (lines[i].find("CHART ") == std::string::npos ||
+          lines[i].find(name) == std::string::npos) {
+        continue;
+      }
+      out.first = true;
+      out.second = lines[i];
+      for (std::size_t j = i + 1; j < lines.size(); ++j) {
+        out.second += lines[j];
+        if (lines[j].find("\xE2\x95\xB0") != std::string::npos) {
+          break;
+        }
+      }
+      break;
+    }
+    return out;
+  };
+  const auto budgets = panel("budgets (Mbps)");
+  REQUIRE(budgets.first);
+  CHECK(budgets.second.find("38;5;220") != std::string::npos);  // R
+  CHECK(budgets.second.find("38;5;78") != std::string::npos);   // TCP budget
+  CHECK(budgets.second.find("38;5;75") != std::string::npos);   // UDP cap
+  const std::string budgets_plain = strip_sgr(budgets.second);
+  CHECK(budgets_plain.find(
+            "probe R 20.00 20.00 20.00  TCP bud 18.00 18.00 18.00  UDP cap "
+            "14.00 14.00 14.00") != std::string::npos);
+  const auto rtt = panel("RTT (ms)");
+  REQUIRE(rtt.first);
+  CHECK(rtt.second.find("38;5;220") != std::string::npos);  // RTT
+  CHECK(rtt.second.find("38;5;203") != std::string::npos);  // thr
+  CHECK(rtt.second.find("38;5;78") != std::string::npos);   // base
+  const std::string rtt_plain = strip_sgr(rtt.second);
+  CHECK(rtt_plain.find(
+            "RTT 12.0 12.0 12.0  thr 22.0 22.0 22.0  base 2.0 2.0 2.0") !=
+        std::string::npos);
+}
+
+TEST_CASE("watch render: utf8 link chart reports per-series stats in order") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-game"));
+  const auto lines = render(conns, 118, 60, 0, 0, 0, false, false, true);
+  const std::string* head = find_line(lines, "CHART ");
+  REQUIRE(head != nullptr);
+  CHECK(head->find("probe R 20.00 20.00 20.00  RX 8.00 10.75 10.75  TX 2.00 "
+                   "2.55 2.55") != std::string::npos);
+  const std::string* axis = find_line(lines, "now");
+  REQUIRE(axis != nullptr);
+  CHECK(axis->find("-6s") != std::string::npos);
+  // 12 个样本未满窗时曲线只占最右几列, 放不下的中间刻度不再硬铺.
+  CHECK(axis->find("-4s") == std::string::npos);
+  CHECK(axis->find("-3s") == std::string::npos);
+  CHECK(axis->find("-1s") == std::string::npos);
+  CHECK(axis->find("\xE2\x94\x80") == std::string::npos);
+  CHECK(axis->find("stats:") == std::string::npos);
+  const auto narrow = render(conns, 90, 60, 0, 0, 0, false, false, true);
+  const std::string* narrow_head = find_line(narrow, "CHART ");
+  REQUIRE(narrow_head != nullptr);
+  CHECK(narrow_head->find("probe R 20.00  RX 10.75  TX 2.55") !=
+        std::string::npos);
+  CHECK(narrow_head->find("probe R 20.00 20.00") == std::string::npos);
+}
+
+TEST_CASE("watch render: coincident series alternate colors") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-game"));
+  for (auto& cs : conns[0].history[0]) {
+    cs.rtt_ms = 12.0;
+    cs.rtt_base_ms = 12.0;
+  }
+  const auto lines = render(conns, 118, 60, 0, 0, 4, false, true, true);
+  std::string plot;
+  bool in_rtt = false;
+  for (const std::string& line : lines) {
+    if (!in_rtt) {
+      if (line.find("CHART ") != std::string::npos &&
+          line.find("RTT (ms)") != std::string::npos) {
+        in_rtt = true;
+      }
+      continue;
+    }
+    if (line.find("\xE2\x95\xB0") != std::string::npos) {
+      break;
+    }
+    if (line.find("now") == std::string::npos) {
+      plot += line;
+    }
+  }
+  REQUIRE(!plot.empty());
+  CHECK(plot.find("38;5;220") != std::string::npos);  // RTT
+  CHECK(plot.find("38;5;78") != std::string::npos);   // base
+}
+
+TEST_CASE("watch render: ascii chart header stats align with utf8") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-game"));
+  const auto lines = render(conns, 118, 60, 0, 0, 0, false, false, false);
+  const std::string* head = find_line(lines, "CHART ");
+  REQUIRE(head != nullptr);
+  CHECK(head->find("probe R 20.00 20.00 20.00  RX 8.00 10.75 10.75  TX 2.00 "
+                   "2.55 2.55") != std::string::npos);
+  const std::string all = join_lines(lines);
+  CHECK(all.find("probe R 20.00 20.00 20.00  TCP bud 18.00 18.00 18.00  UDP "
+                 "cap 14.00 14.00 14.00") != std::string::npos);
+  CHECK(all.find("RTT 12.0 12.0 12.0  thr 22.0 22.0 22.0  base 2.0 2.0 2.0") !=
+        std::string::npos);
+  const std::string* axis = find_line(lines, "now");
+  REQUIRE(axis != nullptr);
+  CHECK(axis->find("-6s") != std::string::npos);
+  CHECK(axis->find("-4s") != std::string::npos);
+  CHECK(axis->find("-3s") == std::string::npos);
+  CHECK(axis->find("-1s") == std::string::npos);
+  const auto narrow = render(conns, 90, 60, 0, 0, 0, false, false, false);
+  const std::string* narrow_head = find_line(narrow, "CHART ");
+  REQUIRE(narrow_head != nullptr);
+  CHECK(narrow_head->find("probe R 20.00  RX 10.75  TX 2.55") !=
+        std::string::npos);
+}
+
+TEST_CASE("watch render: partial history anchors time axis to visible curve") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-game"));
+  conns[0].history[0].clear();
+  fill_history(&conns[0], 0, 52);
+  const auto ascii = render(conns, 118, 60, 0, 0, 0, false, false, false);
+  const std::string* axis = find_line(ascii, "now");
+  REQUIRE(axis != nullptr);
+  const std::string plain = strip_sgr(*axis);
+  const std::size_t p26 = plain.find("-26s");
+  const std::size_t p19 = plain.find("-19s");
+  const std::size_t p13 = plain.find("-13s");
+  const std::size_t p6 = plain.find("-6s");
+  const std::size_t pnow = plain.find("now");
+  REQUIRE(p26 != std::string::npos);
+  REQUIRE(p19 != std::string::npos);
+  REQUIRE(p13 != std::string::npos);
+  REQUIRE(p6 != std::string::npos);
+  REQUIRE(pnow != std::string::npos);
+  CHECK(p26 > 40);  // 起点锚在曲线实际左端, 不再贴着绘图区左缘.
+  CHECK(p26 < p19);
+  CHECK(p19 < p13);
+  CHECK(p13 < p6);
+  CHECK(p6 < pnow);
+  const auto utf8 = render(conns, 118, 60, 0, 0, 0, false, false, true);
+  const std::string* uaxis = find_line(utf8, "now");
+  REQUIRE(uaxis != nullptr);
+  const std::string uplain = strip_sgr(*uaxis);
+  CHECK(uplain.find("-26s") != std::string::npos);
+  CHECK(uplain.find("-19s") != std::string::npos);
+  CHECK(uplain.find("-13s") != std::string::npos);
+  CHECK(uplain.find("-6s") != std::string::npos);
+}
+
+TEST_CASE("watch render: ascii charts draw multi-series polylines") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-game"));
+  const auto lines = render(conns, 118, 60, 0, 0, 0, false, true, false);
+  std::string body;
+  bool in_chart = false;
+  for (const std::string& line : lines) {
+    if (line.find("CHART ") != std::string::npos) {
+      in_chart = true;
+      continue;
+    }
+    if (!in_chart) {
+      continue;
+    }
+    if (line.find("now") != std::string::npos) {
+      in_chart = false;
+      continue;
+    }
+    body += line;
+  }
+  REQUIRE(!body.empty());
+  CHECK(body.find('*') != std::string::npos);
+  CHECK(body.find('#') == std::string::npos);
+  CHECK(body.find("38;5;220") != std::string::npos);  // probe R
+  CHECK(body.find("38;5;75") != std::string::npos);   // RX
+  CHECK(body.find("38;5;141") != std::string::npos);  // TX
+  const auto plain = render(conns, 118, 60, 0, 0, 0, false, false, false);
+  REQUIRE(find_line(plain, "CHART ") != nullptr);
+  CHECK(join_lines(plain).find('*') != std::string::npos);
+  for (const unsigned char ch : join_lines(plain)) {
+    if (ch != '\n') {
+      CHECK(ch >= 0x20);
+      CHECK(ch <= 0x7e);
+    }
+  }
+}
+
+TEST_CASE("watch render: loss and peer loss charts switch series by FEC") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-game"));
+  conns[0].snap.slots[0].fec_enabled = 1;
+  for (auto& cs : conns[0].history[0]) {
+    cs.ploss_pct = 10.0;
+    cs.closs_pct = 1.0;
+    cs.hbloss_pct = 2.0;
+    cs.peer_ploss_pct = 20.0;
+    cs.peer_closs_pct = 3.0;
+    cs.peer_hbloss_pct = 4.0;
+  }
+  auto check_headers = [&](bool fec) {
+    conns[0].snap.slots[0].fec_enabled = fec ? 1 : 0;
+    const auto lines = render(conns, 118, 60, 0, 0, 0, false, false, true);
+    const std::string* local = nullptr;
+    const std::string* peer = nullptr;
+    for (const auto& line : lines) {
+      if (line.find("CHART ") == std::string::npos ||
+          line.find("loss (%)") == std::string::npos) {
+        continue;
+      }
+      if (line.find("peer loss") != std::string::npos) {
+        peer = &line;
+      } else {
+        local = &line;
+      }
+    }
+    REQUIRE(local != nullptr);
+    REQUIRE(peer != nullptr);
+    if (fec) {
+      CHECK(local->find("ploss 10.0 10.0 10.0  closs 1.0 1.0 1.0  hbloss "
+                        "2.0 2.0 2.0") != std::string::npos);
+      CHECK(peer->find("ploss 20.0 20.0 20.0  closs 3.0 3.0 3.0  hbloss "
+                       "4.0 4.0 4.0") != std::string::npos);
+    } else {
+      CHECK(local->find("hbloss 2.0 2.0 2.0") != std::string::npos);
+      CHECK(local->find("ploss") == std::string::npos);
+      CHECK(peer->find("hbloss 4.0 4.0 4.0") != std::string::npos);
+      CHECK(peer->find("ploss") == std::string::npos);
+    }
+  };
+  check_headers(true);
+  check_headers(false);
+}
+
+TEST_CASE("watch render: wide tall terminal fills available rows") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-game"));
+  const auto lines = render(conns, 270, 72);
+  CHECK(line_widths_ok(lines, 270));
+  REQUIRE(lines.size() == 72);
+  int last_content = -1;
+  for (int i = static_cast<int>(lines.size()) - 1; i >= 0; --i) {
+    const std::string plain = strip_sgr(lines[static_cast<std::size_t>(i)]);
+    if (plain.find_first_not_of(" \t") != std::string::npos) {
+      last_content = i;
+      break;
+    }
+  }
+  CHECK(last_content >= 70);
+}
+
+TEST_CASE("watch render: budgets hides TCP when too close to R") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-game"));
+  auto budgets_panel = [](const std::vector<std::string>& lines) {
+    std::pair<std::string, std::string> out;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+      if (lines[i].find("CHART ") == std::string::npos ||
+          lines[i].find("budgets (Mbps)") == std::string::npos) {
+        continue;
+      }
+      out.first = lines[i];
+      for (std::size_t j = i + 1; j < lines.size(); ++j) {
+        out.first += lines[j];
+        if (lines[j].find("\xE2\x95\xB0") != std::string::npos) {
+          break;
+        }
+        if (lines[j].find("now") == std::string::npos) {
+          out.second += lines[j];
+        }
+      }
+      break;
+    }
+    return out;
+  };
+  // 118x40 画图高 3 行, R=20 与 TCP=18 落在同一 Braille 格:
+  // TCP 不叠进 R 的格子, 避免变成同色双线.
+  const auto close = render(conns, 118, 40, 0, 0, 1, false, true, true);
+  const auto close_panel = budgets_panel(close);
+  REQUIRE(close_panel.first.find("budgets (Mbps)") != std::string::npos);
+  CHECK(close_panel.first.find("38;5;78") != std::string::npos);  // 图例
+  CHECK(close_panel.second.find("38;5;220") != std::string::npos);  // R
+  CHECK(close_panel.second.find("38;5;78") == std::string::npos);   // TCP 被遮
+  CHECK(close_panel.second.find("38;5;75") != std::string::npos);   // UDP cap
+  // 拉开到不同格后绿色 TCP budget 恢复.
+  for (auto& cs : conns[0].history[0]) {
+    cs.tcp_mbps = 10.0;
+  }
+  const auto sep = render(conns, 118, 40, 0, 0, 1, false, true, true);
+  CHECK(budgets_panel(sep).second.find("38;5;78") != std::string::npos);
+}
+
+TEST_CASE("watch render: wide terminal tiles all five charts") {
   std::vector<Conn> conns;
   conns.push_back(make_client("cli-game"));
   const auto wide = render(conns, 220, 60);
   CHECK(line_widths_ok(wide, 220));
   CHECK(wide.size() == 60);
   const std::string all = join_lines(wide);
-  for (const char* name :
-       {"link + TX/RX (Mbps)", "TCP budget (Mbps)", "TX throughput (Mbps)",
-        "RX throughput (Mbps)", "RTT (ms)", "loss (%)"}) {
+  for (const char* name : {"link + TX/RX (Mbps)", "budgets (Mbps)", "RTT (ms)",
+                           "loss (%)", "peer loss (%)"}) {
     CHECK(all.find(name) != std::string::npos);
   }
+  CHECK(all.find("TX throughput") == std::string::npos);
+  CHECK(all.find("RX throughput") == std::string::npos);
   int chart_count = 0;
   for (const auto& l : wide) {
     const std::size_t p = l.find("CHART ");
@@ -1064,12 +1503,32 @@ TEST_CASE("watch render: wide terminal tiles all six charts") {
       }
     }
   }
-  CHECK(chart_count == 6);
+  CHECK(chart_count == 5);
+  // 2 列平铺配对: 第二行 loss 与 peer loss 同排便于对比, 最后一行 RTT 独占整行.
+  bool loss_peer_same_row = false;
+  bool rtt_alone = false;
+  for (const auto& l : wide) {
+    if (l.find("CHART ") == std::string::npos) {
+      continue;
+    }
+    const bool has_loss = l.find("loss (%)") != std::string::npos;
+    const bool has_peer = l.find("peer loss (%)") != std::string::npos;
+    const bool has_rtt = l.find("RTT (ms)") != std::string::npos;
+    if (has_loss && has_peer) {
+      loss_peer_same_row = true;
+    }
+    if (has_rtt) {
+      const std::size_t p = l.find("CHART ");
+      rtt_alone = l.find("CHART ", p + 6) == std::string::npos;
+    }
+  }
+  CHECK(loss_peer_same_row);
+  CHECK(rtt_alone);
   // 宽屏 OVERVIEW 吃满宽度: 从 ROLE 起的字段簇靠右, WIN 贴近右边框.
   const std::string* ov_head = find_line(wide, "INSTANCE");
   REQUIRE(ov_head != nullptr);
   CHECK(ov_head->find("WIN") >= 220 - 10);
-  // 159 列但够高: 不够两列宽, 改为单列纵向叠图, 6 个指标全部出现.
+  // 159 列但够高: 不够两列宽, 改为单列纵向叠图, 5 个指标全部出现.
   const auto narrow = render(conns, 159, 60);
   CHECK(line_widths_ok(narrow, 159));
   int narrow_count = 0;
@@ -1078,7 +1537,7 @@ TEST_CASE("watch render: wide terminal tiles all six charts") {
       ++narrow_count;
     }
   }
-  CHECK(narrow_count == 6);
+  CHECK(narrow_count == 5);
 }
 
 TEST_CASE("watch render: wide tile gap is filled with panel background") {
@@ -1108,9 +1567,8 @@ TEST_CASE("watch render: tall narrow terminal stacks charts vertically") {
   CHECK(line_widths_ok(tall, 118));
   CHECK(tall.size() == 60);
   const std::string all = join_lines(tall);
-  for (const char* name :
-       {"link + TX/RX (Mbps)", "TCP budget (Mbps)", "TX throughput (Mbps)",
-        "RX throughput (Mbps)", "RTT (ms)", "loss (%)"}) {
+  for (const char* name : {"link + TX/RX (Mbps)", "budgets (Mbps)", "RTT (ms)",
+                           "loss (%)", "peer loss (%)"}) {
     CHECK(all.find(name) != std::string::npos);
   }
   int chart_count = 0;
@@ -1119,7 +1577,7 @@ TEST_CASE("watch render: tall narrow terminal stacks charts vertically") {
       ++chart_count;
     }
   }
-  CHECK(chart_count == 6);
+  CHECK(chart_count == 5);
   CHECK(all.find("DETAIL") != std::string::npos);
   // 中等高度窄终端先排 2 到 3 张图, 不会只剩一张.
   const auto mid = render(conns, 90, 30);
@@ -1130,7 +1588,7 @@ TEST_CASE("watch render: tall narrow terminal stacks charts vertically") {
     }
   }
   CHECK(mid_count >= 2);
-  CHECK(mid_count < 6);
+  CHECK(mid_count < 5);
   CHECK(line_widths_ok(mid, 90));
   // 120x30 宽屏优先保住 DETAIL: 只留一张图, 不为了叠图挤掉明细.
   std::vector<Conn> two;

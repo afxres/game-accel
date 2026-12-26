@@ -8,12 +8,12 @@
 // Local monitor snapshots shared by tunnel processes and `ga watch`.
 //
 // 这是同版本内部协议: 线上只在本机 Unix socket 上传输, 两端必须来自同一个
-// 二进制. 因此结构体按本机 ABI 直接编码, 但带 magic, 协议版本, 构建 hash
+// 二进制. 因此结构体按本机 ABI 直接编码, 但带 magic, 协议版本, build id
 // 校验; 任何一项不一致都明确拒绝, 不留"同形不同字段"的静默错位.
 namespace ga::monitor {
 
 constexpr std::uint32_t kMagic = 0x47415731u;  // "GAW1"
-constexpr std::uint32_t kProtoVersion = 7;
+constexpr std::uint32_t kProtoVersion = 8;
 constexpr std::size_t kMaxWorkers = 64;
 constexpr std::size_t kBuildMax = 32;
 
@@ -33,7 +33,7 @@ struct SnapshotHeader {
   std::uint32_t reserved2 = 0;
   std::int64_t start_ns = 0;    // monotonic process start
   std::int64_t sampled_ns = 0;  // monotonic last publish
-  char build[kBuildMax] = {};   // GA_GIT_REV
+  char build[kBuildMax] = {};   // GA_BUILD_ID: short commit @ ISO build time
 };
 
 struct SlotSnapshot {
@@ -64,6 +64,9 @@ struct SlotSnapshot {
   double rloss_pct = -1.0;
   double ploss_pct = -1.0;
   double hbloss_pct = -1.0;
+  double peer_ploss_pct = -1.0;
+  double peer_closs_pct = -1.0;
+  double peer_hbloss_pct = -1.0;
 
   // Exit relay / local forward / socks5.
   std::uint32_t relay_flows = 0;
