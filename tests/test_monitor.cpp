@@ -94,3 +94,58 @@ TEST_CASE("monitor: snapshot encode/decode roundtrip and validation") {
   CHECK(ga::monitor::peek_frame_total(std::span<const std::uint8_t>(
             wire.data(), 4)) == static_cast<std::int32_t>(wire.size()));
 }
+
+TEST_CASE("monitor: decode validation guards and bad header fields") {
+  Snapshot s;
+  s.header.role = static_cast<std::uint32_t>(Role::kClient);
+  s.slots.resize(1);
+  s.slots[0].active = 1;
+  s.slots[0].rx_mbps = 3.5;
+  const std::vector<std::uint8_t> wire = ga::monitor::encode_snapshot(s);
+  REQUIRE(!wire.empty());
+
+  Snapshot out;
+  std::string err;
+  CHECK_FALSE(ga::monitor::decode_snapshot(wire, nullptr, &err));
+  CHECK(err == "decode: null output");
+
+  err.clear();
+  CHECK_FALSE(ga::monitor::decode_snapshot(
+      std::span<const std::uint8_t>(wire.data(), 3), &out, &err));
+  CHECK(err.find("short frame") != std::string::npos);
+
+  auto mutate_header = [&](void (*fn)(ga::monitor::SnapshotHeader*)) {
+    std::vector<std::uint8_t> bad = wire;
+    ga::monitor::SnapshotHeader hdr{};
+    std::memcpy(&hdr, bad.data() + 4, sizeof(hdr));
+    fn(&hdr);
+    std::memcpy(bad.data() + 4, &hdr, sizeof(hdr));
+    std::string e;
+    CHECK_FALSE(ga::monitor::decode_snapshot(bad, &out, &e));
+    return e;
+  };
+  err = mutate_header([](ga::monitor::SnapshotHeader* h) { h->role = 99; });
+  CHECK(err.find("bad role") != std::string::npos);
+  err = mutate_header([](ga::monitor::SnapshotHeader* h) { h->workers = 0; });
+  CHECK(err.find("bad worker count") != std::string::npos);
+  err = mutate_header(
+      [](ga::monitor::SnapshotHeader* h) { h->workers = ga::monitor::kMaxWorkers + 1; });
+  CHECK(err.find("bad worker count") != std::string::npos);
+  err = mutate_header([](ga::monitor::SnapshotHeader* h) { h->workers = 2; });
+  CHECK(err.find("payload size mismatch") != std::string::npos);
+
+  Snapshot empty;
+  empty.slots.clear();
+  CHECK(ga::monitor::encode_snapshot(empty).empty());
+  Snapshot too_many;
+  too_many.slots.resize(ga::monitor::kMaxWorkers + 1);
+  CHECK(ga::monitor::encode_snapshot(too_many).empty());
+
+  std::vector<std::uint8_t> tiny(4, 0);
+  std::uint32_t small = 1;
+  std::memcpy(tiny.data(), &small, sizeof(small));
+  CHECK(ga::monitor::peek_frame_total(tiny) == -1);
+  std::uint32_t huge = 0x7fffffffu;
+  std::memcpy(tiny.data(), &huge, sizeof(huge));
+  CHECK(ga::monitor::peek_frame_total(tiny) == -1);
+}

@@ -788,4 +788,31 @@ TEST_SUITE("adaptive relay sender") {
     // 首批包仍能经关键流发出去, 淘汰只丢节奏状态.
     CHECK(snd->poll(t0 + 1'000'000'000, &out) > 0);
   }
+
+  TEST_CASE("pacer 开启时 flush 走 tagged 出口并吐出排队帧") {
+    SessionPair f;
+    REQUIRE(f.ready);
+    BlockConfig sc = adaptive_cfg();
+    auto snd = std::make_unique<LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    const std::int64_t t0 = 14'000'000'000;
+    snd->enable_pacing(ga::wire::PaceConfig{}, t0);
+    const std::vector<std::uint8_t> pkt(120, 0x5b);
+    snd->add(ga::fec::kAdaptiveMode, pkt, t0, 1);
+    std::vector<std::vector<std::uint8_t>> out;
+    const int n = snd->flush(t0 + 20'000'000, &out);
+    CHECK(n > 0);
+    CHECK(out.size() >= static_cast<std::size_t>(n));
+    bool saw_shard = false;
+    for (const auto& dg : out) {
+      ga::crypto::OuterHeader oh;
+      std::span<const std::uint8_t> body;
+      if (f.rx->unwrap(dg, &oh, &body) &&
+          oh.kind == ga::crypto::kOuterKindShard) {
+        saw_shard = true;
+      }
+    }
+    CHECK(saw_shard);
+    CHECK(snd->idle());
+  }
 }

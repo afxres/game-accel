@@ -364,4 +364,98 @@ using ga::test::psk_filled;
     CHECK(hi.done());
     CHECK(hr.done());
   }
+
+  TEST_CASE("handshake helpers reject short and null inputs") {
+    const ga::crypto::Psk psk = psk_filled(1);
+    std::array<std::uint8_t, ga::crypto::kTagLen> tag{};
+    tag.fill(0x5a);
+    std::array<std::uint8_t, ga::crypto::kTagLen> mac{};
+    CHECK_FALSE(ga::crypto::compute_init_mac1(
+        psk, std::span<const std::uint8_t>(), mac));
+
+    std::array<std::uint8_t, ga::crypto::kSaltLen + ga::crypto::kTagLen - 1>
+        short_frame{};
+    CHECK_FALSE(ga::crypto::cover_frame(psk, short_frame));
+
+    ga::crypto::InitMsg init_msg;
+    CHECK_FALSE(ga::crypto::encode_init(init_msg, nullptr));
+    std::array<std::uint8_t, ga::crypto::kInitLen - 1> short_init{};
+    ga::crypto::InitMsg decoded_init;
+    CHECK_FALSE(ga::crypto::decode_init(short_init, &decoded_init));
+    CHECK_FALSE(ga::crypto::decode_init(std::span<const std::uint8_t>(), nullptr));
+
+    ga::crypto::RespMsg resp_msg;
+    CHECK_FALSE(ga::crypto::encode_resp(resp_msg, nullptr));
+    std::array<std::uint8_t, ga::crypto::kRespLen - 1> short_resp{};
+    ga::crypto::RespMsg decoded_resp;
+    CHECK_FALSE(ga::crypto::decode_resp(short_resp, &decoded_resp));
+
+    ga::crypto::Key key{};
+    key.fill(0x33);
+    ga::crypto::Hash th{};
+    th.fill(0x44);
+    std::vector<std::uint8_t> finish;
+    CHECK_FALSE(ga::crypto::encode_finish(tag, key, th, nullptr));
+    std::array<std::uint8_t, 1> short_tag{};
+    CHECK_FALSE(ga::crypto::encode_finish(short_tag, key, th, &finish));
+    REQUIRE(ga::crypto::encode_finish(tag, key, th, &finish));
+    std::array<std::uint8_t, ga::crypto::kTagLen> got{};
+    CHECK(ga::crypto::decode_finish(finish, key, th, got));
+    CHECK(got == tag);
+    ga::crypto::Key wrong_key = key;
+    wrong_key[0] ^= 0x01;
+    CHECK_FALSE(ga::crypto::decode_finish(finish, wrong_key, th, got));
+    std::array<std::uint8_t, ga::crypto::kFinishLen - 1> short_finish{};
+    CHECK_FALSE(ga::crypto::decode_finish(short_finish, key, th, got));
+
+    ga::crypto::Key dh{};
+    CHECK_FALSE(ga::crypto::derive_keys(psk, {}, th, nullptr));
+    CHECK_FALSE(ga::crypto::derive_keys(
+        psk, std::span<const std::uint8_t>(dh.data(), dh.size()), {}, nullptr));
+    ga::crypto::wipe_key_schedule(nullptr);
+  }
+
+  TEST_CASE("covered INIT/RESP with valid cover and mac1 but bad body header") {
+    const ga::crypto::Psk psk = psk_filled(1);
+
+    // INIT: 先造一个 mac1 合法, 覆盖也合法的帧, 但在消息体头里写错类型.
+    Handshake hr(Role::kResponder, psk, 2);
+    ga::crypto::InitMsg m;
+    m.peer_id = 1;
+    m.timestamp_ns = 123;
+    std::vector<std::uint8_t> init;
+    REQUIRE(ga::crypto::encode_init(m, &init));
+    REQUIRE(init.size() >= ga::crypto::kInitPrefixLen);
+    init[ga::crypto::kSaltLen] ^= 0xFFu;
+    std::array<std::uint8_t, ga::crypto::kTagLen> mac{};
+    REQUIRE(ga::crypto::compute_init_mac1(psk, init, mac));
+    init.insert(init.end(), mac.begin(), mac.end());
+    REQUIRE(init.size() >= ga::crypto::kHsMinLen);
+    REQUIRE(init.size() <= ga::crypto::kHsMaxLen);
+    REQUIRE(ga::crypto::cover_frame(psk, init));
+    std::vector<std::uint8_t> reply;
+    CHECK(hr.feed(init, &reply) == Step::kIgnored);
+    CHECK(reply.empty());
+    CHECK(hr.state() == Handshake::State::kIdle);
+    CHECK_FALSE(hr.failed());
+
+    // RESP: 解覆盖后改坏消息体头, 再用同一 salt 盖回去.
+    Handshake hi(Role::kInitiator, psk, 1);
+    Handshake hr2(Role::kResponder, psk, 2);
+    std::vector<std::uint8_t> client_init;
+    std::vector<std::uint8_t> resp;
+    REQUIRE(hi.begin(&client_init));
+    REQUIRE(hr2.feed(client_init, &resp) == Step::kOk);
+    std::vector<std::uint8_t> bad = resp;
+    REQUIRE(ga::crypto::cover_frame(psk, bad));
+    bad[ga::crypto::kSaltLen] ^= 0xFFu;
+    REQUIRE(ga::crypto::cover_frame(psk, bad));
+    std::vector<std::uint8_t> fin;
+    CHECK(hi.feed(bad, &fin) == Step::kIgnored);
+    CHECK(fin.empty());
+    CHECK(hi.state() == Handshake::State::kWaitResp);
+    CHECK(hi.key_confirm_failures() == 0);
+    REQUIRE(hi.feed(resp, &fin) == Step::kOk);
+    CHECK(hi.done());
+  }
 }

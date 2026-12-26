@@ -203,3 +203,53 @@ TEST_CASE("monitor: hub clamps workers and watch server validates path") {
   server.stop();
   CHECK(::rmdir(dir) == 0);
 }
+
+TEST_CASE("monitor: watch server rejects directory path and drops bad clients") {
+  char dir[] = "/tmp/ga-hub-drop-XXXXXX";
+  REQUIRE(::mkdtemp(dir) != nullptr);
+  MonitorHub hub(Role::kServer, 1, "hub-drop");
+  WatchServer server;
+  std::string err;
+  CHECK_FALSE(server.start(&hub, std::string(dir), &err));
+  CHECK(err.find("unlink") != std::string::npos);
+
+  const std::string path = std::string(dir) + "/monitor.sock";
+  REQUIRE(server.start(&hub, path, &err));
+
+  const int c1 = connect_test_unix(path);
+  REQUIRE(c1 >= 0);
+  std::vector<std::uint8_t> wire;
+  REQUIRE(recv_frame(c1, &wire));
+  // 半关闭写端: 服务端读到 EOF 后把这条连接丢掉, 不能卡住后续广播.
+  ::shutdown(c1, SHUT_WR);
+  ::usleep(150'000);
+
+  SlotSnapshot slot;
+  slot.rx_mbps = 7.5;
+  hub.publish(0, slot);
+  ::usleep(150'000);
+
+  const int c2 = connect_test_unix(path);
+  REQUIRE(c2 >= 0);
+  REQUIRE(recv_frame(c2, &wire));
+  Snapshot s;
+  REQUIRE(ga::monitor::decode_snapshot(wire, &s, &err));
+  CHECK(s.slots[0].active == 1);
+  CHECK(s.slots[0].rx_mbps == doctest::Approx(7.5));
+
+  // 直接关掉对端后继续广播: 发送失败只丢这一条连接, 新连接仍能收到快照.
+  ::close(c2);
+  slot.rx_mbps = 8.5;
+  hub.publish(0, slot);
+  ::usleep(150'000);
+  const int c3 = connect_test_unix(path);
+  REQUIRE(c3 >= 0);
+  REQUIRE(recv_frame(c3, &wire));
+  REQUIRE(ga::monitor::decode_snapshot(wire, &s, &err));
+  CHECK(s.slots[0].rx_mbps == doctest::Approx(8.5));
+
+  ::close(c3);
+  ::close(c1);
+  server.stop();
+  CHECK(::rmdir(dir) == 0);
+}

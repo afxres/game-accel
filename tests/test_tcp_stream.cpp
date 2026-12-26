@@ -14,6 +14,7 @@
 #include "doctest.h"
 #include "proxy/socks5.h"
 #include "proxy/tcp_stream.h"
+#include "support/net.h"
 #include "wire/link_budget.h"
 
 using ga::proxy::TcpStreamManager;
@@ -1018,4 +1019,353 @@ TEST_CASE("TcpStreamManager: RTO 重传 DATA/FIN 与快速重传只补缺口") {
     CHECK(retx.payload[0] == 0x22);
     ::close(sv[1]);
   }
+}
+
+TEST_CASE("TcpStreamManager: 发送回调失败计入 send_fail, 空 sender 不误计") {
+  int sv[2] = {-1, -1};
+  REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  int calls = 0;
+  auto sender = [&](std::span<const std::uint8_t>) {
+    ++calls;
+    return false;
+  };
+  TcpStreamManager::Config cfg;
+  TcpStreamManager mgr(cfg, sender);
+  mgr.link_up(0);
+  mgr.on_local_connect(sv[0], socks_target(), 0);
+  CHECK(calls == 1);
+  CHECK(mgr.stats().send_fail == 1);
+  CHECK(mgr.active_streams() == 1);
+  CHECK(mgr.has_pending_open());
+
+  ga::proxy::tcp::Frame ok;
+  ok.type = ga::proxy::tcp::kFrameOpenOk;
+  ok.stream_id = 1;
+  mgr.on_frame(encode_or_fail(ok), 1 * kMs);
+  std::uint8_t rep[10] = {};
+  REQUIRE(::recv(sv[1], rep, sizeof(rep), 0) ==
+          static_cast<ssize_t>(sizeof(rep)));
+  CHECK(rep[1] == ga::proxy::kRepSuccess);
+  CHECK(mgr.stats().open_ok == 1);
+  CHECK(mgr.stats().send_fail == 2);
+
+  const std::vector<std::uint8_t> data = {'a', 'b', 'c', 'd'};
+  REQUIRE(::send(sv[1], data.data(), data.size(), 0) ==
+          static_cast<ssize_t>(data.size()));
+  mgr.poll(2 * kMs);
+  CHECK(mgr.stats().tx_data_bytes == data.size());
+  CHECK(mgr.stats().send_fail == 3);
+
+  const int calls_before = calls;
+  const std::uint8_t one = 'e';
+  mgr.set_sender({});
+  REQUIRE(::send(sv[1], &one, 1, 0) == 1);
+  mgr.poll(3 * kMs);
+  CHECK(calls == calls_before);
+  CHECK(mgr.stats().send_fail == 3);
+  CHECK(mgr.stats().tx_data_bytes == data.size() + 1);
+  ::close(sv[1]);
+}
+
+TEST_CASE("TcpStreamManager: 窗口满与令牌不足都限流并给出下一死线") {
+  {
+    TcpStreamManager::Config cfg;
+    cfg.min_window_bytes = 1024;
+    cfg.max_window_bytes = 1024;
+    cfg.max_total_window_bytes = 1024;
+    std::vector<std::vector<std::uint8_t>> sent;
+    auto sender = [&](std::span<const std::uint8_t> frame) {
+      sent.emplace_back(frame.begin(), frame.end());
+      return true;
+    };
+    TcpStreamManager mgr(cfg, sender);
+    mgr.link_up(0);
+    int sv[2] = {-1, -1};
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    open_stream_ok(&mgr, sv, 1, 0);
+    sent.clear();
+
+    const std::vector<std::uint8_t> data(4096, 0x11);
+    REQUIRE(::send(sv[1], data.data(), data.size(), 0) ==
+            static_cast<ssize_t>(data.size()));
+    mgr.poll(1 * kMs);
+    CHECK(mgr.stats().tx_data_bytes == 1024);
+    CHECK(mgr.stats().window_limited >= 1);
+
+    std::vector<pollfd> pfds;
+    mgr.append_pollfds(&pfds, 2 * kMs);
+    bool saw_local_pollin = false;
+    for (const pollfd& p : pfds) {
+      if (p.fd == sv[0] && (p.events & POLLIN) != 0) {
+        saw_local_pollin = true;
+      }
+    }
+    CHECK_FALSE(saw_local_pollin);
+    ::close(sv[1]);
+  }
+
+  {
+    TcpStreamManager::Config cfg;
+    cfg.rate_cap_bytes_per_sec = 1500.0;
+    cfg.min_token_burst_bytes = 1500;
+    cfg.max_token_burst_bytes = 1500;
+    cfg.min_window_bytes = 64 * 1024;
+    cfg.max_window_bytes = 64 * 1024;
+    cfg.max_total_window_bytes = 64 * 1024;
+    std::vector<std::vector<std::uint8_t>> sent;
+    auto sender = [&](std::span<const std::uint8_t> frame) {
+      sent.emplace_back(frame.begin(), frame.end());
+      return true;
+    };
+    TcpStreamManager mgr(cfg, sender);
+    mgr.link_up(0);
+    int sv[2] = {-1, -1};
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    open_stream_ok(&mgr, sv, 1, 0);
+    sent.clear();
+
+    const std::vector<std::uint8_t> data(2000, 0x22);
+    REQUIRE(::send(sv[1], data.data(), data.size(), 0) ==
+            static_cast<ssize_t>(data.size()));
+    mgr.poll(1 * kMs);
+    CHECK(mgr.stats().tx_data_bytes == ga::proxy::tcp::kMaxChunk);
+    CHECK(mgr.stats().throttle_waits >= 1);
+    const std::int64_t first_deadline = mgr.next_deadline_ns(1 * kMs);
+    CHECK(first_deadline > 1 * kMs);
+    CHECK(first_deadline <= 401 * kMs);
+
+    // 推进到 RTO 之后但令牌仍不够: 重传留在队列里, 死线也要给出.
+    const std::int64_t rto_now =
+        1 * kMs + ga::proxy::tcp::kDefaultRtoNs + 1 * kMs;
+    mgr.poll(rto_now);
+    CHECK(mgr.stats().retx_frames == 0);
+    const std::int64_t retx_deadline = mgr.next_deadline_ns(rto_now);
+    CHECK(retx_deadline > rto_now);
+    CHECK(retx_deadline <= rto_now + 800 * kMs);
+    ::close(sv[1]);
+  }
+}
+
+TEST_CASE("TcpStreamManager: 预算暂停时停发并让死线指向解除时刻") {
+  auto budget = std::make_shared<LinkBudget>();
+  ga::wire::LinkBudgetConfig c = LinkBudget::default_config();
+  c.probe.initial_bps = 20'000'000.0;
+  c.probe.min_bps = 1'000'000.0;
+  budget->configure(c, 0);
+  budget->note_backlog(1 * kMs);
+  budget->on_rtt_sample(3 * kMs, 1 * kMs);
+  budget->tick(100 * kMs);
+  budget->note_backlog(200 * kMs);
+  budget->on_rtt_sample(60 * kMs, 200 * kMs);
+  budget->note_backlog(300 * kMs);
+  budget->on_rtt_sample(3 * kMs, 300 * kMs);
+  budget->note_backlog(400 * kMs);
+  budget->on_rtt_sample(60 * kMs, 400 * kMs);
+  budget->note_backlog(500 * kMs);
+  budget->on_rtt_sample(60 * kMs, 500 * kMs);
+  const std::int64_t paused_at = 500 * kMs;
+  REQUIRE(budget->paused(paused_at));
+  REQUIRE(budget->paused_until_ns() > paused_at);
+
+  std::vector<std::vector<std::uint8_t>> sent;
+  auto sender = [&](std::span<const std::uint8_t> frame) {
+    sent.emplace_back(frame.begin(), frame.end());
+    return true;
+  };
+  TcpStreamManager::Config cfg;
+  cfg.link_budget = budget;
+  TcpStreamManager mgr(cfg, sender);
+  mgr.link_up(paused_at);
+  int sv[2] = {-1, -1};
+  REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  open_stream_ok(&mgr, sv, 1, paused_at);
+  sent.clear();
+
+  const std::vector<std::uint8_t> data(100, 0x33);
+  REQUIRE(::send(sv[1], data.data(), data.size(), 0) ==
+          static_cast<ssize_t>(data.size()));
+  mgr.poll(paused_at);
+  CHECK(mgr.stats().tx_data_bytes == 0);
+  CHECK(mgr.stats().throttle_waits == 0);
+
+  std::vector<pollfd> pfds;
+  mgr.append_pollfds(&pfds, paused_at);
+  bool saw_local_pollin = false;
+  for (const pollfd& p : pfds) {
+    if (p.fd == sv[0] && (p.events & POLLIN) != 0) {
+      saw_local_pollin = true;
+    }
+  }
+  CHECK_FALSE(saw_local_pollin);
+  const std::int64_t deadline = mgr.next_deadline_ns(paused_at);
+  CHECK(deadline > paused_at);
+  CHECK(deadline <= budget->paused_until_ns());
+
+  const std::int64_t resumed = budget->paused_until_ns() + 1 * kMs;
+  mgr.poll(resumed);
+  CHECK(mgr.stats().tx_data_bytes == data.size());
+  ::close(sv[1]);
+}
+
+TEST_CASE("TcpStreamManager: OPEN 失败墓碑过旧时先淘汰最老一条") {
+  TcpStreamManager::Config cfg;
+  cfg.server = true;
+  cfg.max_streams = 1;
+  std::vector<std::vector<std::uint8_t>> sent;
+  auto sender = [&](std::span<const std::uint8_t> frame) {
+    sent.emplace_back(frame.begin(), frame.end());
+    return true;
+  };
+  TcpStreamManager mgr(cfg, sender);
+  mgr.link_up(0);
+
+  const std::uint16_t dead_port = free_loopback_port();
+  REQUIRE(dead_port != 0);
+  auto open_for = [&](std::uint32_t id, std::int64_t t) {
+    ga::proxy::tcp::Frame open;
+    open.type = ga::proxy::tcp::kFrameOpen;
+    open.stream_id = id;
+    open.target = ipv4_target(dead_port);
+    mgr.on_frame(encode_or_fail(open), t);
+    mgr.poll(t + 5 * kMs);
+  };
+
+  const int tombstones = 18;  // max_streams * 2 + 16
+  for (int i = 1; i <= tombstones; ++i) {
+    open_for(static_cast<std::uint32_t>(i), static_cast<std::int64_t>(i) * 10 * kMs);
+  }
+  CHECK(mgr.stats().open_fail == tombstones);
+  CHECK(mgr.stats().duplicate_open == 0);
+
+  // 第 19 条墓碑插入前先淘汰最老的 id=1; 再发 id=1 必须重连, 而不是命中旧墓碑.
+  open_for(19, 200 * kMs);
+  CHECK(mgr.stats().open_fail == tombstones + 1);
+  open_for(1, 210 * kMs);
+  CHECK(mgr.stats().duplicate_open == 0);
+  CHECK(mgr.stats().open_fail == tombstones + 2);
+
+  // 最近插入的墓碑仍在, 重复 OPEN 复用缓存的 OPEN_ERR.
+  ga::proxy::tcp::Frame again;
+  again.type = ga::proxy::tcp::kFrameOpen;
+  again.stream_id = 19;
+  again.target = ipv4_target(dead_port);
+  mgr.on_frame(encode_or_fail(again), 220 * kMs);
+  CHECK(mgr.stats().duplicate_open == 1);
+  ga::proxy::tcp::Frame err;
+  REQUIRE(ga::proxy::tcp::decode_frame(sent.back(), &err));
+  CHECK(err.type == ga::proxy::tcp::kFrameOpenErr);
+  CHECK(err.stream_id == 19);
+}
+
+TEST_CASE("TcpStreamManager: 未打开流上的 DATA/ACK/FIN 计 bad_frames, RST 通知应用") {
+  TcpStreamManager::Config cfg;
+  std::vector<std::vector<std::uint8_t>> sent;
+  auto sender = [&](std::span<const std::uint8_t> frame) {
+    sent.emplace_back(frame.begin(), frame.end());
+    return true;
+  };
+  TcpStreamManager mgr(cfg, sender);
+  mgr.link_up(0);
+  int sv[2] = {-1, -1};
+  REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  mgr.on_local_connect(sv[0], socks_target(), 0);
+
+  auto push = [&](const ga::proxy::tcp::Frame& f, std::int64_t t) {
+    mgr.on_frame(encode_or_fail(f), t);
+  };
+  ga::proxy::tcp::Frame f;
+  f.type = ga::proxy::tcp::kFrameData;
+  f.stream_id = 1;
+  f.payload = {1, 2};
+  push(f, 1 * kMs);
+  f = {};
+  f.type = ga::proxy::tcp::kFrameAck;
+  f.stream_id = 1;
+  push(f, 1 * kMs);
+  f = {};
+  f.type = ga::proxy::tcp::kFrameFin;
+  f.stream_id = 1;
+  push(f, 1 * kMs);
+  CHECK(mgr.stats().bad_frames == 3);
+  CHECK(mgr.active_streams() == 1);
+
+  f = {};
+  f.type = ga::proxy::tcp::kFrameRst;
+  f.stream_id = 1;
+  push(f, 2 * kMs);
+  CHECK(mgr.stats().open_fail == 1);
+  CHECK(mgr.stats().reset_recv == 1);
+  CHECK(mgr.active_streams() == 0);
+  std::uint8_t rep[10] = {};
+  REQUIRE(::recv(sv[1], rep, sizeof(rep), 0) ==
+          static_cast<ssize_t>(sizeof(rep)));
+  CHECK(rep[1] == ga::proxy::kRepGeneralFailure);
+  CHECK(::recv(sv[1], rep, 1, 0) == 0);
+  ::close(sv[1]);
+}
+
+TEST_CASE("TcpStreamManager: 服务端目标解析回调成功与失败") {
+  std::uint16_t port = 0;
+  const int lfd = make_tcp_listener(&port);
+  REQUIRE(lfd >= 0);
+  TcpStreamManager::Config cfg;
+  cfg.server = true;
+  std::vector<std::vector<std::uint8_t>> sent;
+  auto sender = [&](std::span<const std::uint8_t> frame) {
+    sent.emplace_back(frame.begin(), frame.end());
+    return true;
+  };
+
+  int calls = 0;
+  TcpStreamManager mgr(
+      cfg, sender,
+      [&](std::span<const std::uint8_t>, std::int64_t, sockaddr_storage* out) {
+        ++calls;
+        *out = ga::test::loopback_addr(port);
+        return true;
+      });
+  mgr.link_up(0);
+  ga::proxy::tcp::Frame open;
+  open.type = ga::proxy::tcp::kFrameOpen;
+  open.stream_id = 3;
+  open.target = ipv4_target(port);
+  mgr.on_frame(encode_or_fail(open), 0);
+  int tfd = -1;
+  for (int i = 0; i < 100 && tfd < 0; ++i) {
+    mgr.poll(i * kMs);
+    tfd = ::accept(lfd, nullptr, nullptr);
+    if (tfd < 0) {
+      ::usleep(1000);
+    }
+  }
+  REQUIRE(tfd >= 0);
+  mgr.poll(20 * kMs);
+  CHECK(calls == 1);
+  CHECK(mgr.stats().open_ok == 1);
+
+  int calls2 = 0;
+  std::vector<std::vector<std::uint8_t>> sent2;
+  auto sender2 = [&](std::span<const std::uint8_t> frame) {
+    sent2.emplace_back(frame.begin(), frame.end());
+    return true;
+  };
+  TcpStreamManager m2(
+      cfg, sender2,
+      [&](std::span<const std::uint8_t>, std::int64_t, sockaddr_storage*) {
+        ++calls2;
+        return false;
+      });
+  m2.link_up(0);
+  open.stream_id = 4;
+  m2.on_frame(encode_or_fail(open), 0);
+  CHECK(calls2 == 1);
+  CHECK(m2.stats().open_fail == 1);
+  CHECK(m2.stats().connect_fail == 1);
+  ga::proxy::tcp::Frame err;
+  REQUIRE(ga::proxy::tcp::decode_frame(sent2.back(), &err));
+  CHECK(err.type == ga::proxy::tcp::kFrameOpenErr);
+  CHECK(err.stream_id == 4);
+  CHECK(err.rep == ga::proxy::kRepHostUnreachable);
+  ::close(tfd);
+  ::close(lfd);
 }

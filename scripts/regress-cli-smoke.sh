@@ -115,4 +115,58 @@ for attempt in 1 2 3 4 5; do
 done
 [ "$ok" -eq 1 ] || fail "udp-echo loopback (3 sent, 0 lost)"
 
+# watch 的纯参数路径不需要真实 socket.
+expect_status 0 "$BIN" watch --help
+expect_status 2 "$BIN" watch --refresh-ms 50
+expect_status 2 "$BIN" watch --refresh-ms
+expect_status 2 "$BIN" watch --bogus
+expect_status 2 "$BIN" watch --recent-average --socket "$TMP/missing.sock"
+expect_status 1 "$BIN" watch --once --socket "$TMP/missing.sock"
+
+if [ -n "$SERVER_PID" ]; then
+  kill "$SERVER_PID" 2>/dev/null || true
+  wait "$SERVER_PID" 2>/dev/null || true
+  SERVER_PID=
+fi
+
+# tunnel-client 探测模式回环: 无本地入口, 记录层 echo + 探测统计.
+# 额外参数由调用方传入 (例如 --fec ...), 第二个参数检查服务端日志.
+tunnel_probe_loop() {
+  local want_server=$1
+  shift
+  local extra=("$@")
+  local ok=0 attempt port
+  for attempt in 1 2 3 4 5; do
+    port=$((22000 + ($$ + attempt * 7919) % 20000))
+    "$BIN" tunnel-server --listen "$port" --bind 127.0.0.1 --cable udp \
+      --psk-hex "$hex" --workers 1 >"$TMP/probe-srv.log" 2>&1 &
+    SERVER_PID=$!
+    sleep 0.15
+    if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+      SERVER_PID=
+      continue
+    fi
+    if timeout 10 "$BIN" tunnel-client --peer "127.0.0.1:$port" --cable udp \
+      --psk-hex "$hex" --count 5 --interval-ms 5 --timeout-ms 3000 \
+      "${extra[@]}" >"$TMP/probe-cli.log" 2>&1 &&
+      grep -q "done: 5 sent, 5 echoed, 0 lost" "$TMP/probe-cli.log" &&
+      { [ -z "$want_server" ] || grep -q "$want_server" "$TMP/probe-srv.log"; }; then
+      ok=1
+      kill "$SERVER_PID" 2>/dev/null || true
+      wait "$SERVER_PID" 2>/dev/null || true
+      SERVER_PID=
+      break
+    fi
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+    SERVER_PID=
+  done
+  [ "$ok" -eq 1 ]
+}
+
+tunnel_probe_loop "" ||
+  fail "tunnel-client probe loopback (5 sent, 5 echoed)"
+tunnel_probe_loop "fec negotiated" --fec --fec-m 3 --relay-class stream ||
+  fail "tunnel-client FEC probe loopback"
+
 echo "regress-cli-smoke: PASS"
