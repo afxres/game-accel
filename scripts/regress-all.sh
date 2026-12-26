@@ -3,7 +3,7 @@
 # 全量门禁入口: 按档位串起体检, 单测与回归, 跑完汇总失败项.
 #
 # 档位:
-#   quick     体检 + build + ctest + 4 个极快 rootless 回归, 不需要 root
+#   quick     体检 + build + ctest + 极快 rootless 回归, 不需要 root
 #   standard  quick + rootless rekey + 其余不耗时 root 回归, 需要 root
 #   full      standard + 耗时统计/压测/soak 回归, 需要 root
 #
@@ -17,7 +17,7 @@ ROOT=$(readlink -f "$(dirname "$0")/..")
 BIN="$ROOT/build/ga"
 TIMEOUT_S=${GA_REGRESS_TIMEOUT:-600}
 
-QUICK_SCRIPTS=(regress-relay regress-multi regress-log-period regress-watch)
+QUICK_SCRIPTS=(regress-relay regress-fullcone regress-multi regress-log-period regress-watch)
 ROOT_FAST_SCRIPTS=(
   regress-rst
   regress-open-fatal

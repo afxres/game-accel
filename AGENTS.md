@@ -30,6 +30,7 @@
 | 碰过什么 | 跑什么 | 查什么 | 要 root |
 |---|---|---|---|
 | 中继, 信封, 记录层 | `bash scripts/regress-relay.sh` | 完整链路 (SOCKS5 → 隧道 → 出口 → 目标), 超长丢弃, 无认证失败; 约 10 秒, 不碰 netns | 否 |
+| 动态 UDP 出口的 full-cone 语义 (`tunnel/exit_relay.*`, 流键) | `bash scripts/regress-fullcone.sh` | 同一本地源打两个不同目标时目标看到同一出口 IP:端口且两端流表各 1 条流 (端点无关映射); 未联系过的第三方直接打该出口端口, 本地源收到且信封源地址是第三方, 本地回包仍从同一出口端口出去 (端点无关过滤); 约 2 秒, 不碰 netns | 否 |
 | fakeTCP 承载 (`src/net/cable.cpp`, `src/carrier/`) | `sudo scripts/regress-rst.sh build/ga` + `sudo scripts/regress-open-fatal.sh build/ga` | 重建 netns lab; 伪造 RST 打不掉已建立连接; 两个客户端并发各落一个 worker; 单个 worker 的 `open()` 失败不带走整池 | 是 |
 | seq/ack 形状 (高水位 ACK, 模拟重传) | `sudo scripts/regress-retx.sh build/ga` | retx/dup 随丢包率变化 | 是 |
 | 部署脚本 (`deploy/`) | `bash scripts/regress-multi.sh` | profile 路径锚点, 默认防火墙名不互相覆盖, FEC 关掉时链路仍通 | 否 |
