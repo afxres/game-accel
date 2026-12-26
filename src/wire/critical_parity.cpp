@@ -21,8 +21,6 @@ void CriticalParityController::configure(std::uint8_t max_m,
   m_ = std::min<std::uint8_t>(initial_m, max_m_);
   have_base_ = false;
   have_sample_ = false;
-  sample_shard_ = 0.0;
-  sample_block_ = 0.0;
   sample_p_ = 0.0;
   sample_burst_ = false;
   changes_ = 0;
@@ -126,8 +124,6 @@ bool CriticalParityController::update(std::uint64_t settled, const Feedback& fb,
   // 不建槽位, 也就没有 expected), 此时不能拿"predicted=0"当突发证据.
   const bool bursty =
       m_ > 0 && deliver_evidence && q_obs >= 0.005 && q_obs > predicted * 2.0;
-  sample_shard_ = p_shard;
-  sample_block_ = q_obs;
   sample_p_ = p;
   sample_burst_ = bursty;
   have_sample_ = true;

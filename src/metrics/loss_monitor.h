@@ -16,6 +16,7 @@ struct Hist {
   std::uint32_t total = 0;
 
   void add(double ms);
+  // 仅单测使用.
   void reset();
   // 返回所在桶的上界 (保守取大). 空直方图返回 0.
   double quantile(double q) const;

@@ -67,8 +67,7 @@ inline Style strong_style(Style s) {
 
 class UiLine {
  public:
-  UiLine(int width, int bg, bool color)
-      : width_(std::max(0, width)), bg_(bg), color_(color) {}
+  UiLine(int width, bool color) : width_(std::max(0, width)), color_(color) {}
 
   int used() const { return col_; }
   int remaining() const { return width_ - col_; }
@@ -171,7 +170,6 @@ class UiLine {
   }
 
   int width_;
-  int bg_;
   bool color_;
   int col_ = 0;
   std::string out_;
@@ -197,10 +195,10 @@ void panel_body(std::vector<std::string>* out, const Theme& th,
                 const Glyphs& gl, int cols, Fn&& build) {
   const Styles st = make_styles(th);
   const int inner = std::max(0, cols - 6);
-  UiLine content(inner, th.panel, th.color);
+  UiLine content(inner, th.color);
   build(&content);
   const std::string c = content.finish(st.value, th.panel);
-  UiLine row(cols, th.bg, th.color);
+  UiLine row(cols, th.color);
   row.add(" ", st.value, th.bg);
   row.add(gl.v, st.border, th.panel);
   row.add(" ", st.value, th.panel);

@@ -88,7 +88,8 @@ class RateProbe {
                    bool have_delivered, double delivered_bps,
                    std::uint64_t sent_bytes, std::uint64_t dropped_bytes);
 
-  // 外部拥塞信号 (例如 TCP 侧测得高丢包率): 立即乘性退让 + 暂停窗口.
+  // 外部拥塞信号: 立即乘性退让 + 暂停窗口. 仅单测/嵌入用法直接注入, 生产
+  // 路径由 RTT 与交付比触发, 不调用本函数.
   void note_congestion(std::int64_t now_ns);
 
   bool congested(std::int64_t now_ns) const {

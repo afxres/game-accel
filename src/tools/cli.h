@@ -181,6 +181,7 @@ struct OptDef {
   OptScope scope = OptScope::kBoth;
 };
 
+// 仅供单测核对选项表; 生产路径不调用.
 std::span<const OptDef> tunnel_options();
 
 // 由上面的表渲染出的选项清单, usage() 直接打印. 传 kBoth 打全量;

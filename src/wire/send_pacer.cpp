@@ -38,10 +38,6 @@ double SendPacer::stream_rate_bps() const {
   return probe_.rate_bps() * cfg_.stream_share;
 }
 
-bool SendPacer::paused(std::int64_t now_ns) const {
-  return budget_ != nullptr ? budget_->paused(now_ns) : probe_.paused(now_ns);
-}
-
 std::int64_t SendPacer::paused_until_ns() const {
   return budget_ != nullptr ? budget_->paused_until_ns()
                             : probe_.paused_until_ns();

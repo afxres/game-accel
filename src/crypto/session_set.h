@@ -40,6 +40,7 @@ class SessionSet {
   // 确认超时 / 握手失败: 丢弃尚未确认的新代, 当前代不受影响.
   void drop_staged();
 
+  // 仅单测使用.
   bool has_current() const { return cur_ != nullptr; }
   bool has_staged() const { return staged_ != nullptr; }
   Session* current() const { return cur_.get(); }

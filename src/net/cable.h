@@ -107,7 +107,6 @@ class Cable {
                        int timeout_ms) = 0;
 
   virtual CableKind kind() const = 0;
-  virtual bool established() const = 0;
 
   // 单帧 payload 上限. 块层用它夹住 shard_max: 超出这个数的片在 fakeTCP 下
   // 会被 emit_data 拒掉, 症状是"片静默消失", 比报错难查得多.

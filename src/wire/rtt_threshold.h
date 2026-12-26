@@ -52,6 +52,7 @@ class RttThresholdModel {
                                       std::size_t frame_bytes);
 
   bool have_rtt() const { return have_rtt_; }
+  // 仅单测使用.
   bool have_jitter() const { return have_jitter_; }
   std::int64_t base_ns() const { return rtt_base_ns_; }
   std::int64_t last_rtt_ns() const { return rtt_last_ns_; }
@@ -67,6 +68,7 @@ class RttThresholdModel {
 
   // 当前基线的越线阈值与不含抖动项的基础阈值; rate_bps 用于串行化项.
   std::int64_t threshold_ns(double rate_bps, std::size_t frame_bytes) const;
+  // 仅单测使用.
   std::int64_t base_threshold_ns(double rate_bps,
                                  std::size_t frame_bytes) const;
 

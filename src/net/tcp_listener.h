@@ -33,6 +33,7 @@ class TcpListener {
 
   int fd() const { return fd_; }
   bool valid() const { return fd_ >= 0; }
+  // 仅单测使用.
   std::uint16_t local_port() const;
 
  private:

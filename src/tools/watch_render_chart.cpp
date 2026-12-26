@@ -626,7 +626,7 @@ void build_chart_panel(std::vector<std::string>* out, const RenderCtx& ctx,
   }
 
   for (int r = 0; r < ph; ++r) {
-    UiLine row(inner, th.panel, th.color);
+    UiLine row(inner, th.color);
     std::string lab(6, ' ');
     const bool labelled = r == 0 || r == ph - 1 || (ph >= 3 && r == mid_row);
     if (labelled) {
@@ -662,7 +662,7 @@ void build_chart_panel(std::vector<std::string>* out, const RenderCtx& ctx,
   // x 轴标注行: 左侧是窗口跨度, 右侧是 now; 中间按时间等分补时间标记.
   // 未满窗时曲线右对齐, 跨度标签与时间标记跟着实际曲线占用的列区间走,
   // 不按整个绘图区宽度铺开; 还没有样本时只显示 "-" 与 now.
-  UiLine x(inner, th.panel, th.color);
+  UiLine x(inner, th.color);
   std::string left_lab = "-0s";
   double span_s = 0.0;
   bool have_span = false;
@@ -791,7 +791,7 @@ void build_chart_tiles(std::vector<std::string>* out, const RenderCtx& ctx,
   const int cols = ctx.cols;
   const int left_w = cols / 2;
   const int right_w = cols - left_w;
-  UiLine gap_line(2, th.panel, th.color);
+  UiLine gap_line(2, th.color);
   gap_line.repeat(" ", 2, st.value, th.panel);
   const std::string gap = gap_line.finish(st.value, th.panel);
   const int tile_rows = (kMetricCount + 1) / 2;

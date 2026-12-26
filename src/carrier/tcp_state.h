@@ -133,16 +133,10 @@ class TcpMinState {
   bool established() const { return state_ == TcpState::kEstablished; }
   const Endpoints& ep() const { return cfg_.ep; }
 
-  // The passive side does not know who is calling until the SYN arrives, and
-  // it learns its own address from that SYN's destination. Updating here keeps
-  // the caller from having to rebuild the machine mid-handshake.
-  void set_endpoints(const Endpoints& ep) { cfg_.ep = ep; }
-
   uint32_t snd_nxt() const { return snd_nxt_; }
   uint32_t rcv_nxt() const { return rcv_nxt_; }
   uint16_t peer_mss() const { return peer_mss_; }
   uint8_t peer_window_scale() const { return peer_window_scale_; }
-  bool peer_negotiated() const { return peer_negotiated_; }
 
   // Diagnostics: inbound segments that do not extend the received high-water
   // mark. They are duplicates, retransmissions or the far end reusing an old
@@ -196,7 +190,6 @@ class TcpMinState {
   uint32_t rcv_nxt_ = 0;
   uint16_t peer_mss_ = 536;  // RFC 1122 default when none is advertised
   uint8_t peer_window_scale_ = 0;
-  bool peer_negotiated_ = false;
   uint32_t unacked_bytes_ = 0;
   uint64_t last_rx_ns_ = 0;
   uint64_t rx_dups_ = 0;

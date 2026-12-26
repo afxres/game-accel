@@ -50,7 +50,6 @@ inline constexpr std::uint8_t kOuterKindShard = 2;
 // 记录层内层 11 字节: type(1) | len(2, 大端, 含 tag) | counter(8, 大端).
 // flags 删掉了: 它从上线起就恒为 0, 一个恒 0 的字段只是给掩码后的明文多一个
 // 可预测字节. type 字节本身还有 7..15 的保留空间.
-inline constexpr std::size_t kRecordInnerLen = 11;
 
 // 片内层 11 字节与 fec::kShardHeaderLen 相同 (含首字节 0x04). 掩码之后它不再
 // 是分流依据, 只是解掩码后的内层校验.
@@ -94,7 +93,6 @@ class ReplayWindow {
   void reset();
 
   std::uint64_t highest() const { return highest_; }
-  bool seen_any() const { return any_; }
 
  private:
   static constexpr std::size_t kBits = 8192;

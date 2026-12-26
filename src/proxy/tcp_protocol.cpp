@@ -293,33 +293,6 @@ bool SendState::retransmit_due(std::int64_t now_ns) {
   return true;
 }
 
-void SendState::append_retransmit(std::vector<Frame>* out,
-                                  std::uint32_t stream_id) {
-  if (out == nullptr) {
-    return;
-  }
-  for (Segment& seg : unacked) {
-    if (seg.sacked || seg.retx_queued) {
-      continue;  // 对端已收到, 或已在队列里: 只补缺口
-    }
-    seg.retx_queued = true;
-    Frame f;
-    f.type = kFrameData;
-    f.stream_id = stream_id;
-    f.seq = seg.seq;
-    f.payload = seg.data;
-    out->push_back(std::move(f));
-  }
-  if (fin_queued && !fin_acked && !fin_retx_queued) {
-    fin_retx_queued = true;
-    Frame f;
-    f.type = kFrameFin;
-    f.stream_id = stream_id;
-    f.seq = fin_seq;
-    out->push_back(std::move(f));
-  }
-}
-
 void SendState::append_retransmit_ids(std::vector<RetxId>* out,
                                       std::size_t max_count) {
   if (out == nullptr) {

@@ -108,6 +108,7 @@ class LinkBudget {
   LinkBudgetStats stats(std::int64_t now_ns) const;
 
   const RateProbeStats& probe_stats() const { return probe_.stats(); }
+  // 仅单测使用.
   std::int64_t next_deadline_ns() const;
 
  private:

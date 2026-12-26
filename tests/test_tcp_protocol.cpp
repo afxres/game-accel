@@ -100,7 +100,7 @@ TEST_CASE("tcp protocol: 发送窗口、累计 ACK 与重传") {
   CHECK_FALSE(w.queue_data(chunk));
   CHECK_FALSE(w.on_ack(kSendWindow + 1, 0));  // 超界 ACK 忽略
 
-  // RTO 到期生成重传帧, 退避加倍
+  // RTO 到期推进退避; 重传队列只产出最早的未确认段.
   SendState r;
   CHECK(r.queue_data(bytes({1, 2})));
   r.arm_timer(100);
@@ -108,12 +108,14 @@ TEST_CASE("tcp protocol: 发送窗口、累计 ACK 与重传") {
   CHECK_FALSE(r.retransmit_due(100 + kDefaultRtoNs - 1));
   CHECK(r.retransmit_due(100 + kDefaultRtoNs));
   CHECK(r.rto_ns == kDefaultRtoNs * 2);
-  std::vector<Frame> retx;
-  r.append_retransmit(&retx, 4);
-  REQUIRE(retx.size() == 1);
-  CHECK(retx[0].type == kFrameData);
-  CHECK(retx[0].stream_id == 4);
-  CHECK(retx[0].payload == std::vector<std::uint8_t>{1, 2});
+  std::vector<RetxId> ids;
+  r.append_retransmit_ids(&ids, 4);
+  REQUIRE(ids.size() == 1);
+  CHECK(ids[0].seq == 0);
+  CHECK_FALSE(ids[0].fin);
+  const SendState::Segment* seg = r.find_segment(0);
+  REQUIRE(seg != nullptr);
+  CHECK(seg->data == std::vector<std::uint8_t>{1, 2});
 
   // FIN 占一个序号: ACK 到 fin_seq 还不算结束, fin_seq+1 才结束
   SendState f;
@@ -198,23 +200,23 @@ TEST_CASE("tcp protocol: SACK 标记与选择重传") {
   CHECK(s.dup_acks == 1);
   CHECK(s.unacked[2].sacked);
   // 第一次重传只取未被 SACK 的前两段; 队列内标记避免重复入队.
-  std::vector<Frame> retx;
-  s.append_retransmit(&retx, 5);
-  REQUIRE(retx.size() == 2);
-  CHECK(retx[0].seq == 0);
-  CHECK(retx[1].seq == 3);
-  retx.clear();
-  s.append_retransmit(&retx, 5);
-  CHECK(retx.empty());
+  std::vector<RetxId> ids;
+  s.append_retransmit_ids(&ids, 5);
+  REQUIRE(ids.size() == 2);
+  CHECK(ids[0].seq == 0);
+  CHECK(ids[1].seq == 3);
+  ids.clear();
+  s.append_retransmit_ids(&ids, 5);
+  CHECK(ids.empty());
   // 模拟发送器已发出并清队列标记; 累计 ACK 推进到 3, 段 0 被释放.
   s.mark_retx_sent(0, false);
   s.mark_retx_sent(3, false);
   const SackRange r3b{6, 9};
   CHECK(s.on_ack(3, 200, std::span<const SackRange>(&r3b, 1)));
-  retx.clear();
-  s.append_retransmit(&retx, 5);
-  REQUIRE(retx.size() == 1);
-  CHECK(retx[0].seq == 3);
+  ids.clear();
+  s.append_retransmit_ids(&ids, 5);
+  REQUIRE(ids.size() == 1);
+  CHECK(ids[0].seq == 3);
   // 最终累计 ACK 覆盖全部.
   CHECK(s.on_ack(9, 300));
   CHECK(s.unacked.empty());
@@ -260,27 +262,10 @@ TEST_CASE("tcp protocol: 接收侧生成合并后的 SACK 区间") {
   CHECK(ranges[0].end == 12);
 }
 
-TEST_CASE("tcp protocol: 空闲超时与候选选择") {
+TEST_CASE("tcp protocol: 空闲超时判定") {
   CHECK(idle_expired(1000, 0, 999));
   CHECK_FALSE(idle_expired(1000, 0, 1000));
   CHECK_FALSE(idle_expired(1'000'000, 1, 0));  // 0 = 关闭
-  struct Item {
-    std::uint32_t id;
-    std::uint64_t last;
-  };
-  std::vector<Item> items{{1, 100}, {2, 50}, {3, 300}};
-  std::uint32_t victim = 0;
-  const std::int64_t idle = 1000;
-  // now=1200: 只有 id=1/2 超过阈值, 选最久没数据的 id=2
-  CHECK(pick_idle_victim(
-      items.begin(), items.end(), [](const Item& i) { return i.id; },
-      [](const Item& i) { return i.last; }, 1200, idle, &victim));
-  CHECK(victim == 2);
-  // 无候选时返回 false
-  CHECK_FALSE(pick_idle_victim(
-      items.begin(), items.end(), [](const Item& i) { return i.id; },
-      [](const Item& i) { return i.last; }, 500, idle, &victim));
-  (void)idle;
 }
 
 TEST_CASE("tcp protocol: ACK 采样数据面 RTT, 重传过的段不采") {
@@ -299,9 +284,10 @@ TEST_CASE("tcp protocol: ACK 采样数据面 RTT, 重传过的段不采") {
   // 重传过的段按 Karn 不采样; 后面没重传的段仍可采.
   CHECK(s.queue_data(bytes({6})));
   s.mark_data_sent(5, 300 * kMs);
-  std::vector<Frame> retx;
-  s.append_retransmit(&retx, 1);
-  REQUIRE(retx.size() == 1);
+  std::vector<RetxId> ids;
+  s.append_retransmit_ids(&ids, 1);
+  REQUIRE(ids.size() == 1);
+  CHECK(ids[0].seq == 5);
   s.mark_retx_sent(5, false);
   CHECK(s.on_ack(6, 400 * kMs));
   CHECK(s.rtt_sample_ns == 0);

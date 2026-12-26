@@ -69,7 +69,6 @@ int syn_retry_delay_ms(int attempt) {
 }
 
 using ga::carrier::send_pending_segment;
-using ga::carrier::tcp_step_name;
 
 // ── UDP 线缆 ────────────────────────────────────────────────────────────────
 
@@ -142,7 +141,6 @@ class UdpCable final : public Cable {
   }
 
   CableKind kind() const override { return CableKind::kUdp; }
-  bool established() const override { return sock_.valid(); }
   size_t max_payload() const override { return 1500; }
   int fd() const override { return sock_.fd(); }
   // UDP 线缆没有定时器: 内核替我们记着一切, 没有要按时推进的状态.
@@ -395,7 +393,6 @@ class FakeTcpCable final : public Cable {
           return OpenStatus::kEnvBroken;
         }
         hs_steps_++;
-        (void)tcp_step_name(step);  // 保留可读的名字给将来诊断用
       }
     }
     if (!sm_->established()) {
@@ -550,7 +547,6 @@ class FakeTcpCable final : public Cable {
       // 直接交给上层, 重排与去重归 FEC; seq 正好是天然的帧号, 零额外开销.
       const bool has_payload =
           !seg.payload.empty() && seg.payload.size() <= kMtuPayload;
-      const uint32_t seg_seq = seg.seq;
 
       const auto step = sm_->on_inbound(seg, ga::util::steady_ns_u64());
       if (step != ga::carrier::TcpStep::kNone) {
@@ -564,7 +560,6 @@ class FakeTcpCable final : public Cable {
       // 重复片当幂等事件 (同一片第二次到达只记一次到达); Cable 层再去重
       // 反而可能在跨连接的 ISN 回绕, 或重传 seq 复用时误杀合法帧. 让重复
       // 交给真正懂它的那一层.
-      (void)seg_seq;
       // seg.payload 指向 RawTcpSocket 的接收缓冲, 在本函数返回前不会被下一次
       // recv 覆盖; 状态机只读它, 所以直接拷进调用方 buf, 不再先中转一份.
       const size_t n = std::min(buf.size(), seg.payload.size());
@@ -578,9 +573,6 @@ class FakeTcpCable final : public Cable {
   }
 
   CableKind kind() const override { return CableKind::kFakeTcp; }
-  bool established() const override {
-    return sm_ != nullptr && sm_->established();
-  }
   size_t max_payload() const override { return kMtuPayload; }
   int fd() const override { return sock_.fd(); }
   // 只有延迟 ACK 一个定时器, 而它只在"有未确认字节"时存在 — 空闲链路上

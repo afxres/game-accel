@@ -14,7 +14,7 @@ std::vector<std::string> render_tui(const RenderCtx& ctx) {
   const Theme& th = ctx.th;
   const Styles st = make_styles(th);
   if (ctx.cols < 64 || ctx.rows < 18) {
-    UiLine l(ctx.cols, th.bg, th.color);
+    UiLine l(ctx.cols, th.color);
     l.add(" terminal too small: need at least 64x18 (q quit)", st.warn_strong,
           th.bg);
     lines.push_back(l.finish(st.value, th.bg));
@@ -92,7 +92,7 @@ std::vector<std::string> render_tui(const RenderCtx& ctx) {
     lines.resize(static_cast<std::size_t>(ctx.rows));
   }
   while (lines.size() < static_cast<std::size_t>(ctx.rows)) {
-    UiLine l(ctx.cols, th.bg, th.color);
+    UiLine l(ctx.cols, th.color);
     lines.push_back(l.finish(st.value, th.bg));
   }
   return lines;

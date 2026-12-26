@@ -39,9 +39,9 @@ void build_detail(std::vector<std::string>* out, const RenderCtx& ctx) {
   };
 
   for (int row = 0; row < 4; ++row) {
-    UiLine a(c1, th.panel, th.color);
-    UiLine b(c2, th.panel, th.color);
-    UiLine d(c3, th.panel, th.color);
+    UiLine a(c1, th.color);
+    UiLine b(c2, th.color);
+    UiLine d(c3, th.color);
     if (!active) {
       if (row == 0) {
         a.add("no active worker data", st.secondary, th.panel);
@@ -146,7 +146,7 @@ void build_detail(std::vector<std::string>* out, const RenderCtx& ctx) {
       }
     }
 
-    UiLine rowline(inner, th.panel, th.color);
+    UiLine rowline(inner, th.color);
     rowline.raw(a.finish(st.value, th.panel), c1);
     rowline.add(" ", st.value, th.panel);
     rowline.add(gl.v, st.border, th.panel);
@@ -170,7 +170,7 @@ void build_detail(std::vector<std::string>* out, const RenderCtx& ctx) {
 void build_footer(std::vector<std::string>* out, const RenderCtx& ctx) {
   const Theme& th = ctx.th;
   const Styles st = make_styles(th);
-  UiLine l(ctx.cols, th.header, th.color);
+  UiLine l(ctx.cols, th.color);
   struct Key {
     const char* key;
     const char* desc;

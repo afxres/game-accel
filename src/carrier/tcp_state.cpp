@@ -135,7 +135,6 @@ TcpStep TcpMinState::on_inbound(const ParsedSegment& seg, uint64_t now_ns) {
       return TcpStep::kNone;
     }
     rcv_nxt_ = seg.seq + 1;
-    peer_negotiated_ = true;
     if (seg.opt_has_mss) {
       peer_mss_ = seg.opt_mss;
     }
@@ -182,7 +181,6 @@ TcpStep TcpMinState::on_inbound(const ParsedSegment& seg, uint64_t now_ns) {
         return TcpStep::kNone;
       }
       rcv_nxt_ = seg.seq + 1;
-      peer_negotiated_ = true;
       if (seg.opt_has_mss) {
         peer_mss_ = seg.opt_mss;
       }
@@ -221,7 +219,6 @@ TcpStep TcpMinState::on_inbound(const ParsedSegment& seg, uint64_t now_ns) {
         return TcpStep::kNone;
       }
       rcv_nxt_ = seg.seq;
-      peer_negotiated_ = true;
       if (seg.opt_has_mss) {
         peer_mss_ = seg.opt_mss;
       }

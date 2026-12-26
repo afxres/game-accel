@@ -22,7 +22,6 @@ constexpr uint8_t kProtoTcp = 6;
 constexpr size_t kIpv4HeaderLen = 20;
 constexpr size_t kTcpHeaderLen = 20;
 constexpr size_t kHeaderLen = kIpv4HeaderLen + kTcpHeaderLen;
-constexpr uint8_t kTcpDataOffset20 = 5;  // 5 * 4 bytes, i.e. no options
 
 enum TcpFlag : uint8_t {
   kFin = 0x01,

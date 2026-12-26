@@ -11,7 +11,7 @@ void build_top_bar(std::vector<std::string>* out, const RenderCtx& ctx) {
   const std::size_t n = conns.size();
   const std::size_t sel = std::min(ctx.sel_inst, n - 1);
 
-  UiLine l(cols, th.header, th.color);
+  UiLine l(cols, th.color);
   l.add(" ", st.value, th.header);
   l.add(gl.accent, st.accent_strong, th.header);
   l.add(" GA WATCH ", st.primary, th.header);

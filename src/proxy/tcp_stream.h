@@ -178,7 +178,6 @@ class TcpStreamManager {
   bool send_open(Stream* s, std::int64_t now_ns);
   bool send_ack(Stream* s);
   void sweep_idle(std::int64_t now_ns);
-  bool reclaim_idle(std::int64_t now_ns);
   bool ensure_capacity(std::int64_t now_ns);
   void send_rst_and_close(Stream* s, std::uint8_t code, bool count_sent);
   void close_fd(Stream* s);
@@ -200,7 +199,6 @@ class TcpStreamManager {
   bool apply_fin_if_ready(Stream* s, bool* progressed);
   bool read_and_send(Stream* s, std::int64_t now_ns);
   bool stream_done(const Stream& s) const;
-  void erase_stream(std::uint32_t id);
   void refill_tokens(std::int64_t now_ns);
   double token_burst_bytes() const;
   double effective_rate() const;

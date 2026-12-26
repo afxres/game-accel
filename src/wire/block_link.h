@@ -253,16 +253,14 @@ class BlockSender {
   // 第 n 个封出的块号 (0 基). 交付对账要按块号对齐, 而块号只在封块那一刻
   // 存在 — 所以留一段环形记录. 返回 false 表示记录已被挤出窗口.
   bool sealed_id(std::uint64_t n, std::uint32_t* out) const;
+  // 仅单测读取: 已封出的块总数.
   std::uint64_t sealed_total() const { return stats_.blocks; }
-  double block_delay_ms() const {
-    return static_cast<double>(cfg_.block_delay_ns) / 1e6;
-  }
 
   // 当前生效的攒批上限 (0 = 不等, 立即封).
   //
   // 配置值是它的**上限**, 不是它本身: 实测入包间隔一旦不小于配置值, 攒批
   // 就攒不到第二个包, 这里会返回 0 把税退回来. 面板上必须显示这一个而不是
-  // `block_delay_ms()` — 后者只是愿望, 前者才是玩家付的延迟.
+  // 配置值本身 — 配置只是愿望, 前者才是玩家付的延迟.
   std::int64_t hold_limit_ns() const { return effective_hold_ns(); }
 
   // 吞下一份对端观测, 必要时改倍率.
@@ -405,8 +403,6 @@ class CriticalParityController {
   // 最近一个决策窗口的估计 (比例), 面板用. 没有样本时是 0 且 have_sample_
   // 为 false — "没测"与"测出来是零"必须能分开.
   bool have_sample() const { return have_sample_; }
-  double shard_loss() const { return sample_shard_; }
-  double block_loss() const { return sample_block_; }
   // 供 adaptive 策略使用的 p 估计 (含整块全丢反解后的 max 口径).
   double loss_estimate() const { return sample_p_; }
   bool bursty() const { return sample_burst_; }
@@ -423,8 +419,6 @@ class CriticalParityController {
   std::uint64_t changes_ = 0;
 
   std::uint64_t base_settled_ = 0;
-
-  std::uint64_t base_sealed_ = 0;
   std::uint32_t base_delivered_ = 0;
   std::uint32_t base_expected_ = 0;
   std::uint32_t base_erased_ = 0;
@@ -433,8 +427,6 @@ class CriticalParityController {
   std::int64_t last_change_ns_ = 0;
 
   bool have_sample_ = false;
-  double sample_shard_ = 0.0;
-  double sample_block_ = 0.0;
   double sample_p_ = 0.0;
   bool sample_burst_ = false;
   const char* reason_ = "idle";
@@ -483,6 +475,7 @@ class LayeredSender {
   const LayeredObservation& observed() const { return obs_; }
   // 已被对端前沿覆盖的关键块数 (交付 + 整块全丢). 面板/调试用.
   std::uint64_t critical_settled() const { return crit_settled_; }
+  // 仅单测使用.
   bool idle() const;
   bool adaptive() const { return adaptive_; }
   // 每条流只存一点节奏状态和最多一个块的 pending, 但 flow ID 由对端/本地
@@ -502,7 +495,6 @@ class LayeredSender {
   void on_rtt_sample(std::int64_t rtt_ns, std::int64_t now_ns) {
     pacer_.on_rtt_sample(rtt_ns, now_ns);
   }
-  bool pacing_enabled() const { return pacer_.enabled(); }
   const PaceStats& pace_stats() const { return pacer_.stats(); }
 
  private:

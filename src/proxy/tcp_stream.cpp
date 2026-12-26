@@ -339,14 +339,6 @@ void TcpStreamManager::send_rst_and_close(Stream* s, std::uint8_t code,
   close_fd(s);
 }
 
-void TcpStreamManager::erase_stream(std::uint32_t id) {
-  auto it = streams_.find(id);
-  if (it != streams_.end()) {
-    close_fd(&it->second);
-    streams_.erase(it);
-  }
-}
-
 void TcpStreamManager::sweep_idle(std::int64_t now_ns) {
   if (cfg_.idle_timeout_ns <= 0) {
     return;

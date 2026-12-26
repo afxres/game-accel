@@ -135,10 +135,9 @@ struct SendState {
   // 到点则推进退避并返回 true; 调用方生成重传帧.
   bool retransmit_due(std::int64_t now_ns);
   // 只取未确认且未被 SACK 覆盖, 也没在队列里的段与 FIN (选择重传),
-  // 并按"已排队"标记避免同一段被多个 RTO/快速重传反复入队.
-  void append_retransmit(std::vector<Frame>* out, std::uint32_t stream_id);
-  // 与 append_retransmit 选出同样的集合, 但只产出轻量引用. max_count 非 0
-  // 时最多取前 max_count 个, RTO 用它避免一次超时把整窗都倒出去.
+  // 并按"已排队"标记避免同一段被多个 RTO/快速重传反复入队. 只产出轻量
+  // 引用. max_count 非 0 时最多取前 max_count 个, RTO 用它避免一次超时
+  // 把整窗都倒出去.
   void append_retransmit_ids(std::vector<RetxId>* out,
                              std::size_t max_count = 0);
   // 按 seq 找未确认段 (unacked 按 seq 有序, 二分); 找不到返回 nullptr.
@@ -149,9 +148,6 @@ struct SendState {
   bool retx_needed(std::uint64_t seq, bool fin) const;
   // 队列里的段若已被 SACK, 清标记并返回 false 让调用方直接跳过.
   bool discard_if_sacked(std::uint64_t seq, bool fin);
-  void reset_timer(std::int64_t now_ns) {
-    next_retx_ns = has_unacked() ? now_ns + rto_ns : 0;
-  }
   void arm_timer(std::int64_t now_ns) {
     if (has_unacked() && next_retx_ns == 0) {
       next_retx_ns = now_ns + rto_ns;
@@ -189,28 +185,5 @@ struct RecvState {
 // "连续无数据超过阈值"的判定. 0 = 关闭超时.
 bool idle_expired(std::int64_t now_ns, std::uint64_t last_data_ns,
                   std::int64_t idle_ns);
-// 从一段 last_data 中挑选空闲最久的; 没有满足阈值的返回 false.
-template <typename Iter, typename IdOf, typename LastOf>
-bool pick_idle_victim(Iter begin, Iter end, IdOf id_of, LastOf last_of,
-                      std::int64_t now_ns, std::int64_t idle_ns,
-                      std::uint32_t* victim) {
-  if (idle_ns <= 0 || victim == nullptr) {
-    return false;
-  }
-  bool found = false;
-  std::uint64_t oldest = 0;
-  for (Iter it = begin; it != end; ++it) {
-    const std::uint64_t last = last_of(*it);
-    if (!idle_expired(now_ns, last, idle_ns)) {
-      continue;
-    }
-    if (!found || last < oldest) {
-      found = true;
-      oldest = last;
-      *victim = id_of(*it);
-    }
-  }
-  return found;
-}
 
 }  // namespace ga::proxy::tcp

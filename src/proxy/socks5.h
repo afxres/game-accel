@@ -30,11 +30,9 @@ inline constexpr std::uint8_t kAtypIpv6 = 0x04;
 
 inline constexpr std::uint8_t kRepSuccess = 0x00;
 inline constexpr std::uint8_t kRepGeneralFailure = 0x01;
-inline constexpr std::uint8_t kRepConnectionNotAllowed = 0x02;
 inline constexpr std::uint8_t kRepNetworkUnreachable = 0x03;
 inline constexpr std::uint8_t kRepHostUnreachable = 0x04;
 inline constexpr std::uint8_t kRepConnectionRefused = 0x05;
-inline constexpr std::uint8_t kRepTtlExpired = 0x06;
 inline constexpr std::uint8_t kRepCmdNotSupported = 0x07;
 inline constexpr std::uint8_t kRepAtypNotSupported = 0x08;
 

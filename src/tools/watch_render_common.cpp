@@ -163,7 +163,7 @@ void panel_top_parts(std::vector<std::string>* out, const Theme& th,
         with_title >= 0 ? with_title : std::max(0, (mid_w - 10) / 2);
     rw = std::min(desired, cap);
   }
-  UiLine mid(mid_w, th.panel, th.color);
+  UiLine mid(mid_w, th.color);
   mid.add(gl.h, st.border, th.panel);
   mid.add(" ", st.value, th.panel);
   const int title_avail = mid_w - 2 - 1 - (rw > 0 ? rw + 4 : 0);
@@ -193,7 +193,7 @@ void panel_top_parts(std::vector<std::string>* out, const Theme& th,
     mid.repeat(gl.h, mid.remaining(), st.border, th.panel);
   }
   const std::string m = mid.finish(st.value, th.panel, gl.h);
-  UiLine row(cols, th.bg, th.color);
+  UiLine row(cols, th.color);
   row.add(" ", st.value, th.bg);
   row.add(gl.tl, st.border, th.panel);
   row.raw(m, mid_w);
@@ -214,7 +214,7 @@ void panel_top(std::vector<std::string>* out, const Theme& th, const Glyphs& gl,
 void panel_rule(std::vector<std::string>* out, const Theme& th,
                 const Glyphs& gl, int cols) {
   const Styles st = make_styles(th);
-  UiLine row(cols, th.bg, th.color);
+  UiLine row(cols, th.color);
   row.add(" ", st.value, th.bg);
   row.add(gl.lt, st.border, th.panel);
   row.repeat(gl.h, cols - 4, st.border, th.panel);
@@ -226,7 +226,7 @@ void panel_rule(std::vector<std::string>* out, const Theme& th,
 void panel_bottom(std::vector<std::string>* out, const Theme& th,
                   const Glyphs& gl, int cols) {
   const Styles st = make_styles(th);
-  UiLine row(cols, th.bg, th.color);
+  UiLine row(cols, th.color);
   row.add(" ", st.value, th.bg);
   row.add(gl.bl, st.border, th.panel);
   row.repeat(gl.h, std::max(0, cols - 4), st.border, th.panel);
@@ -239,7 +239,7 @@ std::string wrap_inner(UiLine* content, int cols, const Theme& th,
                        const Glyphs& gl, int inner) {
   const Styles st = make_styles(th);
   const std::string c = content->finish(st.value, th.panel);
-  UiLine row(cols, th.bg, th.color);
+  UiLine row(cols, th.color);
   row.add(" ", st.value, th.bg);
   row.add(gl.v, st.border, th.panel);
   row.add(" ", st.value, th.panel);

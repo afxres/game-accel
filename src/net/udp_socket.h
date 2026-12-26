@@ -55,7 +55,6 @@ class UdpSocket {
   void set_buffers(int rcvbuf_bytes, int sndbuf_bytes);
 
   int fd() const { return fd_; }
-  bool valid() const { return fd_ >= 0; }
   uint16_t local_port() const;
 
  private:

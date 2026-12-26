@@ -121,7 +121,7 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
 
   if (!active) {
     for (int row = 0; row < 5; ++row) {
-      UiLine content(inner, th.panel, th.color);
+      UiLine content(inner, th.color);
       if (row == 0) {
         content.add(c.have ? "worker " + std::to_string(w + 1) + " is idle"
                            : std::string("waiting for snapshot"),
@@ -198,13 +198,13 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
   };
 
   for (int row = 0; row < 5; ++row) {
-    UiLine L(main_w, th.panel, th.color);
-    UiLine P(proto_w, th.panel, th.color);
-    UiLine R(link_w, th.panel, th.color);
+    UiLine L(main_w, th.color);
+    UiLine P(proto_w, th.color);
+    UiLine R(link_w, th.color);
 
     if (row == 0) {
       // 标题行: TRAFFIC 占满自己的整块宽度 (含分协议列位置), 不做子分隔.
-      UiLine T(traffic_w, th.panel, th.color);
+      UiLine T(traffic_w, th.color);
       T.add("TRAFFIC", st.title, th.panel);
       std::string tcp_v = "-";
       if (s->tcp_max > 0) {
@@ -264,7 +264,7 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
       }
       right_align(&T, streams, saturated ? st.warn_strong : st.value_strong);
 
-      UiLine content(inner, th.panel, th.color);
+      UiLine content(inner, th.color);
       content.raw(T.finish(st.value, th.panel), traffic_w);
       if (split) {
         add_divider(&content);
@@ -379,7 +379,7 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
       }
     }
 
-    UiLine content(inner, th.panel, th.color);
+    UiLine content(inner, th.color);
     content.raw(L.finish(st.value, th.panel), main_w);
     if (proto) {
       add_divider(&content);

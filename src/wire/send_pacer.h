@@ -109,7 +109,6 @@ class SendPacer {
   void sync_stats(std::int64_t now_ns);
   double rate_bps() const;
   double stream_rate_bps() const;
-  bool paused(std::int64_t now_ns) const;
   std::int64_t paused_until_ns() const;
 
   PaceConfig cfg_{};
