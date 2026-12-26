@@ -628,7 +628,7 @@ TEST_CASE("socks5: 控制连接的各种畸形输入") {
 }
 
 TEST_CASE("socks5: 辅助函数空输入、不支持命令与分片域名请求") {
-  // 写失败应答时 fd 无效直接返回 false; 未监听的服务器 poll 是空操作.
+  // 写失败应答时 fd 无效直接返回 false; 未 listen 的 Socks5Server::poll 是空操作.
   CHECK_FALSE(ga::proxy::send_socks5_reply(-1, ga::proxy::kRepGeneralFailure));
   {
     Socks5Server idle;
