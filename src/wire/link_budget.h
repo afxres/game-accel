@@ -19,6 +19,7 @@
 // 闲置流不占份额: TCP 以"有未确认段或本地待读数据"为活跃 (与窗口均分同一
 // 口径), UDP stream 以整形队列/最近真的发过 stream 为活跃; 空闲 UDP 流没有
 // 帧, 自然不占预算. floss (出方向底层数据帧丢包样本) 只对 TCP 做温和折扣.
+// 显式 TCP 速率硬上限也在这里截断, 日志/快照/面板共用同一个生效值.
 namespace ga::wire {
 
 // 一条路径的共享预算快照, 只给日志/面板看, 不携带可变状态. 单独抽出来是
@@ -30,6 +31,8 @@ struct LinkBudgetStats {
   // 平分时 0.45R.
   double udp_cap_bps = 0.0;
   double udp_recent_bps = 0.0;
+  // 当前 TCP 生效预算: 共享分配 * floss 折扣, 不低于 tcp_min_bps,
+  // 再受显式 tcp_rate_cap_bps 硬上限截断.
   double tcp_budget_bps = 0.0;
   // 最近一次出方向底层数据帧丢包样本 (<0 = 未知).
   double floss = -1.0;
@@ -63,6 +66,9 @@ struct LinkBudgetConfig {
   double active_split_share = 0.50;
   // TCP 预算的下限 (bps). 极小速率/极端丢包下仍保留一个可工作的底.
   double tcp_min_bps = 64'000.0;
+  // 显式 TCP 发送速率硬上限 (bps). 0 = 不限制; 在共享分配, floss 折扣与
+  // tcp_min_bps 地板之后应用, 所以低于地板的显式上限仍然生效.
+  double tcp_rate_cap_bps = 0.0;
   // 抬速/反馈节拍, 与 PING/PONG 10Hz 对齐.
   std::int64_t tick_ns = 100'000'000;
   // 最近这么久内有积压, 才认为这条路径在参与探测 (RTT 尖刺才算拥塞).
@@ -121,8 +127,9 @@ class LinkBudget {
   // 活跃时与 TCP 平分 usable (0.45R, 不超过单边上限).
   double udp_stream_bps() const;
   double udp_recent_bps() const;
-  // 当前 TCP 可用预算: UDP stream 闲置时 0.90R, 活跃时与 UDP 平分, 再乘
-  // 温和丢包折扣, 不低于 tcp_min_bps. 不包含调用方自己的显式硬上限.
+  // 当前 TCP 生效预算: UDP stream 闲置时 0.90R, 活跃时与 UDP 平分, 再乘
+  // 温和丢包折扣, 不低于 tcp_min_bps, 最后受 tcp_rate_cap_bps 截断.
+  // 这是令牌桶/窗口/日志/快照共用的唯一值, 调用方不再自行套显式硬上限.
   double tcp_budget_bps() const;
   // 当前预算/探测状态快照 (now_ns 用来算暂停与拥塞保持的剩余时间).
   LinkBudgetStats stats(std::int64_t now_ns) const;

@@ -33,6 +33,7 @@ TEST_CASE("monitor: snapshot encode/decode roundtrip and validation") {
   s.slots[0].peer_hbloss_pct = 4.5;
   s.slots[0].floss_pct = 10.0;
   s.slots[0].floss_scale = 0.75;
+  s.slots[0].tcp_budget_bps = 2.5e6;
   s.slots[0].relay_flows = 3;
   s.slots[0].relay_pinned = 1;
   s.slots[0].relay_max = 64;
@@ -66,6 +67,7 @@ TEST_CASE("monitor: snapshot encode/decode roundtrip and validation") {
   CHECK(out.slots[0].peer_hbloss_pct == doctest::Approx(4.5));
   CHECK(out.slots[0].floss_pct == doctest::Approx(10.0));
   CHECK(out.slots[0].floss_scale == doctest::Approx(0.75));
+  CHECK(out.slots[0].tcp_budget_bps == doctest::Approx(2.5e6));
   CHECK(out.slots[0].relay_flows == 3);
   CHECK(out.slots[0].relay_pinned == 1);
   CHECK(out.slots[0].relay_max == 64);

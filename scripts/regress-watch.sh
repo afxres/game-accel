@@ -56,14 +56,15 @@ cleanup() {
 trap cleanup EXIT
 
 stdbuf -oL "$BIN" tunnel-server --listen "$PORT_SRV" --bind 127.0.0.1 \
-  --cable udp --psk-hex "$PSK" --workers 1 --stats-ms 300 \
-  --relay --relay-bind 127.0.0.1 --tcp \
+  --cable udp --psk-hex "$PSK" --workers 1 --stats-ms 300 --log-ms 300 \
+  --relay --relay-bind 127.0.0.1 --tcp --tcp-rate-kbps 1024 \
   --watch-socket "$SOCK_S" >"$TMP/srv.log" 2>&1 &
 SRV_PID=$!
 sleep 0.4
 
 stdbuf -oL "$BIN" tunnel-client --peer "127.0.0.1:$PORT_SRV" --cable udp \
   --psk-hex "$PSK" --tcp --socks5 "127.0.0.1:$PORT_SOCKS" --stats-ms 300 \
+  --log-ms 300 --tcp-rate-kbps 1024 \
   --watch-socket "$SOCK_C" >"$TMP/cli.log" 2>&1 &
 CLI_PID=$!
 sleep 1.6
@@ -75,7 +76,8 @@ if [ $? -ne 0 ]; then
   fail=1
 fi
 for pat in "GA WATCH once" "HBLOSS" "server" "client" "link rate" "jit" \
-  "mdev" "floss" "relay flows" "pin 0/16" "tcp open" "active 0/64"; do
+  "mdev" "floss" "relay flows" "pin 0/16" "tcp open" "active 0/64" \
+  "tcp_bud 1.02 Mbps"; do
   case "$OUT" in
     *"$pat"*) ;;
     *)
@@ -83,6 +85,16 @@ for pat in "GA WATCH once" "HBLOSS" "server" "client" "link rate" "jit" \
       fail=1
       ;;
   esac
+done
+for log in "$TMP/srv.log" "$TMP/cli.log"; do
+  if ! grep -Eq '\[tcp\] streams .* rate 1\.02Mbps' "$log"; then
+    echo "regress-watch: $(basename "$log") missing capped [tcp] rate" >&2
+    fail=1
+  fi
+  if ! grep -Eq '\[link\] rate .* tcp 1\.02Mbps' "$log"; then
+    echo "regress-watch: $(basename "$log") missing capped [link] tcp" >&2
+    fail=1
+  fi
 done
 
 OUT_AVG=$("$BIN" watch --socket "$SOCK_S" --socket "$SOCK_C" --once \
@@ -348,11 +360,11 @@ finally:
         pass
 
 # build mismatch + 磁盘二进制更新: watch 应恢复终端并原地 execv 新二进制.
-MAGIC, PROTO = 0x47415731, 8
+MAGIC, PROTO = 0x47415731, 9
 hdr = struct.pack("<8Iqq32s", MAGIC, PROTO, 1, 1, 1, 0, 4242, 0,
                   1_000_000_000, 1_000_000_000, b"other-build")
 assert len(hdr) == 80
-payload = hdr + bytes(736)
+payload = hdr + bytes(720)
 frame = struct.pack("<I", len(payload)) + payload
 accepted = []
 stop_evt = threading.Event()

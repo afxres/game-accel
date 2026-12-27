@@ -25,6 +25,7 @@
 
 using ga::tunnel::append_frame;
 using ga::tunnel::apply_relay_defaults;
+using ga::tunnel::budget_config;
 using ga::tunnel::decode_probe;
 using ga::tunnel::encode_probe;
 using ga::tunnel::fec_params_from_args;
@@ -127,6 +128,21 @@ TEST_SUITE("tunnel_runtime") {
     CHECK(p.fb_ms == 250);
     CHECK(p.target_ppm == 8000);
     CHECK(p.crit_gap_ms == 4);
+  }
+
+  TEST_CASE("budget_config 把探测上限与显式 TCP 上限映射进 LinkBudget") {
+    ga::cli::TunnelArgs args;
+    args.probe_max_kbps = 5'000;
+    args.tcp_rate_kbps = 256;
+    ga::wire::LinkBudgetConfig cfg = budget_config(args);
+    CHECK(cfg.probe.max_bps == doctest::Approx(5'000'000.0));
+    CHECK(cfg.tcp_rate_cap_bps == doctest::Approx(256'000.0));
+
+    args.probe_max_kbps = 0;
+    args.tcp_rate_kbps = 0;
+    cfg = budget_config(args);
+    CHECK(cfg.probe.max_bps == doctest::Approx(0.0));
+    CHECK(cfg.tcp_rate_cap_bps == doctest::Approx(0.0));
   }
 
   TEST_CASE("make_tunnel_block_config 从协商结果建配置且初始 m=0") {

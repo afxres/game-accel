@@ -27,7 +27,7 @@ Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-
 | `ga tunnel-server --listen <port> --psk-file <p> [--cable udp\|faketcp]` | ✅ faketcp | 握手 + 记录层 echo; 块层**按会话跟随客户端协商** (服务端没有 FEC 参数, 收 `--fec` 直接报错); 默认 fakeTCP |
 | `ga tunnel-server ... --relay [--relay-bind 0.0.0.0] [--workers 8] [--business-idle-ms ms] [--tcp] [--tcp-max-streams n] [--tcp-idle-ms ms] [--tcp-rate-kbps n] [--probe-max-kbps n]` | ✅ | 出口中继: 按流 ID + 地址信封投递, 每条流一个出口 socket; worker 池接多客户端; 静态映射 (`pinned`) 目标是回环时该 socket 自动绑 `127.0.0.1` (动态流仍绑 `--relay-bind`); 空闲流两端按 `--flow-ttl-ms` (默认 600000) 回收; 会话空载超过 `--business-idle-ms` (默认 1800000, 0 关闭) 后结束, worker 回池子. `--tcp` (需 `--relay`) 打开 TCP CONNECT 出口: 流帧走记录层不经过 FEC, 每会话并发默认 64 (`1..1024`), 连续无数据超过 `--tcp-idle-ms` (默认 1200000 = 20min, 0 关闭) 后由定时扫描双向 RST 回收; 表满准入前也会先清扫超时流, 仍无候选则显式拒绝新流 |
 | `ga tunnel-client --peer <host:port> --psk-file <p> [--fec] [--fec-k n] [--fec-m max] [--fec-target pct] [--crit-gap-ms ms] [--critical] [--sim-loss p] [--rekey-ms ms] [--business-idle-ms ms] [--cable udp\|faketcp]` | ✅ faketcp | 握手 + 发探测包, 报 RTT; `--peer` 支持域名, 每次重连都重新解析; `--fec` 走块层且**块层参数由客户端决定**, `--fec-m` 是最大校验片数 (实际 m 从 0 起随丢包自适应), `--fec-target` 是目标残损失效率 (默认 0.8%), `--crit-gap-ms` 是关键类相邻校验片的发送间隔 (默认 1ms, 0 = 一起发), `--critical` 把探测包标成关键类; `--rekey-ms` 每 N ms 无缝换一代会话 (默认 600000, 0 关闭, 非 0 时 ≥1000); `--business-idle-ms` (默认 1800000, 0 关闭) 业务空闲到点后结束会话, 本地监听端口不动, 等本地流量到来再按需重连 |
-| `ga tunnel-client ... --socks5 [<bind>:]<port> [--tcp] [--tcp-max-streams n] [--tcp-idle-ms ms] [--tcp-rate-kbps n] [--probe-max-kbps n]` | ✅ | 本地 SOCKS5 代理, 一个端口同时处理 UDP ASSOCIATE 和 (开了 `--tcp` 时的) TCP CONNECT: UDP datagram 经隧道到出口, 不开 `--fec` 的直通中继也走同一套 `LinkBudget` 自适应整形 (线缆格式仍是一个包一个记录帧, 稀疏流 critical 直发, 密集流受当前 UDP stream 份额限制); CONNECT 由客户端本地流表转成记录层流帧 (动态窗口/累计 ACK+SACK 选择重传/延迟 ACK, 不经过 FEC), 服务端连目标 TCP; relay 固定绑同端口的 UDP, 省略 bind 即 `127.0.0.1`, 写 `0.0.0.0:<port>` 时 BND 回控制连接的本端地址 (局域网设备可用). 每会话流上限默认 64, 空闲阈值默认 20 分钟. TCP 发送速率默认自动 (`--tcp-rate-kbps 0`): 与 UDP stream 共用一份 `LinkBudget` 速率探测 (4 Mbps 起, 探测地板 256 kbps, TCP 预算地板 64 kbps, 探测上限默认 200 Mbps, 可用 `--probe-max-kbps` 调整, 0 = 不设上限, 两端需同值); 探测速率的 90% 为发送可用总预算: 只有 TCP 活跃时 TCP 可用 0.90R, UDP stream 单边活跃仍受 0.70R 上限 (给 critical/队列留余量), 两边都有活跃流 (TCP 流有未确认段或本地待读数据, UDP stream 有整形队列或最近确实发过 stream) 时各平分 0.45R, 空闲 TCP 长连接与空闲 UDP 流不占份额; 丢包只对 TCP 预算按 0.9/0.75/0.5 温和折扣; 窗口随共享预算与 ACK 实测的数据面 RTT 动态缩放. 显式给 `--tcp-rate-kbps` 时作为硬上限. |
+| `ga tunnel-client ... --socks5 [<bind>:]<port> [--tcp] [--tcp-max-streams n] [--tcp-idle-ms ms] [--tcp-rate-kbps n] [--probe-max-kbps n]` | ✅ | 本地 SOCKS5 代理, 一个端口同时处理 UDP ASSOCIATE 和 (开了 `--tcp` 时的) TCP CONNECT: UDP datagram 经隧道到出口, 不开 `--fec` 的直通中继也走同一套 `LinkBudget` 自适应整形 (线缆格式仍是一个包一个记录帧, 稀疏流 critical 直发, 密集流受当前 UDP stream 份额限制); CONNECT 由客户端本地流表转成记录层流帧 (动态窗口/累计 ACK+SACK 选择重传/延迟 ACK, 不经过 FEC), 服务端连目标 TCP; relay 固定绑同端口的 UDP, 省略 bind 即 `127.0.0.1`, 写 `0.0.0.0:<port>` 时 BND 回控制连接的本端地址 (局域网设备可用). 每会话流上限默认 64, 空闲阈值默认 20 分钟. TCP 发送速率默认自动 (`--tcp-rate-kbps 0`): 与 UDP stream 共用一份 `LinkBudget` 速率探测 (4 Mbps 起, 探测地板 256 kbps, TCP 预算地板 64 kbps, 探测上限默认 200 Mbps, 可用 `--probe-max-kbps` 调整, 0 = 不设上限, 两端需同值); 探测速率的 90% 为发送可用总预算: 只有 TCP 活跃时 TCP 可用 0.90R, UDP stream 单边活跃仍受 0.70R 上限 (给 critical/队列留余量), 两边都有活跃流 (TCP 流有未确认段或本地待读数据, UDP stream 有整形队列或最近确实发过 stream) 时各平分 0.45R, 空闲 TCP 长连接与空闲 UDP 流不占份额; 丢包只对 TCP 预算按 0.9/0.75/0.5 温和折扣; 窗口随共享预算与 ACK 实测的数据面 RTT 动态缩放. 显式给 `--tcp-rate-kbps` 时作为 TCP 生效预算的硬上限, 由 `LinkBudget` 统一截断, `[tcp] rate`/`[link] tcp` 与 watch 快照同口径. |
 | `ga tunnel-client ... --udp-forward [<bind>:]<port>=<ipv4>:<port>` | ✅ | 静态 UDP 端口映射 (可重复, 最多 16 条; 静态流总数也以 16 为硬上限): 本地裸 datagram 经隧道到固定目标, 回程剥掉信封; 每条可绑不同本地地址, 省略 bind 即 `127.0.0.1`; 非 SOCKS5 设备用, 服务端需 `--relay` |
 | `ga tunnel-client ... --tcp-forward [<bind>:]<port>=<ipv4>:<port>` | ✅ | 静态 TCP 端口映射 (可重复, 最多 16 条, 格式同 `--udp-forward`, 隐含客户端 `--tcp`): 每条映射一个本地 TCP 监听, accept 到的每个连接复用一条 TCP 流帧 (`OPEN/DATA/ACK/FIN/RST`, 不经过 FEC) 到固定目标; 不经过 SOCKS5, 因此不向应用连接写 SOCKS 应答; 服务端需 `--relay --tcp`, 每会话并发仍受 `--tcp-max-streams` 与 `--tcp-idle-ms` 约束, 空闲后按需重连 |
 | `ga udp-echo --listen/--peer` | | socket 冒烟测试 (早期命令, 仍保留) |
@@ -151,12 +151,12 @@ fakeTCP 的 CABLE 行不打印 `trunc`; `retx`/`retxB`/`dup` 仅非零时出现.
 | `rate` | 全局探测速率 R (自动 Kbps/Mbps) | `bo` | 探测环乘性退让次数 |
 | `rtt_base` | RTT 低基线 (60s 长期窗口 P5, ms; `-` 为尚无样本) | `thr` | 当前 RTT 越线阈值 (P95 高包络 + 固定余量与串行化项, ms) |
 | `jit` | 探测抖动 (相邻合格样本差绝对值的 EWMA, ms; 样本不足时 `-`, `0.00ms` 是合法零抖动; 只作诊断) | `udp_cap` | 当前 UDP stream 上限 (TCP 无活跃流 0.70R, 有活跃流 0.45R) |
-| `udp_tx` | 最近 UDP stream 发送速率 EWMA (自动) | `tcp` | 当前 TCP 预算 (UDP stream 空闲 0.90R, 活跃 0.45R, 含丢包折扣) |
+| `udp_tx` | 最近 UDP stream 发送速率 EWMA (自动) | `tcp` | 当前 TCP 生效预算 (UDP stream 空闲 0.90R, 活跃 0.45R, 含丢包折扣与 `--tcp-rate-kbps` 硬上限) |
 | `floss` | 最近一次出方向底层数据帧丢包样本 (PING/PONG 对账, 2s 以上窗口, 上限 50%; 仅启用 `--tcp` 时显示该字段; 无样本写 `-`) | `paused` | 距解除暂停剩余 (ms) |
 | `cong` | 距拥塞保持结束剩余 (ms) | `drop` | 直通中继整形队列丢弃 stream/critical (仅直通中继行) |
 
 `[tcp]` 的 `g` 与这里 `rate` 是同一份探测速率, `[FEC]` 的 `pace` 是同一值 (同样自动选单位).
-`[tcp]` 的 `rate` 是 TCP 实际预算 (显式 `--tcp-rate-kbps` 时还会被硬上限截断), `[link]` 的 `tcp` 是共享分配与 `floss` 折扣口径; `udp_cap` 随 TCP 是否活跃按
+`[tcp]` 的 `rate` 与 `[link]` 的 `tcp` 同源, 都是经过共享分配, `floss` 折扣和显式 `--tcp-rate-kbps` 硬上限后的 TCP 生效预算; `udp_cap` 随 TCP 是否活跃按
 0.70R / 0.45R 变化, `tcp` 随 UDP stream 是否活跃按 0.90R / 0.45R 变化, 再加上 `udp_tx` 就能看出预算怎么分. RTT 原始样本只在 `[CABLE]` 的 `rtt` (日志窗口平均) 展示;
 `[link]` 只保留阈值计算用的长期低基线 `rtt_base` 与探测抖动 `jit`, 不再重复最新样本.
 `rtt_base` 取 60s 长期窗口 (只收空载的非越线样本, 启动与长空窗再捕获阶段全收) 的 P5,
@@ -215,7 +215,7 @@ fakeTCP 的 CABLE 行不打印 `trunc`; `retx`/`retxB`/`dup` 仅非零时出现.
 | `rst` | 发出/收到的 RST 数 | `unk` | 未知流帧 (已结束/旧 ID) |
 | `bad` | 畸形/非法状态流帧 | `txsfail` | 发送回调失败 |
 | `fderr` | 本地/出口 socket 读写失败 | `thr` | 有可读数据但令牌不足的等待次数 |
-| `rate` | 当前生效的 TCP 速率预算 (自动 Kbps/Mbps, 含共享分配与丢包折扣) | `bo` | 探测环乘性退让次数 |
+| `rate` | 当前生效的 TCP 速率预算 (自动 Kbps/Mbps, 含共享分配, 丢包折扣与 `--tcp-rate-kbps` 硬上限) | `bo` | 探测环乘性退让次数 |
 | `g` | 全局探测速率 (自动 Kbps/Mbps, 与 `[link]` 的 `rate` 同源) | `win` | 当前有积压流的每流发送窗口 (字节) |
 | `fast` | 快速重传次数 | `wlim` | 窗口满/排队导致的限流次数 |
 
@@ -305,7 +305,7 @@ ga watch --chart-window 300                             # 图表时间窗 10..60
   `UDP RX` (按逻辑方向映射, TX=上行), 数值后跟小条与占该方向总吞吐的百分比 (控制帧/FEC 等
   开销不计入协议字节, 各项之和可能略低于 100%). 终端过窄时先收起右列, 只留四行主列的
   `TRAFFIC`, 再窄则整体退化为单栏. `LINK BUDGET` 固定 24 列纯文字, 三行 `probe R`,
-  `UDP cap` (当前 UDP 份额: 无活跃 TCP 70% / 与活跃 TCP 平分 45%), `TCP bud` (当前 TCP 份额再乘丢包折扣), 数值与百分比之间不留大段空白;
+  `UDP cap` (当前 UDP 份额: 无活跃 TCP 70% / 与活跃 TCP 平分 45%), `TCP bud` (当前 TCP 生效预算: 共享份额再乘丢包折扣并受 `--tcp-rate-kbps` 硬上限截断), 数值与百分比之间不留大段空白;
   标题行右侧显示当前丢包折扣 (如 `×0.90`, 折扣生效时标黄, ASCII 回退 `x0.90`), 第四行
   显示长期窗口 (60s) 的稳健 RTT 标准差 `σL` (如 `σL 4.2ms`, 样本不足时显示 `-`, ASCII
   回退 `sigL`).
@@ -318,7 +318,8 @@ ga watch --chart-window 300                             # 图表时间窗 10..60
   是实时快照: `rtt` 用瞬时值, `mdev` 用 16 样本
   `rtt_mdev_ms`; `--once --recent-average` 改打 `--log-ms` 窗口平均值 (`rtt` 窗口平均,
   `mdev` 窗口标准差, UP/DOWN 窗口平均, 与 journalctl 周期日志同口径); 表格的 `HBLOSS` 列固定为
-  `hbloss`, `link` 行的 `floss` 字段仅启用 `--tcp` 时出现.
+  `hbloss`, `link` 行的 `floss` 字段仅启用 `--tcp` 时出现; 表格的 TCP 列与 link 行的 `tcp_bud`
+  取同一个 TCP 生效预算 (含 `--tcp-rate-kbps` 硬上限).
 - **`CHART`**: 每个 worker 按时间戳保留最近 `--chart-window` 秒内的采样 (`10..600`, 默认 300; 采样时刻取
   daemon 快照的 `sampled_ns`, 窗前最多留一个前驱样本用于左缘连线), 所有指标/平铺与堆叠布局/UTF-8 与
   ASCII 共用同一个时间窗: 曲线和刻度统一按 `(t - (t1 - W)) / W` 映射到绘图区点阵, 终端宽度和字符模式
@@ -335,7 +336,7 @@ ga watch --chart-window 300                             # 图表时间窗 10..60
   短名 (`probe R` / `RX` / `TX`, `TCP bud` / `UDP cap`, `thr` / `base`); 图下方 `-Ns` 与 `now`
   之间按时间四等分补额外时间标记 (如 `-90s` / `-60s` / `-30s`).
   第一个指标 `link + TX/RX` 画三条线, 黄色是探测速率 R (上限), 蓝色是 RX, 紫色是 TX (与 `FOCUS`
-  的 RX/TX 行一致; 优先级 R > RX > TX); 第二个指标 `budgets` 画黄色 R / 绿色 TCP budget / 蓝色
+  的 RX/TX 行一致; 优先级 R > RX > TX); 第二个指标 `budgets` 画黄色 R / 绿色 TCP budget (生效预算, 含 `--tcp-rate-kbps` 硬上限) / 蓝色
   UDP cap (当前 UDP 份额 0.70R 或 0.45R) 三条线 (优先级 R > TCP budget > UDP cap); 第三个指标 `loss` 画本侧
   `ploss` (红) / `closs` (绿) / `hbloss` (蓝), 第四个 `peer loss` 画对侧经 PING/PONG 报来的
   同名三项 (语义是对端自己的 `ploss/closs/hbloss`); FEC 关闭时两个 loss 图都只显示 `hbloss`

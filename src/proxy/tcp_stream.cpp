@@ -180,11 +180,7 @@ double TcpStreamManager::effective_rate() const {
   if (budget_ == nullptr || !budget_->configured()) {
     return 0.0;
   }
-  double bytes = budget_->tcp_budget_bps() / 8.0;
-  if (cfg_.rate_cap_bytes_per_sec > 0.0) {
-    bytes = std::min(bytes, cfg_.rate_cap_bytes_per_sec);
-  }
-  return std::max(0.0, bytes);
+  return std::max(0.0, budget_->tcp_budget_bps() / 8.0);
 }
 
 double TcpStreamManager::effective_rate_bps() const {

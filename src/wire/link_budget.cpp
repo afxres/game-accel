@@ -52,6 +52,9 @@ void LinkBudget::configure(const LinkBudgetConfig& cfg, std::int64_t now_ns) {
   if (!(cfg_.active_split_share > 0.0) || cfg_.active_split_share > 0.5) {
     cfg_.active_split_share = 0.5;
   }
+  if (!(cfg_.tcp_rate_cap_bps > 0.0)) {
+    cfg_.tcp_rate_cap_bps = 0.0;
+  }
   configured_ = true;
   peer_key_.clear();
   last_seen_ns_ = now_ns;
@@ -256,7 +259,9 @@ double LinkBudget::tcp_budget_bps() const {
   const double usable = rate_bps() * cfg_.usable_share;
   const double raw =
       usable * (udp_stream_active_ ? cfg_.active_split_share : 1.0);
-  return std::max(cfg_.tcp_min_bps, raw * floss_scale());
+  const double shared = std::max(cfg_.tcp_min_bps, raw * floss_scale());
+  return cfg_.tcp_rate_cap_bps > 0.0 ? std::min(shared, cfg_.tcp_rate_cap_bps)
+                                     : shared;
 }
 
 std::int64_t LinkBudget::next_deadline_ns() const {

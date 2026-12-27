@@ -13,7 +13,7 @@
 namespace ga::monitor {
 
 constexpr std::uint32_t kMagic = 0x47415731u;  // "GAW1"
-constexpr std::uint32_t kProtoVersion = 8;
+constexpr std::uint32_t kProtoVersion = 9;
 constexpr std::size_t kMaxWorkers = 64;
 constexpr std::size_t kBuildMax = 32;
 
@@ -90,8 +90,6 @@ struct SlotSnapshot {
   std::uint32_t tcp_max = 0;
   std::uint32_t tcp_win = 0;
   std::uint32_t reserved3 = 0;
-  double tcp_rate_kbps = 0.0;
-  double tcp_g_kbps = 0.0;
   std::uint64_t tcp_bo = 0;
   std::uint64_t tcp_accepted = 0;
   std::uint64_t tcp_open = 0;
@@ -118,6 +116,8 @@ struct SlotSnapshot {
   // Shared LinkBudget snapshot.
   double link_rate_bps = 0.0;
   double udp_cap_bps = 0.0;
+  // 当前 TCP 生效预算: 共享分配 * floss 折扣, 再受显式 --tcp-rate-kbps
+  // 硬上限截断; 与 [tcp] rate / [link] tcp / watch 同一口径.
   double tcp_budget_bps = 0.0;
   double rtt_base_ms = -1.0;
   double rtt_thr_ms = -1.0;

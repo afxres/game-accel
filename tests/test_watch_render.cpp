@@ -1925,6 +1925,25 @@ TEST_CASE("watch render: disconnected and waiting instances render safely") {
   CHECK(text.find("waiting for snapshot") != std::string::npos);
 }
 
+TEST_CASE("watch render: TCP budget displays effective capped rate everywhere") {
+  Conn c = make_client("cli-cap");
+  c.snap.slots[0].link_rate_bps = 20e6;
+  c.snap.slots[0].tcp_budget_bps = 5e6;
+  for (auto& cs : c.history[0]) {
+    cs.tcp_mbps = 5.0;
+  }
+  const auto lines = render({c}, 118, 60, 0, 0, 1);
+  const std::string* tcp_bud = find_line(lines, "TCP bud");
+  REQUIRE(tcp_bud != nullptr);
+  CHECK(tcp_bud->find("5.00 Mbps") != std::string::npos);
+  CHECK(tcp_bud->find("25%") != std::string::npos);
+  CHECK(join_lines(lines).find("TCP bud 5.00 5.00 5.00") != std::string::npos);
+
+  const std::string once = join_lines(ga::watch::render_once_lines({c}));
+  CHECK(once.find("tcp_bud 5.00 Mbps") != std::string::npos);
+  CHECK(once.find("5.00M") != std::string::npos);
+}
+
 TEST_CASE("watch render: HBLOSS uses heartbeat loss, not TCP floss") {
   std::vector<Conn> conns;
   conns.push_back(make_client("cli-game"));

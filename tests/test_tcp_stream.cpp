@@ -19,6 +19,7 @@
 
 using ga::proxy::TcpStreamManager;
 using ga::wire::LinkBudget;
+using ga::wire::LinkBudgetConfig;
 
 namespace {
 constexpr std::int64_t kMs = 1'000'000;
@@ -108,9 +109,13 @@ void open_stream_ok(TcpStreamManager* mgr, int* sv, std::uint32_t id,
 }  // namespace
 
 TEST_CASE("TcpStreamManager: 共享预算起步 4 Mbps, TCP 拿 90%, 显式上限是硬顶") {
-  auto make = [](double cap) {
+  auto make = [](double cap_bps) {
+    auto budget = std::make_shared<LinkBudget>();
+    LinkBudgetConfig bc = LinkBudget::default_config();
+    bc.tcp_rate_cap_bps = cap_bps;
+    budget->configure(bc, 0);
     TcpStreamManager::Config cfg;
-    cfg.rate_cap_bytes_per_sec = cap;
+    cfg.link_budget = budget;
     return std::make_unique<TcpStreamManager>(
         cfg, [](std::span<const std::uint8_t>) { return true; });
   };
@@ -119,10 +124,12 @@ TEST_CASE("TcpStreamManager: 共享预算起步 4 Mbps, TCP 拿 90%, 显式上�
   CHECK(auto_mgr->probed_rate_bps() == doctest::Approx(4'000'000.0));
   CHECK(auto_mgr->effective_rate_bps() == doctest::Approx(3'600'000.0));
 
-  auto capped = make(20'000.0);  // 160 kbps < 3.6 Mbps
+  auto capped = make(160'000.0);  // 160 kbps < 3.6 Mbps
   capped->link_up(0);
   CHECK(capped->probed_rate_bps() == doctest::Approx(4'000'000.0));
   CHECK(capped->effective_rate_bps() == doctest::Approx(160'000.0));
+  CHECK(capped->effective_rate_bps() ==
+        doctest::Approx(capped->link_budget()->tcp_budget_bps()));
 }
 
 TEST_CASE("TcpStreamManager: 积压抬速, 丢包温和折扣, 跨会话保留估计") {
@@ -1111,8 +1118,12 @@ TEST_CASE("TcpStreamManager: 窗口满与令牌不足都限流并给出下一死
   }
 
   {
+    auto budget = std::make_shared<LinkBudget>();
+    LinkBudgetConfig bc = LinkBudget::default_config();
+    bc.tcp_rate_cap_bps = 1500.0 * 8.0;
+    budget->configure(bc, 0);
     TcpStreamManager::Config cfg;
-    cfg.rate_cap_bytes_per_sec = 1500.0;
+    cfg.link_budget = budget;
     cfg.min_token_burst_bytes = 1500;
     cfg.max_token_burst_bytes = 1500;
     cfg.min_window_bytes = 64 * 1024;

@@ -166,6 +166,9 @@ ga::wire::LinkBudgetConfig budget_config(const TunnelArgs& args) {
   cfg.probe.max_bps = args.probe_max_kbps > 0
                           ? static_cast<double>(args.probe_max_kbps) * 1000.0
                           : 0.0;
+  cfg.tcp_rate_cap_bps = args.tcp_rate_kbps > 0
+                             ? static_cast<double>(args.tcp_rate_kbps) * 1000.0
+                             : 0.0;
   return cfg;
 }
 

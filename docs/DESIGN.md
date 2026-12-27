@@ -112,7 +112,7 @@ src/wire/feedback.*          接收侧观测回传 (44 字节累计计数器, �
 src/wire/send_pacer.*        发送侧整形: 有界优先级队列 + stream 令牌桶 (critical 直发) + RTT 退让
 src/wire/record_pacer.*      直通模式中继 UDP 整形: 记录层帧走同一份 SendPacer/LinkBudget
 src/wire/flow_density.h      稀疏/密集流节奏判定 (LayeredSender 与 RecordPacer 共用)
-src/wire/link_budget.*       路径共享预算: 探测速率, UDP/TCP 分配与丢包折扣, `[link]` 快照同源
+src/wire/link_budget.*       路径共享预算: 探测速率, UDP/TCP 分配, 丢包折扣与 TCP 硬上限, `[link]` 快照同源
 src/wire/rate_probe.*        速率探测环: 积压且 RTT 干净才抬速, 越线暂停/退让/冷却
 src/wire/rtt_threshold.*     RTT 长期分位数包络, 路径漂移检测与阈值计算
 src/wire/block_link_internal.h  块层内部共享断言/类型
@@ -607,8 +607,9 @@ UDP stream 活跃时沿用 0.70R 上限 (再留 20% R 的 critical/队列余量;
 按 stream 队列非空或最近 400ms 内真的发过 stream 帧判定活跃, 空闲 UDP 流没有帧自然不占预算.
 TCP 预算再按 `floss` (PING/PONG 对账出的本端出方向底层数据帧丢包样本) 温和折扣
 (>=3% / >=8% / >=15% 分别 x0.90 / 0.75 / 0.50) 并守住
-64 kbps 地板, 不再把速率按档位打到地板. 显式 `--tcp-rate-kbps N` 是 TCP 的硬上限,
-`--probe-max-kbps` 是探测速率本身的封顶 (两端共享的全局预算). 探测与预算状态归自己的
+64 kbps 地板, 不再把速率按档位打到地板. 显式 `--tcp-rate-kbps N` 是 TCP 生效预算的硬上限,
+由 `LinkBudget` 在共享分配, `floss` 折扣和地板之后统一截断, 所以 `[tcp] rate`, `[link] tcp`,
+watch 快照与 `budgets` 图共用一个值; `--probe-max-kbps` 是探测速率本身的封顶 (两端共享的全局预算). 探测与预算状态归自己的
 面板行: 有整形器 (FEC 或直通中继) 或 TCP 消费方时每周期打 `[link]` (`rate`/`bo`/`rtt_base`/`thr`/`jit`/
 `udp_cap`/`udp_tx`/`tcp`/`paused`/`cong`, 启用 `--tcp` 时另含 `floss`, 直通中继行尾另有 `drop` stream/critical), 快照由 `LinkBudget::stats()` 统一产出,
 不在 `CABLE` 行里混入估计值, 也不让 `[tcp]`/`[FEC]` 两处各自猜一份.

@@ -34,10 +34,9 @@ class TcpStreamManager {
     std::int64_t idle_timeout_ns = tcp::kDefaultIdleNs;
     std::int64_t open_timeout_ns = tcp::kOpenTimeoutNs;
     std::int64_t connect_timeout_ns = tcp::kConnectTimeoutNs;
-    // 显式 TCP 发送速率上限 (字节/秒). 0 = 只用共享 LinkBudget 的 TCP 预算.
-    double rate_cap_bytes_per_sec = 0.0;
     // 共享路径速率预算. 非空时与 UDP stream 整形器共用一份估计并跨会话保留;
-    // 为空时管理器自己建一份 (单测/嵌入用法).
+    // 为空时管理器自己建一份 (单测/嵌入用法). 显式 TCP 硬上限由 LinkBudget
+    // 统一截断, 这里不再单独配置.
     std::shared_ptr<ga::wire::LinkBudget> link_budget;
     // 动态发送窗口: 按 TCP 预算速率 * 数据面 RTT * window_rtt_factor 计算,
     // 夹在 [min_window_bytes, max_window_bytes], 会话内所有流合计不超过
@@ -125,8 +124,8 @@ class TcpStreamManager {
 
   std::size_t active_streams() const;
   const Stats& stats() const { return stats_; }
-  // 当前生效的 TCP 发送速率 (含共享预算分配/上限/温和丢包折扣) 与全局探测
-  // 速率.
+  // 当前生效的 TCP 发送速率 (含共享预算分配/温和丢包折扣/显式硬上限)
+  // 与全局探测速率.
   double effective_rate_bps() const;
   double probed_rate_bps() const;
   std::uint64_t rate_backoffs() const;

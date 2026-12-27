@@ -49,8 +49,6 @@ ga::monitor::SlotSnapshot make_monitor_slot(
     s.tcp_active = static_cast<std::uint32_t>(tcp_mgr->active_streams());
     s.tcp_max = static_cast<std::uint32_t>(tcp_max_streams);
     s.tcp_win = static_cast<std::uint32_t>(tcp_mgr->current_window_bytes());
-    s.tcp_rate_kbps = tcp_mgr->effective_rate_bps() / 1000.0;
-    s.tcp_g_kbps = tcp_mgr->probed_rate_bps() / 1000.0;
     s.tcp_bo = tcp_mgr->rate_backoffs();
     s.tcp_accepted = ts.accepted_connects;
     s.tcp_open = ts.open_ok;

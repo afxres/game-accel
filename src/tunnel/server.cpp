@@ -289,10 +289,6 @@ void ServerSession::init_tcp_manager() {
     tcfg.max_streams = static_cast<std::size_t>(args.tcp_max_streams);
     tcfg.idle_timeout_ns =
         static_cast<std::int64_t>(args.tcp_idle_ms) * 1'000'000;
-    tcfg.rate_cap_bytes_per_sec =
-        args.tcp_rate_kbps > 0
-            ? static_cast<double>(args.tcp_rate_kbps) * 1000.0 / 8.0
-            : 0.0;
     tcfg.link_budget = link_budget;
     auto resolver = [this](std::span<const std::uint8_t> target,
                            std::int64_t now_tns, sockaddr_storage* out) {

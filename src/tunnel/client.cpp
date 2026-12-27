@@ -321,10 +321,6 @@ int TunnelClient::setup_ingress() {
     tcfg.max_streams = static_cast<std::size_t>(args.tcp_max_streams);
     tcfg.idle_timeout_ns =
         static_cast<std::int64_t>(args.tcp_idle_ms) * 1'000'000;
-    tcfg.rate_cap_bytes_per_sec =
-        args.tcp_rate_kbps > 0
-            ? static_cast<double>(args.tcp_rate_kbps) * 1000.0 / 8.0
-            : 0.0;
     tcfg.link_budget = link_budget;
     tcp_mgr = std::make_unique<ga::proxy::TcpStreamManager>(
         tcfg, ga::proxy::TcpStreamManager::FrameSender{});

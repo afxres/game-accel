@@ -116,6 +116,20 @@ TEST_SUITE("monitor_slot") {
     CHECK(s.rtt_jitter_ms == doctest::Approx(0.0));
   }
 
+  TEST_CASE("make_monitor_slot maps capped TCP budget from LinkBudget") {
+    auto cable = ga::net::make_cable(ga::net::CableKind::kUdp);
+    REQUIRE(cable != nullptr);
+    auto budget = std::make_shared<ga::wire::LinkBudget>();
+    ga::wire::LinkBudgetConfig cfg = ga::wire::LinkBudget::default_config();
+    cfg.tcp_rate_cap_bps = 160'000.0;
+    budget->configure(cfg, 0);
+    ProtoRates proto;
+    const ga::monitor::SlotSnapshot s = make_monitor_slot(
+        *cable, LinkMetrics{}, nullptr, false, 64, budget.get(), nullptr,
+        nullptr, proto, 1'000'000);
+    CHECK(s.tcp_budget_bps == doctest::Approx(160'000.0));
+  }
+
   TEST_CASE("make_monitor_slot maps floss scale and long RTT sigma") {
     auto cable = ga::net::make_cable(ga::net::CableKind::kUdp);
     REQUIRE(cable != nullptr);

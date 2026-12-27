@@ -134,6 +134,45 @@ TEST_CASE("LinkBudget: UDP 用量只做 EWMA 统计, TCP 预算按活跃平分�
   CHECK(b.tcp_budget_bps() > 64'000.0);
 }
 
+TEST_CASE("LinkBudget: 显式 TCP 硬上限截断生效预算且不影响 UDP 份额") {
+  LinkBudget b;
+  LinkBudgetConfig c = LinkBudget::default_config();
+  c.tcp_rate_cap_bps = 160'000.0;
+  b.configure(c, 0);
+  CHECK(b.rate_bps() == doctest::Approx(4'000'000.0));
+  CHECK(b.tcp_budget_bps() == doctest::Approx(160'000.0));
+  CHECK(b.stats(0).tcp_budget_bps == doctest::Approx(160'000.0));
+  // 显式上限只约束 TCP, UDP 份额仍按探测速率与活跃状态分配.
+  CHECK(b.udp_stream_bps() == doctest::Approx(2'800'000.0));
+
+  // 上限高于共享预算时不影响结果; floss 折扣先于上限应用.
+  LinkBudgetConfig high = LinkBudget::default_config();
+  high.tcp_rate_cap_bps = 10'000'000.0;
+  LinkBudget hb;
+  hb.configure(high, 0);
+  CHECK(hb.tcp_budget_bps() == doctest::Approx(3'600'000.0));
+  high.tcp_rate_cap_bps = 3'000'000.0;
+  LinkBudget fb;
+  fb.configure(high, 0);
+  fb.set_floss(0.10);  // 3.6M * 0.75 = 2.7M < 3M cap
+  CHECK(fb.tcp_budget_bps() == doctest::Approx(2'700'000.0));
+
+  // 显式上限可以低于 64 kbps 的共享预算地板, 因为 cap 在地板之后截断.
+  LinkBudgetConfig tiny = LinkBudget::default_config();
+  tiny.tcp_rate_cap_bps = 32'000.0;
+  LinkBudget tb;
+  tb.configure(tiny, 0);
+  CHECK(tb.tcp_budget_bps() == doctest::Approx(32'000.0));
+  CHECK(tb.stats(0).tcp_budget_bps == doctest::Approx(32'000.0));
+
+  // 0 仍表示不设上限.
+  LinkBudgetConfig off = LinkBudget::default_config();
+  off.tcp_rate_cap_bps = 0.0;
+  LinkBudget ob;
+  ob.configure(off, 0);
+  CHECK(ob.tcp_budget_bps() == doctest::Approx(3'600'000.0));
+}
+
 TEST_CASE("LinkBudget: 单次 RTT 尖刺只轻度削速, 连续两次才乘性退让") {
   LinkBudget b;
   LinkBudgetConfig c = LinkBudget::default_config();
