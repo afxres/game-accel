@@ -1332,7 +1332,8 @@ void TunnelClient::sample_stats(std::int64_t tns) {
     ga::monitor::SlotSnapshot ms = make_monitor_slot(
         *cable, link_metrics, tcp_mgr.get(), tcp_mgr != nullptr,
         args.tcp_max_streams, link_budget.get(), tx.get(), rx.get(),
-        proto_rates, tns);
+        proto_rates, tns,
+        record_pacer != nullptr ? &record_pacer->stats() : nullptr);
     ms.relay_flows = static_cast<std::uint32_t>(game_flows.size());
     std::size_t pinned = 0;
     for (const auto& entry : game_flows) {
@@ -1353,6 +1354,12 @@ void TunnelClient::sample_stats(std::int64_t tns) {
     ms.socks_assoc = socks5 != nullptr
                          ? static_cast<std::uint64_t>(socks5->associations())
                          : 0;
+    ms.relay_unknown = relay_unknown;
+    ms.rx_outer_bad = sessions.rx_outer_bad();
+    ms.tx_outer_pad = sessions.tx_outer_pad();
+    ms.tcp_forward_maps = static_cast<std::uint64_t>(tcp_forwards.size());
+    ms.tcp_forward_accepted = tcp_fwd_accepted;
+    ms.tcp_forward_acceptfail = tcp_fwd_accept_fail;
     ms.rekey_a = rekey_starts;
     ms.rekey_b = rekey_done;
     ms.rekey_c = rekey_fallbacks;

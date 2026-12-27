@@ -240,11 +240,16 @@ void build_overview(std::vector<std::string>* out, const RenderCtx& ctx,
 void build_focus(std::vector<std::string>* out, const RenderCtx& ctx);
 void build_chart(std::vector<std::string>* out, const RenderCtx& ctx,
                  int plot_h);
+// 平铺/堆叠按总高度分配每张图的绘图行数, 把余量均匀加到前几行, 避免底部
+// 留下空行.
 void build_chart_tiles(std::vector<std::string>* out, const RenderCtx& ctx,
-                       int plot_h);
+                       int total_height);
 void build_chart_stack(std::vector<std::string>* out, const RenderCtx& ctx,
-                       int plot_h, int rows);
-void build_detail(std::vector<std::string>* out, const RenderCtx& ctx);
+                       int total_height, int rows);
+// DETAIL 布局先于图表高度预算: 返回 0 表示当前尺寸下不显示 DETAIL.
+int detail_panel_height(const RenderCtx& ctx, int rem);
+void build_detail(std::vector<std::string>* out, const RenderCtx& ctx,
+                  int panel_height);
 void build_footer(std::vector<std::string>* out, const RenderCtx& ctx);
 
 }  // namespace ga::watch

@@ -114,6 +114,43 @@ std::string header_build(const monitor::SnapshotHeader& h) {
   return b;
 }
 
+// 协议版本或 build id 不一致都视为"对端不是本端这版": 解码器会在 proto
+// 校验处直接失败, 所以必须在 decode 之前从原始帧头识别, 否则旧 watch 永远
+// 走不到 build_mismatch 分支 (不 re-exec, 只反复重连报 protocol mismatch).
+bool header_needs_reexec(const monitor::SnapshotHeader& h,
+                         const char* watch_build) {
+  if (h.magic != monitor::kMagic) {
+    return false;
+  }
+  if (h.proto != monitor::kProtoVersion) {
+    return true;
+  }
+  return watch_build != nullptr && header_build(h) != watch_build;
+}
+
+std::string header_mismatch_error(const monitor::SnapshotHeader& h,
+                                  const char* watch_build) {
+  std::string out =
+      "build mismatch: daemon build " + header_build(h) + ", watch build " +
+      (watch_build != nullptr ? std::string(watch_build) : std::string("?"));
+  if (h.proto != monitor::kProtoVersion) {
+    out += " (protocol daemon " + std::to_string(h.proto) + ", watch " +
+           std::to_string(monitor::kProtoVersion) + ")";
+  }
+  return out;
+}
+
+// 原始帧: [u32 payload_len][SnapshotHeader][slots...]. 不依赖完整解码.
+bool parse_header_bytes(const std::uint8_t* frame, std::size_t len,
+                        monitor::SnapshotHeader* out) {
+  if (len < sizeof(std::uint32_t) + sizeof(monitor::SnapshotHeader)) {
+    return false;
+  }
+  std::memcpy(out, frame + sizeof(std::uint32_t),
+              sizeof(monitor::SnapshotHeader));
+  return out->magic == monitor::kMagic;
+}
+
 std::string self_exe_path() {
   std::array<char, 4096> buf{};
   const ssize_t n = ::readlink("/proc/self/exe", buf.data(), buf.size() - 1);
@@ -184,7 +221,13 @@ bool read_exact_timeout(int fd, std::uint8_t* dst, std::size_t n,
   return true;
 }
 
-bool read_one_frame(int fd, monitor::Snapshot* out, std::string* err) {
+// 读一帧并尽力回填帧头: 即使 proto/build 不一致或槽位数超限导致 decode
+// 失败, hdr_out 仍可用于触发 build mismatch/re-exec 判断.
+bool read_one_frame(int fd, monitor::Snapshot* out,
+                    monitor::SnapshotHeader* hdr_out, std::string* err) {
+  if (hdr_out != nullptr) {
+    *hdr_out = monitor::SnapshotHeader{};
+  }
   std::uint8_t prefix[4] = {};
   if (!read_exact_timeout(fd, prefix, sizeof(prefix), 2500)) {
     *err = "timeout waiting for snapshot";
@@ -192,17 +235,33 @@ bool read_one_frame(int fd, monitor::Snapshot* out, std::string* err) {
   }
   std::uint32_t payload = 0;
   std::memcpy(&payload, prefix, sizeof(payload));
-  if (payload < sizeof(monitor::SnapshotHeader) ||
-      payload > static_cast<std::uint32_t>(sizeof(monitor::SnapshotHeader) +
-                                           monitor::kMaxWorkers *
-                                               sizeof(monitor::SlotSnapshot))) {
+  if (payload < sizeof(monitor::SnapshotHeader)) {
+    *err = "bad frame length";
+    return false;
+  }
+  std::uint8_t hdr_buf[sizeof(monitor::SnapshotHeader)] = {};
+  if (!read_exact_timeout(fd, hdr_buf, sizeof(hdr_buf), 2500)) {
+    *err = "truncated snapshot frame";
+    return false;
+  }
+  if (hdr_out != nullptr) {
+    std::memcpy(hdr_out, hdr_buf, sizeof(*hdr_out));
+  }
+  const std::uint64_t rest =
+      static_cast<std::uint64_t>(payload) - sizeof(monitor::SnapshotHeader);
+  const std::uint64_t max_rest =
+      static_cast<std::uint64_t>(monitor::kMaxWorkers) *
+      sizeof(monitor::SlotSnapshot);
+  if (rest > max_rest) {
     *err = "bad frame length";
     return false;
   }
   std::vector<std::uint8_t> wire(4 + static_cast<std::size_t>(payload));
   std::memcpy(wire.data(), prefix, sizeof(prefix));
-  if (!read_exact_timeout(fd, wire.data() + sizeof(prefix),
-                          wire.size() - sizeof(prefix), 2500)) {
+  std::memcpy(wire.data() + sizeof(prefix), hdr_buf, sizeof(hdr_buf));
+  if (rest > 0 &&
+      !read_exact_timeout(fd, wire.data() + sizeof(prefix) + sizeof(hdr_buf),
+                          static_cast<std::size_t>(rest), 2500)) {
     *err = "truncated snapshot frame";
     return false;
   }
@@ -300,6 +359,23 @@ void pump_conn(Conn* c, const char* watch_build, bool paused,
       return;
     }
     if (total < 0) {
+      // 可能是未来结构体变大超过本端旧上限: 先看原始帧头能否识别出对端
+      // 是另一版, 能识别就置 build_mismatch 交给主循环 re-exec.
+      monitor::SnapshotHeader hdr{};
+      if (parse_header_bytes(c->buf.data(), c->buf.size(), &hdr)) {
+        if (header_needs_reexec(hdr, watch_build)) {
+          c->build_mismatch = true;
+          c->have = false;
+          close_conn(c, header_mismatch_error(hdr, watch_build));
+          return;
+        }
+        close_conn(c, "bad frame length");
+        return;
+      }
+      if (c->buf.size() <
+          sizeof(std::uint32_t) + sizeof(monitor::SnapshotHeader)) {
+        return;  // 等帧头到齐再判断
+      }
       close_conn(c, "bad frame length");
       return;
     }
@@ -311,15 +387,22 @@ void pump_conn(Conn* c, const char* watch_build, bool paused,
     const std::span<const std::uint8_t> wire(c->buf.data(),
                                              static_cast<std::size_t>(total));
     if (!monitor::decode_snapshot(wire, &snap, &err)) {
-      close_conn(c, err);
+      monitor::SnapshotHeader hdr{};
+      if (parse_header_bytes(c->buf.data(), static_cast<std::size_t>(total),
+                             &hdr) &&
+          header_needs_reexec(hdr, watch_build)) {
+        c->build_mismatch = true;
+        c->have = false;
+        close_conn(c, header_mismatch_error(hdr, watch_build));
+      } else {
+        close_conn(c, err);
+      }
       return;
     }
-    const std::string build = header_build(snap.header);
-    if (watch_build != nullptr && build != watch_build) {
+    if (header_needs_reexec(snap.header, watch_build)) {
       c->build_mismatch = true;
       c->have = false;
-      close_conn(c, "build mismatch: daemon " + build + ", watch " +
-                        std::string(watch_build));
+      close_conn(c, header_mismatch_error(snap.header, watch_build));
       return;
     }
     c->build_mismatch = false;
@@ -342,18 +425,23 @@ void try_reconnect(Conn* c, const char* watch_build, bool paused,
     return;
   }
   monitor::Snapshot snap;
-  if (!read_one_frame(fd, &snap, &err)) {
+  monitor::SnapshotHeader hdr{};
+  if (!read_one_frame(fd, &snap, &hdr, &err)) {
     ::close(fd);
-    c->err = err;
+    if (header_needs_reexec(hdr, watch_build)) {
+      c->build_mismatch = true;
+      c->have = false;
+      c->err = header_mismatch_error(hdr, watch_build);
+    } else {
+      c->err = err;
+    }
     return;
   }
-  const std::string build = header_build(snap.header);
-  if (watch_build != nullptr && build != watch_build) {
+  if (header_needs_reexec(snap.header, watch_build)) {
     ::close(fd);
     c->build_mismatch = true;
     c->have = false;
-    c->err = "build mismatch: daemon " + build + ", watch " +
-             std::string(watch_build);
+    c->err = header_mismatch_error(snap.header, watch_build);
     return;
   }
   c->fd = fd;
@@ -456,8 +544,12 @@ int run_once(const std::vector<std::string>& paths, const char* build,
       continue;
     }
     monitor::Snapshot snap;
-    if (!read_one_frame(fd, &snap, &err)) {
+    monitor::SnapshotHeader hdr{};
+    if (!read_one_frame(fd, &snap, &hdr, &err)) {
       ::close(fd);
+      if (header_needs_reexec(hdr, build)) {
+        err = header_mismatch_error(hdr, build);
+      }
       std::fprintf(stderr, "watch: %s: %s\n", path.c_str(), err.c_str());
       ++failed;
       c.err = err;

@@ -657,8 +657,20 @@ TEST_CASE("watch render: focus rates keep 2 decimals and right-align") {
   };
   CHECK(c_hbloss->substr(carrier_col(*c_hbloss), 1) == " ");
   CHECK(c_rtt->substr(carrier_col(*c_rtt), 1) == " ");
-  CHECK(c_rtt->find(" blk ") != std::string::npos);
-  CHECK(c_rtt->find(" pace ") != std::string::npos);
+  std::string detail_text;
+  bool in_detail_text = false;
+  for (const std::string& line : lines) {
+    if (line.find("DETAIL") != std::string::npos) {
+      in_detail_text = true;
+      continue;
+    }
+    if (in_detail_text) {
+      detail_text += line;
+      detail_text += '\n';
+    }
+  }
+  CHECK(detail_text.find(" blk ") != std::string::npos);
+  CHECK(detail_text.find(" pace ") != std::string::npos);
 }
 
 TEST_CASE("watch render: link budget shows loss discount and long sigma") {
@@ -1042,7 +1054,8 @@ TEST_CASE("watch render: size breakpoints degrade deterministically") {
     CHECK(line_widths_ok(lines, cols));
     CHECK(lines.size() <= 40);
     const std::string all = join_lines(lines);
-    if (cols >= 113) {
+    // DETAIL 最小宽度由内容测量决定 (当前夹具下 111 列刚好放下 4 行紧凑列).
+    if (cols >= 111) {
       CHECK(all.find("DETAIL") != std::string::npos);
     } else {
       CHECK(all.find("DETAIL") == std::string::npos);
@@ -1084,12 +1097,12 @@ TEST_CASE("watch render: size breakpoints degrade deterministically") {
   CHECK(narrow_all.find("LINK BUDGET") != std::string::npos);
   CHECK(narrow_all.find("probe R") != std::string::npos);
 
-  // DETAIL 最小宽度 113: 112 隐藏, 113 三列完整不截断中列.
-  const auto detail112 = render(conns, 112, 34);
-  CHECK(join_lines(detail112).find("DETAIL") == std::string::npos);
-  const auto detail113 = render(conns, 113, 34);
-  CHECK(line_widths_ok(detail113, 113));
-  const std::string detail_all = join_lines(detail113);
+  // DETAIL 最小宽度由内容自适应: 110 列紧凑列放不下, 111 列完整显示.
+  const auto detail110 = render(conns, 110, 34);
+  CHECK(join_lines(detail110).find("DETAIL") == std::string::npos);
+  const auto detail111 = render(conns, 111, 34);
+  CHECK(line_widths_ok(detail111, 111));
+  const std::string detail_all = join_lines(detail111);
   CHECK(detail_all.find("DETAIL") != std::string::npos);
   for (const char* kv : {"wlim 0", "fderr 0", "txsfail 0", "throttle 0",
                          "connfail 0", "timeout 0"}) {
@@ -1103,6 +1116,227 @@ TEST_CASE("watch render: size breakpoints degrade deterministically") {
   CHECK(join_lines(tall_t).find("DETAIL") != std::string::npos);
   CHECK(line_widths_ok(short_t, 118));
   CHECK(short_t.size() <= 20);
+}
+
+TEST_CASE("watch render: detail keeps 6 lines at 120x30 and covers log fields") {
+  std::vector<Conn> two;
+  two.push_back(make_server_multi("eq-srv-multi"));
+  two.push_back(make_client("cli-game"));
+  const auto compact = render(two, 120, 30);
+  CHECK(line_widths_ok(compact, 120));
+  REQUIRE(compact.size() == 30);
+  int detail_top = -1;
+  int footer = -1;
+  for (int i = 0; i < static_cast<int>(compact.size()); ++i) {
+    if (compact[static_cast<std::size_t>(i)].find("DETAIL") !=
+        std::string::npos) {
+      detail_top = i;
+    }
+    if (compact[static_cast<std::size_t>(i)].find("120x30  refresh 300ms") !=
+        std::string::npos) {
+      footer = i;
+    }
+  }
+  REQUIRE(detail_top >= 0);
+  REQUIRE(footer > detail_top);
+  CHECK(footer - detail_top == 6);
+  const std::string compact_all = join_lines(compact);
+  CHECK(compact_all.find("compact") != std::string::npos);
+
+  // 展开布局 (更高终端) 覆盖所有周期计数日志字段.
+  Conn c = make_client("cli-full");
+  SlotSnapshot& s = c.snap.slots[0];
+  s.cable_kind = 1;
+  s.rx_packets = 1234;
+  s.rx_frames = 12345;
+  s.tx_frames = 23456;
+  s.rx_malformed = 1;
+  s.rx_truncated = 2;
+  s.rx_gro_split = 5;
+  s.cable_tx_retx = 1;
+  s.cable_tx_retx_bytes = 10;
+  s.cable_rx_dups = 2;
+  s.tx_avg_mbps = 1.5;
+  s.rx_avg_mbps = 7.5;
+  s.tx_ip_bytes = 3ull * 1024ull * 1024ull * 1024ull;
+  s.rx_ip_bytes = 5ull * 1024ull * 1024ull * 1024ull;
+  s.rtt_mdev_avg_ms = 4.6;
+  s.closs_pct = 1.0;
+  s.rloss_pct = 2.0;
+  s.ploss_pct = 3.0;
+  s.floss_pct = 0.0;
+  s.hbloss_pct = 0.5;
+  s.tcp_tx = 1250000;
+  s.tcp_rx = 4500000;
+  s.tcp_ack = 12;
+  s.tcp_rst_sent = 1;
+  s.tcp_rst_recv = 2;
+  s.tcp_unk = 3;
+  s.tcp_fast = 1;
+  s.tcp_bo = 1;
+  s.socks_assoc = 2;
+  s.relay_maps = 2;
+  s.relay_unknown = 3;
+  s.rx_outer_bad = 4;
+  s.tx_outer_pad = 5;
+  s.tcp_forward_maps = 2;
+  s.tcp_forward_accepted = 4;
+  s.tcp_forward_acceptfail = 1;
+  s.rekey_a = 1;
+  s.rekey_b = 2;
+  s.rekey_c = 3;
+  s.fec_enabled = 1;
+  s.fec_blocks = 10;
+  s.fec_shards = 70;
+  s.fec_fb = 20;
+  s.fec_mchg_a = 1;
+  s.fec_mchg_b = 2;
+  s.fec_m = 1;
+  s.fec_k = 6;
+  s.fec_crit_m = 0;
+  s.fec_crit_m_max = 3;
+  s.fec_dlv_ok = 9;
+  s.fec_dlv_blocks = 10;
+  s.fec_blkmiss_pct = 1.5;
+  s.fec_crit_ok = 5;
+  s.fec_crit_total = 5;
+  s.fec_hold_ms = 4.0;
+  s.fec_gap_ms = 0.4;
+  s.fec_loss_pct = 0.5;
+  s.fec_amp = 1.25;
+  s.fec_peer_m_stream = 1;
+  s.fec_peer_m_crit = 0;
+  s.fec_rx_blocks_ok = 9;
+  s.fec_rx_blocks_lost = 1;
+  s.fec_rx_auth_fail = 1;
+  s.fec_drop_critical = 2;
+  s.blk_queued = 128;
+  s.blk_dropped = 1;
+  s.fec_pace_bo = 1;
+  s.udp_recent_bps = 1.5e6;
+  s.relay_pace_drop_stream = 1;
+  s.relay_pace_drop_critical = 2;
+  s.paused_ms = 10;
+  s.cong_ms = 20;
+  s.link_bo = 1;
+  s.pace_mbps = 1.0;
+
+  std::vector<Conn> one{c};
+  const auto full = render(one, 120, 60);
+  CHECK(line_widths_ok(full, 120));
+  const std::string all = join_lines(full);
+  CHECK(all.find("full counters") != std::string::npos);
+  // ENTRY/REKEY 不与 RELAY 混在同一列, 两者标题各自另起行.
+  for (const std::string& line : full) {
+    if (line.find("RELAY") != std::string::npos) {
+      CHECK(line.find("ENTRY") == std::string::npos);
+      CHECK(line.find("REKEY") == std::string::npos);
+    }
+  }
+  CHECK(all.find("ENTRY") != std::string::npos);
+  CHECK(all.find("REKEY") != std::string::npos);
+  for (const char* needle :
+       {"rx 1.2k", "dlv 12k", "gso 5", "retxB 10", "dup 2", "up 1.50M",
+        "down 7.50M", "vol 3.00GB/5.00GB", "mdev 4.6ms", "closs 1.0%",
+        "rloss 2.0%", "ploss 3.0%", "tcp", "tx 1.2M", "rx 4.3M", "ack 12",
+        "rst 1/2", "unk 3", "fast 1", "bo 1", "g 20.0M", "assoc 2", "maps 2",
+        "noflow 3", "outer 4", "pad 5", "tcp-fwd maps 2", "accepted 4",
+        "acceptfail 1", "started 1", "promoted 2", "fallback 3", "loss 0.50%",
+        "amp 1.25x", "red 1/6", "crit 0/3", "dlv 9/10", "blkmiss 1.50%",
+        "critdlv 5/5", "hold 4.00ms", "gap 0.40ms", "shard 70", "fb 20",
+        "mchg 1+2", "rxm 1/0", "rxblk 9", "lost 1", "auth 1", "q 128",
+        "drop 1/2", "bko 1", "udp_cap 14.0M", "udp_tx 1.50M", "floss 0.0%",
+        "paused 10ms", "cong 20ms"}) {
+    CHECK(all.find(needle) != std::string::npos);
+  }
+}
+
+TEST_CASE("watch render: detail field colors follow threshold semantics") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-color"));
+  SlotSnapshot& s = conns[0].snap.slots[0];
+  s.tcp_active = s.tcp_max;
+  s.fec_rx_auth_fail = 1;
+  s.fec_pace_bo = 1;
+  s.rtt_ms = 30.0;
+  s.rtt_thr_ms = 22.0;
+  s.hbloss_pct = 12.5;
+  const auto lines = render(conns, 120, 60, 0, 0, 0, false, true, false);
+  auto check_kv_color = [&](const char* needle, std::size_t value_off, int fg,
+                            bool bold) {
+    bool in_detail = false;
+    for (const auto& line : lines) {
+      const std::string plain = strip_sgr(line);
+      if (plain.find("DETAIL") != std::string::npos) {
+        in_detail = true;
+        continue;
+      }
+      if (!in_detail) {
+        continue;
+      }
+      const std::size_t pos = plain.find(needle);
+      if (pos == std::string::npos) {
+        continue;
+      }
+      CellStyle st;
+      const int col = ga::watch::text_cols(plain.substr(0, pos)) +
+                      static_cast<int>(value_off);
+      REQUIRE(cell_at(line, col, &st.ch, &st.bg, &st.fg, &st.bold));
+      CHECK(st.fg == fg);
+      CHECK(st.bold == bold);
+      return;
+    }
+    FAIL("missing styled text: ", needle);
+  };
+  check_kv_color("64/64", 0, 220, true);
+  check_kv_color("auth 1", 5, 203, true);
+  check_kv_color("bko 1", 4, 220, true);
+  check_kv_color("hbloss 12.5%", 7, 203, false);
+  check_kv_color("rtt 30ms/11ms", 4, 203, false);
+}
+
+TEST_CASE("watch render: detail normal values are not bold except carrier kind") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-weight"));
+  SlotSnapshot& s = conns[0].snap.slots[0];
+  s.relay_flows = 0;
+  s.relay_max = 64;
+  s.relay_pinned = 0;
+  s.relay_pinned_max = 16;
+  s.tcp_active = 0;
+  s.tcp_max = 64;
+  s.cable_kind = 1;
+  const auto lines = render(conns, 120, 60, 0, 0, 0, false, true, false);
+  auto check_detail_cell = [&](const char* needle, std::size_t value_off,
+                               int fg, bool bold) {
+    bool in_detail = false;
+    for (const auto& line : lines) {
+      const std::string plain = strip_sgr(line);
+      if (plain.find("DETAIL") != std::string::npos) {
+        in_detail = true;
+        continue;
+      }
+      if (!in_detail) {
+        continue;
+      }
+      const std::size_t pos = plain.find(needle);
+      if (pos == std::string::npos) {
+        continue;
+      }
+      CellStyle st;
+      const int col = ga::watch::text_cols(plain.substr(0, pos)) +
+                      static_cast<int>(value_off);
+      REQUIRE(cell_at(line, col, &st.ch, &st.bg, &st.fg, &st.bold));
+      CHECK(st.fg == fg);
+      CHECK(st.bold == bold);
+      return;
+    }
+    FAIL("missing detail text: ", needle);
+  };
+  check_detail_cell("flows 0/64", 6, 255, false);
+  check_detail_cell("pin 0/16", 4, 255, false);
+  check_detail_cell("active 0/64", 7, 255, false);
+  check_detail_cell("faketcp", 0, 255, true);
 }
 
 TEST_CASE("watch render: ascii and color fallbacks") {
@@ -1698,6 +1932,35 @@ TEST_CASE("watch render: wide tall terminal fills available rows") {
     }
   }
   CHECK(last_content >= 70);
+  CHECK(strip_sgr(lines.back()).find("270x72  refresh 300ms") !=
+        std::string::npos);
+  // 两个实例时 rem=57, DETAIL 与页脚之间曾被图表余数留下 2 行空白; 现在余量
+  // 按行分给平铺图表, DETAIL 底边紧贴页脚.
+  std::vector<Conn> two;
+  two.push_back(make_client("cli-a"));
+  two.push_back(make_client("cli-b"));
+  const auto two_lines = render(two, 270, 72);
+  CHECK(line_widths_ok(two_lines, 270));
+  REQUIRE(two_lines.size() == 72);
+  int detail_top = -1;
+  int footer = -1;
+  for (int i = 0; i < static_cast<int>(two_lines.size()); ++i) {
+    const std::string plain =
+        strip_sgr(two_lines[static_cast<std::size_t>(i)]);
+    if (plain.find("DETAIL") != std::string::npos) {
+      detail_top = i;
+    }
+    if (plain.find("270x72  refresh 300ms") != std::string::npos) {
+      footer = i;
+    }
+  }
+  REQUIRE(detail_top >= 0);
+  REQUIRE(footer == 71);
+  for (int i = detail_top; i < footer; ++i) {
+    const std::string plain =
+        strip_sgr(two_lines[static_cast<std::size_t>(i)]);
+    CHECK(plain.find_first_not_of(" \t") != std::string::npos);
+  }
 }
 
 TEST_CASE("watch render: budgets keeps close TCP in shared braille cell") {
@@ -1953,7 +2216,8 @@ TEST_CASE("watch render: HBLOSS uses heartbeat loss, not TCP floss") {
   const auto lines = render(conns, 118, 40);
   const std::string all = join_lines(lines);
   CHECK(all.find("HBLOSS 4.5%") != std::string::npos);
-  CHECK(all.find("12.5%") == std::string::npos);
+  // floss 是 [link]/DETAIL 的独立字段, 不改变 HBLOSS 列口径.
+  CHECK(all.find("floss 12.5%") != std::string::npos);
 }
 
 TEST_CASE("watch render: once shows floss only when TCP is enabled") {

@@ -8,6 +8,7 @@
 #include "tunnel/link_metrics.h"
 #include "wire/block_link.h"
 #include "wire/link_budget.h"
+#include "wire/send_pacer.h"
 
 namespace ga::tunnel {
 
@@ -15,7 +16,8 @@ ga::monitor::SlotSnapshot make_monitor_slot(
     const ga::net::Cable& cable, const LinkMetrics& m,
     ga::proxy::TcpStreamManager* tcp_mgr, bool tcp_on, int tcp_max_streams,
     const ga::wire::LinkBudget* link_budget, ga::wire::LayeredSender* tx,
-    ga::wire::BlockReceiver* rx, const ProtoRates& proto, std::int64_t tns) {
+    ga::wire::BlockReceiver* rx, const ProtoRates& proto, std::int64_t tns,
+    const ga::wire::PaceStats* relay_pace) {
   ga::monitor::SlotSnapshot s{};
   s.active = 1;
   s.sampled_ns = tns;
@@ -29,6 +31,9 @@ ga::monitor::SlotSnapshot make_monitor_slot(
   s.rx_truncated = cable.rx_truncated();
   s.tx_ip_bytes = cable.tx_ip_bytes();
   s.rx_ip_bytes = cable.rx_ip_bytes();
+  s.cable_tx_retx = cable.tx_retx();
+  s.cable_tx_retx_bytes = cable.tx_retx_bytes();
+  s.cable_rx_dups = cable.rx_dups();
   s.tx_mbps = m.tx_mbps;
   s.rx_mbps = m.rx_mbps;
   s.tx_avg_mbps = m.tx_avg_mbps;
@@ -77,6 +82,7 @@ ga::monitor::SlotSnapshot make_monitor_slot(
     const ga::wire::LinkBudgetStats lb = link_budget->stats(tns);
     s.link_rate_bps = lb.rate_bps;
     s.udp_cap_bps = lb.udp_cap_bps;
+    s.udp_recent_bps = lb.udp_recent_bps;
     s.tcp_budget_bps = lb.tcp_budget_bps;
     s.rtt_base_ms = lb.rtt_base_ms;
     s.rtt_thr_ms = lb.rtt_threshold_ms;
@@ -89,20 +95,70 @@ ga::monitor::SlotSnapshot make_monitor_slot(
     s.paused_ms = (lb.paused_remaining_ns + 999'999) / 1'000'000;
     s.cong_ms = (lb.congested_remaining_ns + 999'999) / 1'000'000;
   }
+  if (relay_pace != nullptr) {
+    s.relay_pace_drop_stream = relay_pace->dropped_stream;
+    s.relay_pace_drop_critical = relay_pace->dropped_critical;
+  }
   s.tcp_tx_mbps = proto.tcp_tx_mbps;
   s.tcp_rx_mbps = proto.tcp_rx_mbps;
   s.udp_tx_mbps = proto.udp_tx_mbps;
   s.udp_rx_mbps = proto.udp_rx_mbps;
   if (tx != nullptr) {
+    const auto& st = tx->stream().stats();
+    const auto& cr = tx->critical().stats();
+    const auto& snap = tx->stream().snapshot(tns);
+    const auto& obs = tx->observed();
+    const auto& ctl = tx->critical_ctl();
     const auto& ps = tx->pace_stats();
     s.fec_enabled = 1;
-    s.blk_tx = tx->stream().stats().blocks;
+    s.blk_tx = st.blocks;
     if (rx != nullptr) {
       s.blk_rx = rx->stats().rx_shards;
     }
     s.pace_mbps = ps.rate_bps / 1e6;
     s.blk_queued = ps.queued_bytes;
     s.blk_dropped = ps.dropped_stream;
+
+    s.fec_blocks = st.blocks + cr.blocks;
+    s.fec_shards = st.shards + cr.shards;
+    s.fec_fb = st.fb_received;
+    s.fec_mchg_a = st.parity_changes;
+    s.fec_mchg_b = cr.parity_changes + ctl.changes();
+    s.fec_m = tx->stream().parity();
+    s.fec_k = tx->stream().target_k();
+    s.fec_crit_m = tx->critical().parity();
+    s.fec_crit_m_max = ctl.max_parity();
+    s.fec_dlv_ok = delivered_of(st.blocks, obs.stream_loss);
+    s.fec_dlv_blocks = st.blocks;
+    s.fec_blkmiss_pct = obs.stream_loss * 100.0;
+    const std::uint64_t crit_total = tx->critical_settled();
+    s.fec_crit_total = crit_total;
+    s.fec_crit_ok =
+        obs.crit_delivered < crit_total ? obs.crit_delivered : crit_total;
+    s.fec_hold_ms = static_cast<double>(tx->stream().hold_limit_ns()) / 1e6;
+    s.fec_gap_ms = static_cast<double>(st.gap_ns) / 1e6;
+    if (st.blocks > 0) {
+      s.fec_loss_pct = snap.pre_fec_loss_slow * 100.0;
+    } else if (tx->adaptive() && ctl.have_sample()) {
+      s.fec_loss_pct = ctl.loss_estimate() * 100.0;
+    } else {
+      s.fec_loss_pct = -1.0;
+    }
+    const std::uint64_t payload = st.payload + cr.payload;
+    const std::uint64_t wire = st.wire + cr.wire;
+    s.fec_amp = payload > 0
+                    ? static_cast<double>(wire) / static_cast<double>(payload)
+                    : 0.0;
+    s.fec_drop_critical = ps.dropped_critical;
+    s.fec_pace_bo = ps.backed_off;
+    if (rx != nullptr) {
+      const auto& rs = rx->stats();
+      s.fec_peer_m_stream = rs.peer_m_stream;
+      s.fec_peer_m_crit = rs.peer_m_crit;
+      s.fec_rx_blocks_ok = rs.rx_blocks_ok;
+      s.fec_rx_blocks_lost = rs.rx_blocks_lost;
+      s.fec_rx_auth_fail = rs.rx_auth_fail;
+    }
   }
   return s;
 }

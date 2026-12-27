@@ -778,7 +778,8 @@ void ServerSession::sample_stats(std::int64_t tns) {
       ga::monitor::SlotSnapshot ms = make_monitor_slot(
           *cable, link_metrics, tcp_mgr.get(),
           tcp_mgr != nullptr && tcp_session, args.tcp_max_streams,
-          link_budget.get(), tx.get(), rx.get(), proto_rates, tns);
+          link_budget.get(), tx.get(), rx.get(), proto_rates, tns,
+          record_pacer != nullptr ? &record_pacer->stats() : nullptr);
       if (relay != nullptr) {
         ms.relay_flows = static_cast<std::uint32_t>(relay->flows.size());
         std::size_t pinned = 0;

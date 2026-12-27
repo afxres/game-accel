@@ -28,7 +28,7 @@ std::vector<std::string> render_tui(const RenderCtx& ctx) {
 
   // 高度预算:
   //   header 1 + overview(disp_n+4) + focus 7 + footer 1 = disp_n + 13
-  //   chart = plot_h + 3, detail = 6.
+  //   chart 每张 = plot_h + 3, detail 高度由内容与终端高度动态决定.
   std::size_t disp_n = std::min<std::size_t>(n, 12);
   const std::size_t max_fit =
       static_cast<std::size_t>(std::max(1, ctx.rows - 18));
@@ -50,26 +50,25 @@ std::vector<std::string> render_tui(const RenderCtx& ctx) {
 
   const int fixed_no_plot = static_cast<int>(disp_n) + 13;
   const int rem = ctx.rows - fixed_no_plot;
-  bool show_detail = false;
+  const int detail_h = detail_panel_height(ctx, rem);
+  const bool show_detail = detail_h > 0;
+  const int chart_rem = rem - detail_h;
   int plot_h = 1;
   int chart_stack = 0;
   const int tile_rows = (kMetricCount + 1) / 2;
-  const bool tile_charts = ctx.cols >= 160 && rem >= 6 + tile_rows * 6;
+  const bool tile_charts =
+      ctx.cols >= 160 && show_detail && chart_rem >= tile_rows * 6;
   if (tile_charts) {
-    // tile_rows 行图 (每格 >=3) + detail 6; 余量全部给图高, 不留底部空带.
-    show_detail = true;
-    plot_h = std::max(3, (rem - 6) / tile_rows - 3);
-  } else if (rem >= 12 && (ctx.cols < 113 || rem >= 18)) {
-    // 高度足够但不够两列: 单列纵向继续堆, 每张至少 3 行图 (总高 6).
-    // 宽终端 (>=113) 优先保住 6 行 DETAIL, 只有余量 >=12 时才叠第二张.
-    // 113 是三列 DETAIL 不截断中列的最小宽度 (inner=107, 中列 35 列).
-    show_detail = ctx.cols >= 113;
-    const int usable = rem - (show_detail ? 6 : 0);
-    chart_stack = std::clamp(usable / 6, 2, kMetricCount);
-    plot_h = std::max(3, usable / chart_stack - 3);
-  } else if (ctx.cols >= 113 && rem >= 12) {
-    show_detail = true;
-    plot_h = std::max(3, rem - 9);
+    // tile_rows 行图 (每格 >=3) + 动态 DETAIL 高度; 余量按行均分给图高.
+  } else if (show_detail) {
+    if (chart_rem >= 12) {
+      // 高度足够时单列纵向继续堆, 每张至少 3 行图 (总高 6).
+      chart_stack = std::clamp(chart_rem / 6, 2, kMetricCount);
+    } else {
+      plot_h = std::max(3, chart_rem - 3);
+    }
+  } else if (rem >= 12 && ctx.cols < 113) {
+    chart_stack = std::clamp(rem / 6, 2, kMetricCount);
   } else {
     plot_h = std::max(1, rem - 3);
   }
@@ -77,14 +76,19 @@ std::vector<std::string> render_tui(const RenderCtx& ctx) {
   build_overview(&lines, ctx, disp_n, win_start);
   build_focus(&lines, ctx);
   if (tile_charts) {
-    build_chart_tiles(&lines, ctx, plot_h);
+    build_chart_tiles(&lines, ctx, chart_rem);
   } else if (chart_stack > 0) {
-    build_chart_stack(&lines, ctx, plot_h, chart_stack);
+    build_chart_stack(&lines, ctx, show_detail ? chart_rem : rem, chart_stack);
   } else {
     build_chart(&lines, ctx, plot_h);
   }
   if (show_detail) {
-    build_detail(&lines, ctx);
+    build_detail(&lines, ctx, detail_h);
+  }
+  // 余量补在页脚之前, 页脚始终贴底, 不把空行留在页脚下方.
+  while (lines.size() + 1 < static_cast<std::size_t>(ctx.rows)) {
+    UiLine l(ctx.cols, th.color);
+    lines.push_back(l.finish(st.value, th.bg));
   }
   build_footer(&lines, ctx);
 

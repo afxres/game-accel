@@ -13,7 +13,7 @@
 namespace ga::monitor {
 
 constexpr std::uint32_t kMagic = 0x47415731u;  // "GAW1"
-constexpr std::uint32_t kProtoVersion = 9;
+constexpr std::uint32_t kProtoVersion = 10;
 constexpr std::size_t kMaxWorkers = 64;
 constexpr std::size_t kBuildMax = 32;
 
@@ -54,6 +54,9 @@ struct SlotSnapshot {
   std::uint64_t rx_truncated = 0;
   std::uint64_t tx_ip_bytes = 0;
   std::uint64_t rx_ip_bytes = 0;
+  std::uint64_t cable_tx_retx = 0;
+  std::uint64_t cable_tx_retx_bytes = 0;
+  std::uint64_t cable_rx_dups = 0;
   double tx_mbps = 0.0;
   double rx_mbps = 0.0;
   double tx_avg_mbps = 0.0;
@@ -84,6 +87,12 @@ struct SlotSnapshot {
   std::uint64_t relay_over = 0;
   std::uint64_t relay_maps = 0;
   std::uint64_t socks_assoc = 0;
+  std::uint64_t relay_unknown = 0;
+  std::uint64_t rx_outer_bad = 0;
+  std::uint64_t tx_outer_pad = 0;
+  std::uint64_t tcp_forward_maps = 0;
+  std::uint64_t tcp_forward_accepted = 0;
+  std::uint64_t tcp_forward_acceptfail = 0;
 
   // TCP stream proxy.
   std::uint32_t tcp_active = 0;
@@ -116,6 +125,7 @@ struct SlotSnapshot {
   // Shared LinkBudget snapshot.
   double link_rate_bps = 0.0;
   double udp_cap_bps = 0.0;
+  double udp_recent_bps = 0.0;
   // 当前 TCP 生效预算: 共享分配 * floss 折扣, 再受显式 --tcp-rate-kbps
   // 硬上限截断; 与 [tcp] rate / [link] tcp / watch 同一口径.
   double tcp_budget_bps = 0.0;
@@ -130,6 +140,9 @@ struct SlotSnapshot {
   std::uint64_t link_bo = 0;
   std::int64_t paused_ms = 0;
   std::int64_t cong_ms = 0;
+  // 直通中继整形 (RecordPacer) 队列丢弃: [link] 的 drop stream/critical.
+  std::uint64_t relay_pace_drop_stream = 0;
+  std::uint64_t relay_pace_drop_critical = 0;
 
   // 分协议本地线速 (Mbps): tx = 本端→隧道 (同 tx_mbps 方向), rx = 隧道→本端
   // (同 rx_mbps 方向). 主循环按采样周期对累计字节差分得到.
@@ -149,6 +162,33 @@ struct SlotSnapshot {
   double pace_mbps = 0.0;
   std::uint64_t blk_queued = 0;
   std::uint64_t blk_dropped = 0;
+
+  // [FEC] 周期日志字段.
+  std::uint64_t fec_blocks = 0;      // 流+关键类总出块
+  std::uint64_t fec_shards = 0;      // 流+关键类总片数
+  std::uint64_t fec_fb = 0;          // 收到反馈份数
+  std::uint64_t fec_mchg_a = 0;      // 连续流改档次数
+  std::uint64_t fec_mchg_b = 0;      // 关键类改档次数
+  std::uint32_t fec_m = 0;           // 连续流当前校验片数
+  std::uint32_t fec_k = 0;           // 连续流每块数据片数
+  std::uint32_t fec_crit_m = 0;      // 关键类当前副本数
+  std::uint32_t fec_crit_m_max = 0;  // 关键类协商上限
+  std::uint64_t fec_dlv_ok = 0;      // 连续流交付块数
+  std::uint64_t fec_dlv_blocks = 0;  // 连续流封块数
+  double fec_blkmiss_pct = 0.0;      // 连续流对账失块率
+  std::uint64_t fec_crit_ok = 0;     // 关键类已交付块数
+  std::uint64_t fec_crit_total = 0;  // 关键类已定论块数
+  double fec_hold_ms = 0.0;          // 流攒批生效上限 (ms)
+  double fec_gap_ms = 0.0;           // 流间隔 EWMA (ms)
+  double fec_loss_pct = -1.0;        // 连续流 pre-FEC 估计 (n/a = -1)
+  double fec_amp = 0.0;              // 实测倍率 wire/payload
+  std::uint32_t fec_peer_m_stream = 0;
+  std::uint32_t fec_peer_m_crit = 0;
+  std::uint64_t fec_rx_blocks_ok = 0;
+  std::uint64_t fec_rx_blocks_lost = 0;
+  std::uint64_t fec_rx_auth_fail = 0;
+  std::uint64_t fec_drop_critical = 0;
+  std::uint64_t fec_pace_bo = 0;
 };
 
 struct Snapshot {

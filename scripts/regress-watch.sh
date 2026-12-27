@@ -360,95 +360,108 @@ finally:
         pass
 
 # build mismatch + 磁盘二进制更新: watch 应恢复终端并原地 execv 新二进制.
-MAGIC, PROTO = 0x47415731, 9
-hdr = struct.pack("<8Iqq32s", MAGIC, PROTO, 1, 1, 1, 0, 4242, 0,
-                  1_000_000_000, 1_000_000_000, b"other-build")
-assert len(hdr) == 80
-payload = hdr + bytes(720)
-frame = struct.pack("<I", len(payload)) + payload
-accepted = []
-stop_evt = threading.Event()
+# 覆盖同协议不同 build, 以及协议版本变化 (旧 watch 在 decode 的 proto 校验处
+# 失败, 必须先看原始帧头设置 build_mismatch 才能触发 re-exec).
+MAGIC, PROTO = 0x47415731, 10
 
 
-def serve_fake():
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(fake_sock)
-    srv.listen(8)
-    srv.settimeout(0.2)
-    while not stop_evt.is_set():
-        try:
-            conn, _ = srv.accept()
-        except socket.timeout:
-            continue
-        except OSError:
-            break
-        accepted.append(1)
+def run_mismatch_case(label, proto, build_bytes):
+    fake_path = f"{fake_sock}.{label}"
+    try:
+        os.unlink(fake_path)
+    except OSError:
+        pass
+    hdr = struct.pack("<8Iqq32s", MAGIC, proto, 1, 1, 1, 0, 4242, 0,
+                      1_000_000_000, 1_000_000_000, build_bytes)
+    assert len(hdr) == 80
+    payload = hdr + bytes(992)
+    frame = struct.pack("<I", len(payload)) + payload
+    accepted = []
+    stop_evt = threading.Event()
 
-        def one(c):
+    def serve_fake():
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(fake_path)
+        srv.listen(8)
+        srv.settimeout(0.2)
+        while not stop_evt.is_set():
             try:
-                c.sendall(frame)
-                while not stop_evt.is_set():
-                    try:
-                        if not c.recv(64):
-                            break
-                    except OSError:
-                        break
-                    time.sleep(0.05)
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
             except OSError:
-                pass
-            finally:
-                c.close()
+                break
+            accepted.append(1)
 
-        threading.Thread(target=one, args=(conn,), daemon=True).start()
-    srv.close()
-    try:
-        os.unlink(fake_sock)
-    except OSError:
-        pass
+            def one(c):
+                try:
+                    c.sendall(frame)
+                    while not stop_evt.is_set():
+                        try:
+                            if not c.recv(64):
+                                break
+                        except OSError:
+                            break
+                        time.sleep(0.05)
+                except OSError:
+                    pass
+                finally:
+                    c.close()
 
+            threading.Thread(target=one, args=(conn,), daemon=True).start()
+        srv.close()
+        try:
+            os.unlink(fake_path)
+        except OSError:
+            pass
 
-t = threading.Thread(target=serve_fake, daemon=True)
-t.start()
-for _ in range(50):
-    if os.path.exists(fake_sock):
-        break
-    time.sleep(0.05)
-m = Session(argv=[watch_copy, "watch", "--socket", fake_sock, "--refresh-ms",
-                  "200"], exe=watch_copy)
-try:
-    end = time.time() + 6
-    while time.time() < end and not accepted:
-        m.pump(0.05)
-        time.sleep(0.02)
-    if not accepted:
-        raise SystemExit("watch never connected to fake daemon")
-    st = os.stat(watch_copy)
-    os.utime(watch_copy, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
-    end = time.time() + 8
-    left_alt = False
-    while time.time() < end:
-        m.pump(0.05)
-        if b"\x1b[?1049l" in m.raw:
-            left_alt = True
+    t = threading.Thread(target=serve_fake, daemon=True)
+    t.start()
+    for _ in range(50):
+        if os.path.exists(fake_path):
             break
-    if not left_alt:
-        raise SystemExit(f"watch did not re-exec on build mismatch "
-                         f"(connections={len(accepted)})")
-    # 新进程重新进入全屏, 发 q 正常退出.
-    end = time.time() + 3
-    while time.time() < end:
-        m.pump(0.05)
-        idx = m.raw.find(b"\x1b[?1049l")
-        if b"\x1b[?1049h" in m.raw[idx:]:
-            break
-    m.close()
-finally:
+        time.sleep(0.05)
+    m = Session(argv=[watch_copy, "watch", "--socket", fake_path,
+                      "--refresh-ms", "200"], exe=watch_copy)
     try:
-        os.kill(m.pid, 9)
-    except OSError:
-        pass
-    stop_evt.set()
-    t.join(timeout=1)
+        end = time.time() + 6
+        while time.time() < end and not accepted:
+            m.pump(0.05)
+            time.sleep(0.02)
+        if not accepted:
+            raise SystemExit(f"{label}: watch never connected to fake daemon")
+        st = os.stat(watch_copy)
+        os.utime(watch_copy,
+                 ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+        end = time.time() + 8
+        left_alt = False
+        while time.time() < end:
+            m.pump(0.05)
+            if b"\x1b[?1049l" in m.raw:
+                left_alt = True
+                break
+        if not left_alt:
+            raise SystemExit(f"{label}: watch did not re-exec on mismatch "
+                             f"(connections={len(accepted)})")
+        # 新进程重新进入全屏, 发 q 正常退出.
+        end = time.time() + 3
+        while time.time() < end:
+            m.pump(0.05)
+            idx = m.raw.find(b"\x1b[?1049l")
+            if b"\x1b[?1049h" in m.raw[idx:]:
+                break
+        m.close()
+    finally:
+        try:
+            os.kill(m.pid, 9)
+        except OSError:
+            pass
+        stop_evt.set()
+        t.join(timeout=1)
+
+
+run_mismatch_case("build", PROTO, b"other-build")
+run_mismatch_case("proto", PROTO + 1, b"other-build")
 
 print("tui ok")
 PY

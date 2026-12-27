@@ -5,6 +5,7 @@
 #include "net/cable.h"
 #include "tunnel/monitor_slot.h"
 #include "wire/link_budget.h"
+#include "wire/send_pacer.h"
 
 // 把运行时计数装进 watch 快照槽位. 字段映射错不会报错, 只会让面板显示
 // 另一个实例/另一个口径的数.
@@ -63,6 +64,21 @@ TEST_SUITE("monitor_slot") {
     CHECK(s.rtt_long_sigma_ms == doctest::Approx(-1.0));
     CHECK(s.floss_pct == doctest::Approx(-1.0));
     CHECK(s.floss_scale == doctest::Approx(1.0));
+    CHECK(s.udp_recent_bps == doctest::Approx(0.0));
+    CHECK(s.fec_blocks == 0);
+    CHECK(s.fec_loss_pct == doctest::Approx(-1.0));
+    CHECK(s.cable_tx_retx == 0);
+    CHECK(s.relay_pace_drop_stream == 0);
+    CHECK(s.relay_pace_drop_critical == 0);
+
+    ga::wire::PaceStats pace;
+    pace.dropped_stream = 7;
+    pace.dropped_critical = 3;
+    const ga::monitor::SlotSnapshot with_pace = make_monitor_slot(
+        *cable, m, nullptr, false, 64, nullptr, nullptr, nullptr, proto, 12345,
+        &pace);
+    CHECK(with_pace.relay_pace_drop_stream == 7);
+    CHECK(with_pace.relay_pace_drop_critical == 3);
   }
 
   TEST_CASE("make_monitor_slot maps LinkBudget rtt jitter") {

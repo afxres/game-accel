@@ -820,7 +820,7 @@ std::string strip_last_col(const std::string& s) {
 
 // 宽终端: 指标按 2 列平铺; 个数为奇数时最后一张图占满整行.
 void build_chart_tiles(std::vector<std::string>* out, const RenderCtx& ctx,
-                       int plot_h) {
+                       int total_height) {
   const Theme& th = ctx.th;
   const Styles st = make_styles(th);
   const int cols = ctx.cols;
@@ -830,7 +830,11 @@ void build_chart_tiles(std::vector<std::string>* out, const RenderCtx& ctx,
   gap_line.repeat(" ", 2, st.value, th.panel);
   const std::string gap = gap_line.finish(st.value, th.panel);
   const int tile_rows = (kMetricCount + 1) / 2;
+  const int base_panel_h = total_height / tile_rows;
+  const int extra = total_height % tile_rows;
   for (int row = 0; row < tile_rows; ++row) {
+    const int panel_h = base_panel_h + (row < extra ? 1 : 0);
+    const int plot_h = std::max(3, panel_h - 3);
     const int left_metric = row * 2;
     const int right_metric = left_metric + 1;
     if (right_metric >= kMetricCount) {
@@ -851,8 +855,15 @@ void build_chart_tiles(std::vector<std::string>* out, const RenderCtx& ctx,
 
 // 窄而高的终端: 单列继续往下排, 从当前选中指标开始循环, 最多 kMetricCount 张.
 void build_chart_stack(std::vector<std::string>* out, const RenderCtx& ctx,
-                       int plot_h, int rows) {
+                       int total_height, int rows) {
+  if (rows <= 0) {
+    return;
+  }
+  const int base_panel_h = total_height / rows;
+  const int extra = total_height % rows;
   for (int r = 0; r < rows; ++r) {
+    const int panel_h = base_panel_h + (r < extra ? 1 : 0);
+    const int plot_h = std::max(3, panel_h - 3);
     build_chart_panel(out, ctx, plot_h, ctx.cols,
                       (ctx.metric + r) % kMetricCount);
   }
