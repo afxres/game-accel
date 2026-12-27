@@ -440,3 +440,23 @@ Braille/ASCII 只决定横向分辨率; 未满窗仍按时间比例右对齐, �
 合并成同格双行. 单测在 `tests/test_watch_render.cpp` 的 "short rtt chart keeps thr dots
 in shared cell" 与 "budgets keeps close TCP in shared braille cell" 覆盖同格双线不丢点,
 每格单行且颜色轮换.
+
+## 13. 单样本 jitter 显示 0.00ms: 未知值被三套可用性口径吞掉
+
+**症状**: 链路建立后的第一个 RTT 样本回来, `ga watch` 的 DETAIL `CARRIER` 列, `--once`
+的 `jit`, 以及 `[link]` 日志都显示 `jit 0.00ms`; 实际 jitter 需要两个连续合格样本才建立,
+此前本应显示 `-`. `--ascii` 只换字形, 数值同样错.
+
+**原因**: `RttThresholdModel::jitter_ms()` 在 `!have_jitter_` 时返回 `0.0` 而不是哨兵,
+`RateProbeStats` 与 `LinkBudgetStats` 的 `rtt_jitter_ms` 默认也是 `0.0`; `make_monitor_slot`
+只按 `lb.have_rtt` 决定是否填 `-1`, `print_link_panel` 也只在 `have_rtt` 内格式化 jit.
+`have_rtt` 只表示有一个 RTT 样本, 跟 jitter 是否建立 (两个连续合格样本, 活跃期越线样本
+不算) 不是同一个条件; 同时 `0.0` 本身是合法零抖动 (两个相同 RTT), 不能用 0 当未知.
+
+**处置**: 统一以 `-1.0` 表示未知: `RttThresholdModel::jitter_ms()` 未知返回 `-1.0`,
+`RateProbeStats` / `LinkBudgetStats` 的字段默认 `-1.0`; `LinkBudget::stats()` 集中把
+`have_rtt` 为假时的 RTT 派生字段落成 `-1.0`, `make_monitor_slot` 直接拷贝,
+`print_link_panel` 的 jit 单独按 `>= 0.0` 判断. 渲染层沿用 `fmt_rtt_short` / `fmt_rtt_long`
+的负数显示 `-`, DETAIL, `--once`, `--ascii` 一致修正. 单测覆盖模型/探针/预算/快照/渲染
+五层的单样本 `-1`, 连续合格样本才建立, 合法零抖动 `0.0ms`, 以及 DETAIL/ASCII/`--once`
+对未知显示 `-`.

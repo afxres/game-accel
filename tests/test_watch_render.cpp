@@ -1977,3 +1977,29 @@ TEST_CASE("watch render: once text renderer still reports both ends") {
   CHECK(avg.find("1.50M") != std::string::npos);
   CHECK(avg.find("7.50M") != std::string::npos);
 }
+
+TEST_CASE("watch render: unknown jitter renders dash, zero renders 0.0ms") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-game"));
+  conns[0].snap.slots[0].rtt_jitter_ms = -1.0;
+
+  const std::string detail =
+      join_lines(render(conns, 118, 40, 0, 0, 0, false, false, true));
+  CHECK(detail.find("jit -") != std::string::npos);
+  CHECK(detail.find("jit 0.0ms") == std::string::npos);
+  const std::string ascii =
+      join_lines(render(conns, 118, 40, 0, 0, 0, false, false, false));
+  CHECK(ascii.find("jit -") != std::string::npos);
+  const std::string once =
+      join_lines(ga::watch::render_once_lines(conns));
+  CHECK(once.find("jit -") != std::string::npos);
+
+  // 0.0 是合法零抖动, 不能被当成未知吞掉.
+  conns[0].snap.slots[0].rtt_jitter_ms = 0.0;
+  const std::string zero =
+      join_lines(render(conns, 118, 40, 0, 0, 0, false, false, true));
+  CHECK(zero.find("jit 0.0ms") != std::string::npos);
+  const std::string once_zero =
+      join_lines(ga::watch::render_once_lines(conns));
+  CHECK(once_zero.find("jit 0.00 ms") != std::string::npos);
+}

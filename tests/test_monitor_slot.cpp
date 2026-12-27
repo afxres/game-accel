@@ -72,15 +72,48 @@ TEST_SUITE("monitor_slot") {
     budget->configure(ga::wire::LinkBudget::default_config(), 0);
     budget->note_backlog(1'000'000);
     budget->on_rtt_sample(200'000'000, 1'000'000);
-    budget->note_backlog(2'000'000);
-    budget->on_rtt_sample(215'000'000, 2'000'000);
 
     ProtoRates proto;
+    const ga::monitor::SlotSnapshot one = make_monitor_slot(
+        *cable, LinkMetrics{}, nullptr, false, 64, budget.get(), nullptr,
+        nullptr, proto, 1'000'000);
+    CHECK(one.rtt_jitter_ms == doctest::Approx(-1.0));
+    CHECK(one.rtt_mdev_ms == doctest::Approx(-1.0));
+
+    budget->note_backlog(2'000'000);
+    budget->on_rtt_sample(215'000'000, 2'000'000);
     const ga::monitor::SlotSnapshot s = make_monitor_slot(
         *cable, LinkMetrics{}, nullptr, false, 64, budget.get(), nullptr,
         nullptr, proto, 2'000'000);
     CHECK(s.rtt_jitter_ms == doctest::Approx(15.0));
     CHECK(s.rtt_mdev_ms == doctest::Approx(7.5));
+  }
+
+  TEST_CASE("make_monitor_slot keeps unknown jitter at -1 until two eligible samples") {
+    auto cable = ga::net::make_cable(ga::net::CableKind::kUdp);
+    REQUIRE(cable != nullptr);
+    auto budget = std::make_shared<ga::wire::LinkBudget>();
+    budget->configure(ga::wire::LinkBudget::default_config(), 0);
+    ProtoRates proto;
+    const auto slot = [&](std::int64_t tns) {
+      return make_monitor_slot(*cable, LinkMetrics{}, nullptr, false, 64,
+                               budget.get(), nullptr, nullptr, proto, tns);
+    };
+    budget->note_backlog(1'000'000);
+    budget->on_rtt_sample(100'000'000, 1'000'000);
+    CHECK(slot(1'000'000).rtt_jitter_ms == doctest::Approx(-1.0));
+    // 活跃期高样本不合格, 与下一拍干净样本之间不建立 jitter.
+    budget->note_backlog(101'000'000);
+    budget->on_rtt_sample(300'000'000, 101'000'000);
+    CHECK(slot(101'000'000).rtt_jitter_ms == doctest::Approx(-1.0));
+    budget->note_backlog(201'000'000);
+    budget->on_rtt_sample(100'000'000, 201'000'000);
+    CHECK(slot(201'000'000).rtt_jitter_ms == doctest::Approx(-1.0));
+    // 两个连续合格且相等: 0.0 是合法零抖动, 必须以 0.0 而不是 -1 透传.
+    budget->note_backlog(301'000'000);
+    budget->on_rtt_sample(100'000'000, 301'000'000);
+    const ga::monitor::SlotSnapshot s = slot(301'000'000);
+    CHECK(s.rtt_jitter_ms == doctest::Approx(0.0));
   }
 
   TEST_CASE("make_monitor_slot maps floss scale and long RTT sigma") {

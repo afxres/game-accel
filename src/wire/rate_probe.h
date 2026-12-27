@@ -55,7 +55,8 @@ struct RateProbeStats {
   double delivered_bps = 0.0;
   double rtt_base_ms = 0.0;
   double rtt_last_ms = 0.0;
-  double rtt_jitter_ms = 0.0;
+  // 相邻合格 RTT 样本差绝对值的 EWMA (ms); 未知时为 -1, 0.0 是合法零抖动.
+  double rtt_jitter_ms = -1.0;
   // 最近 16 个 RTT 样本的标准差 (ms), 至少 2 个样本才有值; 供 watch 显示.
   double rtt_mdev_ms = -1.0;
   // 长期窗口 (60s) 的稳健 RTT 标准差 (ms); 样本不足时为 -1.

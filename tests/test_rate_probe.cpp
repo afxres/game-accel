@@ -39,6 +39,21 @@ TEST_CASE("RateProbe: 空闲或禁止抬速时不涨, 有积压且 RTT 干净才
   CHECK(p.rate_bps() > 2'000'000.0);
 }
 
+TEST_CASE("RateProbe: 单样本 jitter 为 -1, 第二个合格样本才建立") {
+  RateProbe p;
+  RateProbeConfig c;
+  c.initial_bps = 2'000'000.0;
+  c.min_bps = 100'000.0;
+  c.max_bps = 0.0;
+  p.configure(c, 0);
+  CHECK(p.stats().rtt_jitter_ms == doctest::Approx(-1.0));
+  p.on_rtt_sample(100 * kMs, 0, false);
+  CHECK(p.stats().have_rtt);
+  CHECK(p.stats().rtt_jitter_ms == doctest::Approx(-1.0));
+  p.on_rtt_sample(110 * kMs, 100 * kMs, false);
+  CHECK(p.stats().rtt_jitter_ms == doctest::Approx(10.0));
+}
+
 TEST_CASE("RateProbe: max_bps 是硬上限, min_bps 是退让地板") {
   RateProbe p;
   RateProbeConfig c;

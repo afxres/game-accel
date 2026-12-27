@@ -39,14 +39,14 @@ struct LinkBudgetStats {
   bool have_rtt = false;
   // 长期窗口 (60s) 的 P5 低基线 (长期窗口未就绪时为短窗最小值); 原始最新样本
   // 只在 [CABLE] 的窗口平均 rtt 里展示, 这里不再重复.
-  double rtt_base_ms = 0.0;
-  // 相邻 RTT 样本差绝对值的 EWMA (ms); 只作诊断, 不进阈值.
-  double rtt_jitter_ms = 0.0;
+  double rtt_base_ms = -1.0;
+  // 相邻合格 RTT 样本差绝对值的 EWMA (ms); 只作诊断, 不进阈值; 未知时为 -1.
+  double rtt_jitter_ms = -1.0;
   // 最近 16 个 RTT 样本的标准差 (ms), 至少 2 个样本才有值.
   double rtt_mdev_ms = -1.0;
   // 长期窗口 (60s) 的稳健 RTT 标准差 (ms), 样本不足时为 -1.
   double rtt_long_sigma_ms = -1.0;
-  double rtt_threshold_ms = 0.0;
+  double rtt_threshold_ms = -1.0;
   std::int64_t paused_remaining_ns = 0;
   std::int64_t congested_remaining_ns = 0;
 };

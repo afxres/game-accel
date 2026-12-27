@@ -186,9 +186,12 @@ TEST_CASE("LinkBudget: stats snapshot reports shares, threshold and remaining pa
   b.set_udp_stream_active(false);
   CHECK(s.floss == doctest::Approx(-1.0));
   CHECK(s.floss_scale == doctest::Approx(1.0));
+  CHECK(s.rtt_base_ms == doctest::Approx(-1.0));
+  CHECK(s.rtt_threshold_ms == doctest::Approx(-1.0));
+  CHECK(s.rtt_jitter_ms == doctest::Approx(-1.0));
+  CHECK(s.rtt_mdev_ms == doctest::Approx(-1.0));
   CHECK(s.rtt_long_sigma_ms == doctest::Approx(-1.0));
   CHECK_FALSE(s.have_rtt);
-  CHECK(s.rtt_threshold_ms == doctest::Approx(0.0));
   CHECK(s.paused_remaining_ns == 0);
   CHECK(s.congested_remaining_ns == 0);
 
@@ -221,6 +224,10 @@ TEST_CASE("LinkBudget: 长期高包络决定阈值, 快照仍带抖动与 mdev")
   b.configure(c, 0);
   b.note_backlog(kMs);
   b.on_rtt_sample(200 * kMs, kMs);
+  LinkBudgetStats one = b.stats(kMs);
+  CHECK(one.have_rtt);
+  CHECK(one.rtt_jitter_ms == doctest::Approx(-1.0));
+  CHECK(one.rtt_mdev_ms == doctest::Approx(-1.0));
   b.note_backlog(101 * kMs);
   b.on_rtt_sample(215 * kMs, 101 * kMs);
   LinkBudgetStats s = b.stats(101 * kMs);
@@ -275,6 +282,11 @@ TEST_CASE("LinkBudget: 未配置、延迟配置与零配置默认值") {
   CHECK(s.rate_bps == 0.0);
   CHECK(s.tcp_budget_bps == 0.0);
   CHECK_FALSE(s.have_rtt);
+  CHECK(s.rtt_base_ms == doctest::Approx(-1.0));
+  CHECK(s.rtt_threshold_ms == doctest::Approx(-1.0));
+  CHECK(s.rtt_jitter_ms == doctest::Approx(-1.0));
+  CHECK(s.rtt_mdev_ms == doctest::Approx(-1.0));
+  CHECK(s.rtt_long_sigma_ms == doctest::Approx(-1.0));
 
   // 未显式 configure 时 begin_session 会自动按默认探测参数配置.
   b.begin_session("192.0.2.1", 0);

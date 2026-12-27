@@ -59,15 +59,16 @@ class RttThresholdModel {
                                       std::size_t frame_bytes);
 
   bool have_rtt() const { return have_rtt_; }
-  // 仅单测使用.
+  // 是否已有有效抖动样本; 至少两个连续合格 RTT 样本才会建立.
   bool have_jitter() const { return have_jitter_; }
   std::int64_t base_ns() const { return rtt_base_ns_; }
   std::int64_t peak_ns() const { return rtt_peak_ns_; }
   std::int64_t last_rtt_ns() const { return rtt_last_ns_; }
   std::int64_t last_sample_ns() const { return last_rtt_sample_ns_; }
   std::int64_t jitter_ns() const { return rtt_jitter_ns_; }
+  // 相邻 RTT 样本差绝对值的 EWMA (ms); 未知返回 -1, 0.0 是合法零抖动.
   double jitter_ms() const {
-    return have_jitter_ ? static_cast<double>(rtt_jitter_ns_) / 1e6 : 0.0;
+    return have_jitter_ ? static_cast<double>(rtt_jitter_ns_) / 1e6 : -1.0;
   }
   double mdev_ms() const { return rtt_mdev_ms_; }
   bool long_ready() const { return long_ready_; }

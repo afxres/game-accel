@@ -80,11 +80,11 @@ ga::monitor::SlotSnapshot make_monitor_slot(
     s.link_rate_bps = lb.rate_bps;
     s.udp_cap_bps = lb.udp_cap_bps;
     s.tcp_budget_bps = lb.tcp_budget_bps;
-    s.rtt_base_ms = lb.have_rtt ? lb.rtt_base_ms : -1.0;
-    s.rtt_thr_ms = lb.have_rtt ? lb.rtt_threshold_ms : -1.0;
-    s.rtt_jitter_ms = lb.have_rtt ? lb.rtt_jitter_ms : -1.0;
-    s.rtt_mdev_ms = lb.have_rtt ? lb.rtt_mdev_ms : -1.0;
-    s.rtt_long_sigma_ms = lb.have_rtt ? lb.rtt_long_sigma_ms : -1.0;
+    s.rtt_base_ms = lb.rtt_base_ms;
+    s.rtt_thr_ms = lb.rtt_threshold_ms;
+    s.rtt_jitter_ms = lb.rtt_jitter_ms;
+    s.rtt_mdev_ms = lb.rtt_mdev_ms;
+    s.rtt_long_sigma_ms = lb.rtt_long_sigma_ms;
     s.floss_pct = lb.floss >= 0.0 ? lb.floss * 100.0 : -1.0;
     s.floss_scale = lb.floss_scale;
     s.link_bo = lb.backed_off;

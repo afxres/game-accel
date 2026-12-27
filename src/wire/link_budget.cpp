@@ -222,12 +222,22 @@ LinkBudgetStats LinkBudget::stats(std::int64_t now_ns) const {
   const RateProbeStats& ps = probe_.stats();
   s.backed_off = ps.backed_off;
   s.have_rtt = ps.have_rtt;
-  s.rtt_base_ms = ps.rtt_base_ms;
-  s.rtt_jitter_ms = ps.rtt_jitter_ms;
-  s.rtt_mdev_ms = ps.rtt_mdev_ms;
-  s.rtt_long_sigma_ms = ps.rtt_long_sigma_ms;
-  s.rtt_threshold_ms =
-      static_cast<double>(probe_.rtt_threshold_ns()) / 1'000'000.0;
+  // RTT 派生字段统一在这里落 -1 哨兵, 调用方直接拷贝, 不再按 have_rtt
+  // 二次推断各字段是否可用. jitter 的可用性由 RttThresholdModel 自己决定.
+  if (ps.have_rtt) {
+    s.rtt_base_ms = ps.rtt_base_ms;
+    s.rtt_jitter_ms = ps.rtt_jitter_ms;
+    s.rtt_mdev_ms = ps.rtt_mdev_ms;
+    s.rtt_long_sigma_ms = ps.rtt_long_sigma_ms;
+    s.rtt_threshold_ms =
+        static_cast<double>(probe_.rtt_threshold_ns()) / 1'000'000.0;
+  } else {
+    s.rtt_base_ms = -1.0;
+    s.rtt_jitter_ms = -1.0;
+    s.rtt_mdev_ms = -1.0;
+    s.rtt_long_sigma_ms = -1.0;
+    s.rtt_threshold_ms = -1.0;
+  }
   s.paused_remaining_ns =
       paused(now_ns)
           ? std::max<std::int64_t>(0, probe_.paused_until_ns() - now_ns)

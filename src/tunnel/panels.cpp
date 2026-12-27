@@ -215,6 +215,9 @@ void print_link_panel(const char* who, const ga::wire::LinkBudget& budget,
   if (s.have_rtt) {
     std::snprintf(rtt_base, sizeof(rtt_base), "%.2fms", s.rtt_base_ms);
     std::snprintf(thr, sizeof(thr), "%.2fms", s.rtt_threshold_ms);
+  }
+  // jit 需要两个连续合格 RTT 样本才建立, 不跟 have_rtt 同步.
+  if (s.rtt_jitter_ms >= 0.0) {
     std::snprintf(jit, sizeof(jit), "%.2fms", s.rtt_jitter_ms);
   }
   char floss_buf[32] = "";

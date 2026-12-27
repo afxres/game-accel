@@ -21,6 +21,8 @@ TEST_CASE("RttThresholdModel: 启动用 16 样本最小值, 长期包络就绪�
   c.long_min_samples = 8;
   m.configure(c, 0);
   CHECK_FALSE(m.have_rtt());
+  CHECK_FALSE(m.have_jitter());
+  CHECK(m.jitter_ms() == doctest::Approx(-1.0));
   CHECK(m.threshold_ns(1'000'000.0, 0) == 0);
   CHECK(m.mdev_ms() == doctest::Approx(-1.0));
 
@@ -29,6 +31,8 @@ TEST_CASE("RttThresholdModel: 启动用 16 样本最小值, 长期包络就绪�
   CHECK(r1.peak_ns == 100 * kMs);
   CHECK(r1.threshold_ns == 120 * kMs);
   CHECK_FALSE(r1.high);
+  CHECK_FALSE(m.have_jitter());
+  CHECK(m.jitter_ms() == doctest::Approx(-1.0));
   CHECK(m.mdev_ms() == doctest::Approx(-1.0));
 
   const auto r2 = m.add_sample(110 * kMs, 100 * kMs, false, 1'000'000.0, 0);
@@ -37,7 +41,9 @@ TEST_CASE("RttThresholdModel: 启动用 16 样本最小值, 长期包络就绪�
   CHECK_FALSE(r2.high);
   CHECK(m.mdev_ms() == doctest::Approx(5.0));
   // 第二个样本才建立 jitter = |110-100| = 10ms; jitter 只作诊断.
+  CHECK(m.have_jitter());
   CHECK(m.jitter_ns() == 10 * kMs);
+  CHECK(m.jitter_ms() == doctest::Approx(10.0));
 
   // 补满 bootstrap: 历史里有一个 110ms 样本, P5=100ms, P95=110ms.
   for (int i = 2; i < 8; ++i) {
@@ -52,6 +58,40 @@ TEST_CASE("RttThresholdModel: 启动用 16 样本最小值, 长期包络就绪�
   // 串行化项封顶 6ms: 1Mbps 下 1500B 理论 12ms, 只加 6ms.
   CHECK(m.threshold_ns(1'000'000.0, 1500) == 136 * kMs);
   CHECK(m.base_threshold_ns(1'000'000.0, 1500) == 126 * kMs);
+}
+
+TEST_CASE("RttThresholdModel: 连续合格样本才建立 jitter, 零抖动有效") {
+  RttThresholdModel m;
+  RttThresholdConfig c;
+  c.rtt_slack_ns = 20 * kMs;
+  c.long_min_samples = 8;
+  m.configure(c, 0);
+  std::int64_t t = 0;
+  m.add_sample(100 * kMs, t, true, 1'000'000.0, 0);
+  CHECK(m.have_rtt());
+  CHECK_FALSE(m.have_jitter());
+  CHECK(m.jitter_ms() == doctest::Approx(-1.0));
+  t += 100 * kMs;
+  // 活跃期越线样本不合格, 与下一拍干净样本之间也不建立 jitter.
+  const auto high = m.add_sample(300 * kMs, t, true, 1'000'000.0, 0);
+  CHECK(high.high);
+  CHECK_FALSE(high.jitter_eligible);
+  CHECK_FALSE(m.have_jitter());
+  CHECK(m.jitter_ms() == doctest::Approx(-1.0));
+  t += 100 * kMs;
+  const auto clean1 = m.add_sample(100 * kMs, t, true, 1'000'000.0, 0);
+  CHECK(clean1.jitter_eligible);
+  CHECK_FALSE(m.have_jitter());
+  t += 100 * kMs;
+  // 两个连续合格且相等: jitter 0.0ms 是合法值, 不是未知.
+  const auto clean2 = m.add_sample(100 * kMs, t, true, 1'000'000.0, 0);
+  CHECK(clean2.jitter_eligible);
+  CHECK(m.have_jitter());
+  CHECK(m.jitter_ms() == doctest::Approx(0.0));
+  t += 100 * kMs;
+  // 下一个合格样本的差值按 EWMA (alpha 1/8) 累加.
+  m.add_sample(108 * kMs, t, true, 1'000'000.0, 0);
+  CHECK(m.jitter_ms() == doctest::Approx(1.0));
 }
 
 TEST_CASE("RttThresholdModel: 0.8s 周期路径用 P95 高包络, base/thr 稳定不误判") {

@@ -150,7 +150,7 @@ fakeTCP 的 CABLE 行不打印 `trunc`; `retx`/`retxB`/`dup` 仅非零时出现.
 |---|---|---|---|
 | `rate` | 全局探测速率 R (自动 Kbps/Mbps) | `bo` | 探测环乘性退让次数 |
 | `rtt_base` | RTT 低基线 (60s 长期窗口 P5, ms; `-` 为尚无样本) | `thr` | 当前 RTT 越线阈值 (P95 高包络 + 固定余量与串行化项, ms) |
-| `jit` | 探测抖动 (相邻样本差绝对值的 EWMA, ms; 无 RTT 样本时 `-`, 单样本时 `0.00ms`; 只作诊断) | `udp_cap` | 当前 UDP stream 上限 (TCP 无活跃流 0.70R, 有活跃流 0.45R) |
+| `jit` | 探测抖动 (相邻合格样本差绝对值的 EWMA, ms; 样本不足时 `-`, `0.00ms` 是合法零抖动; 只作诊断) | `udp_cap` | 当前 UDP stream 上限 (TCP 无活跃流 0.70R, 有活跃流 0.45R) |
 | `udp_tx` | 最近 UDP stream 发送速率 EWMA (自动) | `tcp` | 当前 TCP 预算 (UDP stream 空闲 0.90R, 活跃 0.45R, 含丢包折扣) |
 | `floss` | 最近一次出方向底层数据帧丢包样本 (PING/PONG 对账, 2s 以上窗口, 上限 50%; 仅启用 `--tcp` 时显示该字段; 无样本写 `-`) | `paused` | 距解除暂停剩余 (ms) |
 | `cong` | 距拥塞保持结束剩余 (ms) | `drop` | 直通中继整形队列丢弃 stream/critical (仅直通中继行) |
@@ -168,7 +168,8 @@ fakeTCP 的 CABLE 行不打印 `trunc`; `retx`/`retxB`/`dup` 仅非零时出现.
 不会自己撑大. 向下路径漂移跟随更快, 向上漂移只在空闲样本上确认并从近期短窗重建包络,
 避免把本机持续排队学成新基线; 单个样本超过 `peak + 3 * (thr - peak)` 严重线才直接乘性
 退让, 不把路径自身幅度算进严重线. `jit` 只用空载样本或活跃期基础阈值内的干净样本对
-更新, 只作诊断. 高丢包链路上 PONG 连续缺席 1.5s 才按失联退让一次, 短空窗只冻结抬速,
+更新, 至少两个连续合格样本才建立 (未知时显示 `-`), 只作诊断. 高丢包链路上 PONG 连续缺席
+1.5s 才按失联退让一次, 短空窗只冻结抬速,
 不触发乘性退让; 长空窗恢复后先冻结判定与抬速约 2s, 并用新鲜样本重建包络.
 `[CABLE]` 的 `mdev` 是同一 `--log-ms` 窗口内所有 PONG 样本的 RTT 标准差 (体感延迟近似),
 和 `rtt` 窗口平均并列.
@@ -313,7 +314,8 @@ ga watch --chart-window 300                             # 图表时间窗 10..60
   回退为 `+-`, 窄屏放不下时省略 `±` 段). `HBLOSS` 固定取心跳丢包 `hbloss`, 不随 `--tcp`
   切换口径; TCP 预算折扣对应的 `floss` 在 `[link]` 日志与 `--once` 的 `link` 行里看.
   `DETAIL` 的 `CARRIER` 列显示探测抖动 `jit` (短名,
-  与 `[link]` 同源). `ga watch --once` 是实时快照: `rtt` 用瞬时值, `mdev` 用 16 样本
+  与 `[link]` 同源; 至少两个连续合格 RTT 样本才显示, 未知时显示 `-`). `ga watch --once`
+  是实时快照: `rtt` 用瞬时值, `mdev` 用 16 样本
   `rtt_mdev_ms`; `--once --recent-average` 改打 `--log-ms` 窗口平均值 (`rtt` 窗口平均,
   `mdev` 窗口标准差, UP/DOWN 窗口平均, 与 journalctl 周期日志同口径); 表格的 `HBLOSS` 列固定为
   `hbloss`, `link` 行的 `floss` 字段仅启用 `--tcp` 时出现.
