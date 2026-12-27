@@ -203,7 +203,7 @@ m=3, 变成 4 x (20 + 64) = 336 B (28 倍) — 省头的前提是块里装的是
 PING/PONG 共用同一份 30 B 固定载荷 (小端), 字段依次为 `seq(8)` / `tns(8)` /
 `rx_frames(8)` / `ploss(2)` / `closs(2)` / `hbloss(2)`. `rx_frames` 是本端累计收到的数据帧数;
 对端拿它与自己的 `tx_frames` 对账 (`p = 1 - Δrx_peer / Δtx_self`), 得到对端出方向的
-数据帧丢包率, 不经过 FEC, 任意流量下都有样本. 三项丢包是本端最近一个采样窗口的 `link_metrics` 值,
+数据帧丢包率 (`floss`), 不经过 FEC, 任意流量下都有样本. 三项丢包是本端最近一个采样窗口的 `link_metrics` 值,
 单位 0.01% (100% = 10000), `0xFFFF` 表示暂无有效值; 对端经 `note_peer_probe` 收下后在 watch 的 `peer loss` 图表展示
 (语义是对端自己的 `ploss/closs/hbloss`).
 **PONG 只原样回带 `seq` 与 `tns`** (`tns` 用于发起端算 RTT), 其余字段必须换成应答方自己的
@@ -604,11 +604,12 @@ UDP stream 活跃时沿用 0.70R 上限 (再留 20% R 的 critical/队列余量;
 1 Mbit 瓶颈下 game p95 和丢包越线); 两边都活跃时按 0.90R 平分, 各 0.45R. 空闲流不占份额: TCP 的活跃判定与窗口均分同一口径
 (有未确认段或本地待读数据), 空闲长连接只留最小窗口, 不占速率预算; UDP stream 由 `SendPacer`
 按 stream 队列非空或最近 400ms 内真的发过 stream 帧判定活跃, 空闲 UDP 流没有帧自然不占预算.
-TCP 预算再按丢包样本温和折扣 (>=3% / >=8% / >=15% 分别 x0.90 / 0.75 / 0.50) 并守住
+TCP 预算再按 `floss` (PING/PONG 对账出的本端出方向底层数据帧丢包样本) 温和折扣
+(>=3% / >=8% / >=15% 分别 x0.90 / 0.75 / 0.50) 并守住
 64 kbps 地板, 不再把速率按档位打到地板. 显式 `--tcp-rate-kbps N` 是 TCP 的硬上限,
 `--probe-max-kbps` 是探测速率本身的封顶 (两端共享的全局预算). 探测与预算状态归自己的
 面板行: 有整形器 (FEC 或直通中继) 或 TCP 消费方时每周期打 `[link]` (`rate`/`bo`/`rtt_base`/`thr`/`jit`/
-`udp_cap`/`udp_tx`/`tcp`/`paused`/`cong`, 启用 `--tcp` 时另含 `loss`, 直通中继行尾另有 `drop` stream/critical), 快照由 `LinkBudget::stats()` 统一产出,
+`udp_cap`/`udp_tx`/`tcp`/`paused`/`cong`, 启用 `--tcp` 时另含 `floss`, 直通中继行尾另有 `drop` stream/critical), 快照由 `LinkBudget::stats()` 统一产出,
 不在 `CABLE` 行里混入估计值, 也不让 `[tcp]`/`[FEC]` 两处各自猜一份.
 
 **窗口, RTT 与重传**: TCP 每流窗口 = TCP 预算速率 x 2 x (srtt + min(4*rttvar, srtt)),

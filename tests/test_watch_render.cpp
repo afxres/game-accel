@@ -33,8 +33,8 @@ SlotSnapshot make_active_slot() {
   s.rtt_mdev_ms = 4.3;
   s.rtt_mdev_avg_ms = 4.6;
   s.rtt_long_sigma_ms = 4.2;
-  s.loss_pct = 0.0;
-  s.loss_scale = 1.0;
+  s.floss_pct = 0.0;
+  s.floss_scale = 1.0;
   s.hbloss_pct = 0.0;
   s.rx_frames = 12345;
   s.tx_frames = 23456;
@@ -410,7 +410,7 @@ TEST_CASE("watch render: full 118x40 dashboard has aligned sections") {
   const std::size_t p_txvol = head->find("TX VOL");
   const std::size_t p_rxvol = head->find("RX VOL");
   const std::size_t p_rtt = head->find("RTT");
-  const std::size_t p_loss = head->find("LOSS");
+  const std::size_t p_hbloss = head->find("HBLOSS");
   const std::size_t p_link = head->find("LINK");
   const std::size_t p_flows = head->find("FLOWS");
   const std::size_t p_win = head->find("WIN");
@@ -423,8 +423,8 @@ TEST_CASE("watch render: full 118x40 dashboard has aligned sections") {
   CHECK(p_rx < p_txvol);
   CHECK(p_txvol < p_rxvol);
   CHECK(p_rxvol < p_rtt);
-  CHECK(p_rtt < p_loss);
-  CHECK(p_loss < p_link);
+  CHECK(p_rtt < p_hbloss);
+  CHECK(p_hbloss < p_link);
   CHECK(p_link < p_flows);
   CHECK(p_flows < p_win);
   CHECK(head->find("TCP") == std::string::npos);
@@ -551,13 +551,13 @@ TEST_CASE("watch render: focus rates keep 2 decimals and right-align") {
   CHECK(cap_row->find("loss") == std::string::npos);
   const std::string* sig_row = find_line(lines, "sigL 4.2ms");
   REQUIRE(sig_row != nullptr);
-  CHECK(sig_row->find("LOSS") != std::string::npos);
+  CHECK(sig_row->find("HBLOSS") != std::string::npos);
   const std::size_t cap_pos = cap->find("UDP cap");
   REQUIRE(cap_pos != std::string::npos);
   CHECK(cap->find('#', cap_pos) == std::string::npos);
   REQUIRE(find_line(lines, "121.50 Mbps") != nullptr);
   REQUIRE(find_line(lines, "500.00 Kbps") != nullptr);
-  CHECK(all.find("RTT  12ms base 2.0ms +-4.3ms thr 22ms") != std::string::npos);
+  CHECK(all.find("RTT    12ms base 2.0ms +-4.3ms thr 22ms") != std::string::npos);
   CHECK(all.find("CARRIER") != std::string::npos);
   CHECK(all.find("jit 3.5ms") != std::string::npos);
 
@@ -664,7 +664,7 @@ TEST_CASE("watch render: focus rates keep 2 decimals and right-align") {
 TEST_CASE("watch render: link budget shows loss discount and long sigma") {
   std::vector<Conn> conns;
   conns.push_back(make_client("cli-udp"));
-  conns[0].snap.slots[0].loss_scale = 0.90;
+  conns[0].snap.slots[0].floss_scale = 0.90;
   conns[0].snap.slots[0].rtt_long_sigma_ms = 4.2;
 
   const auto uni = render(conns, 118, 40, 0, 0, 0, false, false, true);
@@ -686,7 +686,7 @@ TEST_CASE("watch render: link budget shows loss discount and long sigma") {
   }
 
   // 长期样本不足时 sigma 显示 -, 折扣回到 1.00.
-  conns[0].snap.slots[0].loss_scale = 1.0;
+  conns[0].snap.slots[0].floss_scale = 1.0;
   conns[0].snap.slots[0].rtt_long_sigma_ms = -1.0;
   const auto missing = render(conns, 118, 40);
   const std::string* sig = find_line(missing, "sigL -");
@@ -699,7 +699,7 @@ TEST_CASE("watch render: link budget shows loss discount and long sigma") {
 TEST_CASE("watch render: link budget discount and long sigma colors") {
   std::vector<Conn> conns;
   conns.push_back(make_client("cli-udp"));
-  conns[0].snap.slots[0].loss_scale = 1.0;
+  conns[0].snap.slots[0].floss_scale = 1.0;
   conns[0].snap.slots[0].rtt_long_sigma_ms = 4.2;
 
   char ch = 0;
@@ -716,7 +716,7 @@ TEST_CASE("watch render: link budget discount and long sigma colors") {
   CHECK(fg == 255);
   CHECK(bold);
 
-  conns[0].snap.slots[0].loss_scale = 0.90;
+  conns[0].snap.slots[0].floss_scale = 0.90;
   const auto discounted = render(conns, 118, 40, 0, 0, 0, false, true, false);
   const std::string* dtitle = find_line(discounted, "LINK BUDGET");
   REQUIRE(dtitle != nullptr);
@@ -799,10 +799,10 @@ TEST_CASE("watch render: semantic colors and weights follow TUI language") {
   CHECK(st.fg == 255);
   CHECK_FALSE(st.bold);
 
-  // LOSS 正常为绿; 0 值不触发警告.
+  // HBLOSS 正常为绿; 0 值不触发警告.
   const std::string* loss_row = find_line(lines, "paused");
   REQUIRE(loss_row != nullptr);
-  REQUIRE(style_at(*loss_row, "LOSS", 0, &st));
+  REQUIRE(style_at(*loss_row, "HBLOSS", 0, &st));
   CHECK(st.fg == 244);
   CHECK_FALSE(st.bold);
   REQUIRE(style_at(*loss_row, "0.0%", 0, &st));
@@ -1055,10 +1055,10 @@ TEST_CASE("watch render: size breakpoints degrade deterministically") {
     REQUIRE(chart != nullptr);
     CHECK(chart->find("probe R") != std::string::npos);
     CHECK(chart->find(" max ") == std::string::npos);
-    // OVERVIEW: 新列变宽后 WIN 在 >=114 才保留; 窄屏按顺序收起.
+    // OVERVIEW: 新列变宽后 WIN 在 >=115 才保留; 窄屏按顺序收起.
     const std::string* head = find_line(lines, "INSTANCE");
     REQUIRE(head != nullptr);
-    CHECK((head->find("WIN") != std::string::npos) == (cols >= 114));
+    CHECK((head->find("WIN") != std::string::npos) == (cols >= 115));
     CHECK((head->find("FLOWS") != std::string::npos) == (cols >= 84));
     CHECK((head->find("TX VOL") != std::string::npos) == (cols >= 75));
     // 64 列最窄时仍保留核心 TX/RX/LINK 与 FLOWS? 按降级顺序 FLOWS 先于 VOL 收起.
@@ -1923,6 +1923,35 @@ TEST_CASE("watch render: disconnected and waiting instances render safely") {
   const std::string text = join_lines(once);
   CHECK(text.find("disconnected") != std::string::npos);
   CHECK(text.find("waiting for snapshot") != std::string::npos);
+}
+
+TEST_CASE("watch render: HBLOSS uses heartbeat loss, not TCP floss") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-game"));
+  conns[0].snap.slots[0].floss_pct = 12.5;
+  conns[0].snap.slots[0].hbloss_pct = 4.5;
+  conns[0].snap.slots[0].floss_scale = 0.75;
+  const auto lines = render(conns, 118, 40);
+  const std::string all = join_lines(lines);
+  CHECK(all.find("HBLOSS 4.5%") != std::string::npos);
+  CHECK(all.find("12.5%") == std::string::npos);
+}
+
+TEST_CASE("watch render: once shows floss only when TCP is enabled") {
+  Conn c = make_client("cli-game");
+  c.snap.slots[0].tcp_max = 64;
+  c.snap.slots[0].floss_pct = 12.5;
+  c.snap.slots[0].hbloss_pct = 3.5;
+  const std::string all = join_lines(ga::watch::render_once_lines({c}));
+  CHECK(all.find("HBLOSS") != std::string::npos);
+  CHECK(all.find("hbloss 3.5%") != std::string::npos);
+  CHECK(all.find("floss 12.5%") != std::string::npos);
+
+  c.snap.slots[0].tcp_max = 0;
+  c.snap.slots[0].floss_pct = -1.0;
+  const std::string no_tcp = join_lines(ga::watch::render_once_lines({c}));
+  CHECK(no_tcp.find("floss") == std::string::npos);
+  CHECK(no_tcp.find("HBLOSS") != std::string::npos);
 }
 
 TEST_CASE("watch render: once text renderer still reports both ends") {

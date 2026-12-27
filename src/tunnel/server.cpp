@@ -200,7 +200,7 @@ class ServerSession {
   RttMdev rtt_mdev;
   PeerFrameLoss frame_loss;
   PeerObservation peer_obs;
-  double last_tcp_loss = -1.0;
+  double last_floss = -1.0;
   int sample_ms = 0;
   LinkMetrics link_metrics;
   std::int64_t t0_ns = 0;
@@ -327,7 +327,7 @@ void ServerSession::init_metrics() {
   rtt_mdev.configure(args.log_ms);
   frame_loss = PeerFrameLoss{};
   peer_obs = PeerObservation{};
-  last_tcp_loss = -1.0;
+  last_floss = -1.0;
   // 采样周期取 stats_ms 与 log_ms 的较小值: 日志周期比采样周期短时, 每次
   // 打日志前也必须已有足够新的采样; 默认 2s 采样 / 10s 日志.
   sample_ms = std::min(args.stats_ms, args.log_ms);
@@ -685,13 +685,13 @@ void ServerSession::poll_tx(std::int64_t tns, bool fb_due) {
 
 void ServerSession::poll_tcp_and_budget(std::int64_t tns) {
   if (tcp_mgr != nullptr && tcp_session) {
-    // 最近一次 UDP 丢包样本持续沿用: 高丢包时心跳本身也可能丢, 样本暂时
-    // 失效时把限速恢复成 100% 正好会在最需要限速的时候放行全部 TCP.
-    double loss = 0.0;
-    if (frame_loss.loss(&loss)) {
-      last_tcp_loss = loss;
+    // 最近一次出方向底层数据帧丢包样本持续沿用: 高丢包时心跳本身也可能丢,
+    // 样本暂时失效时把限速恢复成 100% 正好会在最需要限速的时候放行全部 TCP.
+    double floss = 0.0;
+    if (frame_loss.loss(&floss)) {
+      last_floss = floss;
     }
-    tcp_mgr->set_udp_loss(last_tcp_loss);
+    tcp_mgr->set_floss(last_floss);
     tcp_mgr->poll(tns);
   }
   if (link_budget != nullptr) {

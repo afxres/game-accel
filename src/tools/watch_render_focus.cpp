@@ -167,7 +167,7 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
   const double rate_m = std::max(s->link_rate_bps / 1e6, 0.001);
   const double up_m = direction_up(c.snap.header, *s);
   const double down_m = direction_down(c.snap.header, *s);
-  const double loss = link_window_loss(*s);
+  const double hb_loss = s->hbloss_pct;
   const double thr = s->rtt_thr_ms;
   const bool is_client =
       static_cast<monitor::Role>(c.snap.header.role) == monitor::Role::kClient;
@@ -270,8 +270,8 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
         add_divider(&content);
         R.add("LINK BUDGET", st.title, th.panel);
         char disc[24];
-        std::snprintf(disc, sizeof(disc), "%s%.2f", gl.times, s->loss_scale);
-        const bool discounted = s->loss_scale < 0.999;
+        std::snprintf(disc, sizeof(disc), "%s%.2f", gl.times, s->floss_scale);
+        const bool discounted = s->floss_scale < 0.999;
         right_align(&R, disc, discounted ? st.warn_strong : st.primary);
         content.raw(R.finish(st.value, th.panel), link_w);
       }
@@ -283,7 +283,7 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
 
     switch (row) {
       case 1: {
-        focus_bar_row(&L, 4, "TX", fmt_rate_long(up_m), up_m / rate_m,
+        focus_bar_row(&L, 6, "TX", fmt_rate_long(up_m), up_m / rate_m,
                       tx_style(st), 100.0 * up_m / rate_m, "", 0, th.panel, st,
                       gl);
         if (proto) {
@@ -296,7 +296,7 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
         break;
       }
       case 2: {
-        focus_bar_row(&L, 4, "RX", fmt_rate_long(down_m), down_m / rate_m,
+        focus_bar_row(&L, 6, "RX", fmt_rate_long(down_m), down_m / rate_m,
                       rx_style(st), 100.0 * down_m / rate_m, "", 0, th.panel,
                       st, gl);
         if (proto) {
@@ -312,7 +312,7 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
       }
       case 3: {
         const double rtt = s->rtt_ms;
-        put(&L, "RTT", 4, false, st.label, th.panel);
+        put(&L, "RTT", 6, false, st.label, th.panel);
         L.add(" ", st.value, th.panel);
         if (rtt >= 0.0) {
           L.add(fmt_rtt_short(rtt), strong_style(rtt_style(rtt, thr, st)),
@@ -343,7 +343,7 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
           proto_row(&P, "UDP TX", udp_up, up_m, tx_style(st), th.panel, st, gl);
         }
         if (split) {
-          const bool discounted = loss >= 3.0;
+          const bool discounted = s->floss_scale < 0.999;
           budget_text(&R, "TCP bud", s->tcp_budget_bps / 1e6,
                       100.0 * s->tcp_budget_bps / budget_denom,
                       discounted ? st.warn : st.secondary, th.panel, st);
@@ -351,15 +351,16 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
         break;
       }
       default: {
-        L.add("LOSS ", st.label, th.panel);
-        L.add(fmt_pct(loss), strong_style(loss_style(loss, st)), th.panel);
-        L.add(main_w < 36 ? " BO " : "  BO ", st.label, th.panel);
+        L.add("HBLOSS ", st.label, th.panel);
+        L.add(fmt_pct(hb_loss), strong_style(loss_style(hb_loss, st)),
+              th.panel);
+        L.add(main_w < 39 ? " BO " : "  BO ", st.label, th.panel);
         L.add(std::to_string(s->link_bo),
               s->link_bo > 0 ? st.warn_strong : st.value_strong, th.panel);
-        L.add(main_w < 36 ? " P " : "  paused ", st.label, th.panel);
+        L.add(main_w < 39 ? " P " : "  paused ", st.label, th.panel);
         L.addf(s->paused_ms > 0 ? st.warn : st.value, th.panel, "%lldms",
                static_cast<long long>(s->paused_ms));
-        L.add(main_w < 36 ? " C " : "  cong ", st.label, th.panel);
+        L.add(main_w < 39 ? " C " : "  cong ", st.label, th.panel);
         L.addf(s->cong_ms > 0 ? st.warn : st.value, th.panel, "%lldms",
                static_cast<long long>(s->cong_ms));
         if (split) {

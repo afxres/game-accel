@@ -76,6 +76,7 @@ Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-
 | `ploss` | 所有外层包的丢失率, 含整块全丢 | pre-FEC | 本端封块数 + 对端反馈对账 | `-` |
 | `closs` | 块层 post-FEC 残余丢包 (adaptive 为两类合计; 非 adaptive 仅关键块) | post-FEC | 对端交付块 / 本端封块数 | `-` |
 | `hbloss` | PING/PONG 回收失败率 | 不经过块层 | 本端发 PING, 收 PONG 对账 | 有值 |
+| `floss` | 本端出方向底层数据帧丢失率 (2s 以上窗口, 上限 50%) | pre-FEC | 本端 `tx_frames` 与对端 `rx_frames` 经 PING/PONG 对账 | 有值 (仅 `--tcp` 时采入 `[link]`) |
 | `rtt` | 隧道往返 (日志窗口平均, 默认 10s) | — | PING/PONG | 有值 |
 | `mdev` | 日志窗口内 RTT 标准差 (体感延迟近似) | `--log-ms` 窗口 | 本端 PONG 样本 | 有值 |
 
@@ -85,7 +86,8 @@ Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-
 20% 丢包时它接近 36%, 不能和单向的 `rloss` 直接比.
 
 `rtt` 日志只输出 `--log-ms` 窗口 (默认 10s) 的平均值, 5 秒没有 PONG 视为过期写 `-`;
-瞬时 rtt 与实时曲线在 `ga watch`. 四个丢包字段同样只在 `--log-ms` 窗口内统计, 没有样本写 `-`.
+瞬时 rtt 与实时曲线在 `ga watch`. `[CABLE]` 的四个丢包字段同样只在 `--log-ms` 窗口内统计,
+没有样本写 `-`; `floss` 是按 PING/PONG 报告滑窗算的最近样本, 不走日志窗口.
 周期面板默认每 `--log-ms` (10s) 打一行, 采样与 watch 快照按 `min(--stats-ms, --log-ms)` (默认 2s) 刷新;
 连接建立/断开, rekey, 抢占, 空闲退出等事件日志不聚合, 仍然实时输出.
 
@@ -94,6 +96,12 @@ Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-
 都有值; 最近一发 PING 可能还在路上, 算的时候从分母里扣掉. 纯探测/回显直通链路 1Hz 采样下
 默认 10 秒窗口只有约 10 个样本, 分辨率是 10% 量级; 整形/FEC/中继/TCP 模式 PING 提到 10Hz,
 窗口约 100 个样本. 它回答"链路在不在丢", 不回答精确丢包率.
+
+`floss` 是**出方向**的底层数据帧丢包样本, 不是 TCP 协议自己的丢包: 对端在 PING/PONG 里带回
+它累计收到的帧数, 本端和自己累计发出的帧数对账, 首尾采样至少间隔 2 秒且至少 16 帧才出样本,
+超过 50% 封顶. 它不是日志窗口均值; 只在启用 `--tcp` 时作为 TCP 预算的温和折扣样本进入
+`[link]` 并在日志/`--once` 输出, 无 `--tcp` 时整个字段不出现. `ga watch` 的 `HBLOSS`
+列/行始终是 `hbloss`, 不会因为开了 `--tcp` 就切到 `floss`.
 
 ### 线缆 `[CABLE]`
 
@@ -144,11 +152,11 @@ fakeTCP 的 CABLE 行不打印 `trunc`; `retx`/`retxB`/`dup` 仅非零时出现.
 | `rtt_base` | RTT 低基线 (60s 长期窗口 P5, ms; `-` 为尚无样本) | `thr` | 当前 RTT 越线阈值 (P95 高包络 + 固定余量与串行化项, ms) |
 | `jit` | 探测抖动 (相邻样本差绝对值的 EWMA, ms; 无 RTT 样本时 `-`, 单样本时 `0.00ms`; 只作诊断) | `udp_cap` | 当前 UDP stream 上限 (TCP 无活跃流 0.70R, 有活跃流 0.45R) |
 | `udp_tx` | 最近 UDP stream 发送速率 EWMA (自动) | `tcp` | 当前 TCP 预算 (UDP stream 空闲 0.90R, 活跃 0.45R, 含丢包折扣) |
-| `loss` | 最近一次 TCP 侧上报的丢包样本 (仅启用 `--tcp` 时显示该字段; 无样本写 `-`) | `paused` | 距解除暂停剩余 (ms) |
+| `floss` | 最近一次出方向底层数据帧丢包样本 (PING/PONG 对账, 2s 以上窗口, 上限 50%; 仅启用 `--tcp` 时显示该字段; 无样本写 `-`) | `paused` | 距解除暂停剩余 (ms) |
 | `cong` | 距拥塞保持结束剩余 (ms) | `drop` | 直通中继整形队列丢弃 stream/critical (仅直通中继行) |
 
 `[tcp]` 的 `g` 与这里 `rate` 是同一份探测速率, `[FEC]` 的 `pace` 是同一值 (同样自动选单位).
-`[tcp]` 的 `rate` 是 TCP 实际预算 (显式 `--tcp-rate-kbps` 时还会被硬上限截断), `[link]` 的 `tcp` 是共享分配与丢包折扣口径; `udp_cap` 随 TCP 是否活跃按
+`[tcp]` 的 `rate` 是 TCP 实际预算 (显式 `--tcp-rate-kbps` 时还会被硬上限截断), `[link]` 的 `tcp` 是共享分配与 `floss` 折扣口径; `udp_cap` 随 TCP 是否活跃按
 0.70R / 0.45R 变化, `tcp` 随 UDP stream 是否活跃按 0.90R / 0.45R 变化, 再加上 `udp_tx` 就能看出预算怎么分. RTT 原始样本只在 `[CABLE]` 的 `rtt` (日志窗口平均) 展示;
 `[link]` 只保留阈值计算用的长期低基线 `rtt_base` 与探测抖动 `jit`, 不再重复最新样本.
 `rtt_base` 取 60s 长期窗口 (只收空载的非越线样本, 启动与长空窗再捕获阶段全收) 的 P5,
@@ -277,21 +285,21 @@ ga watch --chart-window 300                             # 图表时间窗 10..60
 
 - **顶栏**: 监控实例的标签页窗口 (高亮当前实例, 后缀状态点; 装不下时以省略号截断), 右侧
   `LIVE`/`PAUSED` 与本地时钟 (宽度 <76 列时省略时钟).
-- **`OVERVIEW`**: 每个实例一行, `# INSTANCE ROLE STATE TX RX TX VOL RX VOL RTT LOSS LINK FLOWS WIN`;
+- **`OVERVIEW`**: 每个实例一行, `# INSTANCE ROLE STATE TX RX TX VOL RX VOL RTT HBLOSS LINK FLOWS WIN`;
   选中行高亮, 数字右对齐, 按阈值着色 (RTT/丢包/表满等). `TX`/`RX` 是实测速率, `TX VOL`/`RX VOL`
   是连接内按逻辑方向累计的底层 IP 字节数 (1024 进制自动换算 `B/KB/MB/GB/TB/PB`, 含外层
-  IP/UDP/TCP 头); `LINK` 是探测速率 R; `FLOWS` 是 TCP 活跃流与 UDP relay 流之和 (只显示总数,
-  `PIN` 已含在 UDP 流内不重复计), 各协议上限看 `FOCUS` 的 `TRAFFIC` 标题行. 终端过窄时按
-  `WIN → ROLE → LOSS → RTT → FLOWS → TX/RX VOL` 顺序收列; 终端够宽时 `INSTANCE` 列吃满
-  剩余宽度, `ROLE` 起的字段全部右对齐贴住右边框.
+  IP/UDP/TCP 头); `HBLOSS` 固定是心跳丢包 `hbloss`; `LINK` 是探测速率 R; `FLOWS` 是 TCP 活跃流
+  与 UDP relay 流之和 (只显示总数, `PIN` 已含在 UDP 流内不重复计), 各协议上限看 `FOCUS` 的
+  `TRAFFIC` 标题行. 终端过窄时按 `WIN → ROLE → HBLOSS → RTT → FLOWS → TX/RX VOL` 顺序收列;
+  终端够宽时 `INSTANCE` 列吃满剩余宽度, `ROLE` 起的字段全部右对齐贴住右边框.
 - **`FOCUS`**: 当前实例/worker 的 `TRAFFIC` 与 `LINK BUDGET` 两张卡.
   `TRAFFIC` 标题行按 `TCP 2/64  UDP 3/64  PIN 1/16` 展示连接数 (TCP 活跃流/上限,
   UDP 流表/上限, 静态 UDP 映射流/上限), 左侧带 `TX VOL <累计>  RX VOL <累计>` 显示两个方向
   连接内累计的底层 IP 字节数 (1024 进制自动换算 `B/KB/MB/GB/TB/PB`, 命名与 `OVERVIEW` 一致,
   宽度不够时先缩成 `TX/RX VOL <up>/<down>`, 再不够则省略); TCP 未启用时写 `TCP -`, 后两项位置不变;
   窄终端降级为 `T<n/m> U<n/m> P<n/m>`. `PIN` 是 UDP 流表里的静态映射子集, 不对 TCP 定义.
-  宽屏下 `TRAFFIC` 内部再分两列: 左列 `TX`/`RX` 保留条形 (相对探测速率; `RTT`/`LOSS` 为纯文字,
-  `LOSS` 行带 BO/暂停/拥塞), `TX`/`RX` 末尾是相对探测速率 R 的占比 (条形最多画满,
+  宽屏下 `TRAFFIC` 内部再分两列: 左列 `TX`/`RX` 保留条形 (相对探测速率; `RTT`/`HBLOSS` 为纯文字,
+  `HBLOSS` 行带 BO/暂停/拥塞), `TX`/`RX` 末尾是相对探测速率 R 的占比 (条形最多画满,
   真实值可超过 100%, 此时百分比标黄), 宽度足够时左右两列平分宽度, 右列是本地→隧道逐协议实测吞吐 `TCP TX`/`TCP RX`/`UDP TX`/
   `UDP RX` (按逻辑方向映射, TX=上行), 数值后跟小条与占该方向总吞吐的百分比 (控制帧/FEC 等
   开销不计入协议字节, 各项之和可能略低于 100%). 终端过窄时先收起右列, 只留四行主列的
@@ -300,12 +308,15 @@ ga watch --chart-window 300                             # 图表时间窗 10..60
   标题行右侧显示当前丢包折扣 (如 `×0.90`, 折扣生效时标黄, ASCII 回退 `x0.90`), 第四行
   显示长期窗口 (60s) 的稳健 RTT 标准差 `σL` (如 `σL 4.2ms`, 样本不足时显示 `-`, ASCII
   回退 `sigL`).
-  `RTT` 行去掉横条, 左对齐显示 `RTT  136ms base 134ms ±4.3ms thr 167ms` (标签列宽 4, 值和
-  `LOSS`/`RX` 同列; RTT 值按阈值着色, `±` 是最近 16 个 RTT 样本的 `mdev` 标准差, ASCII 模式
-  回退为 `+-`, 窄屏放不下时省略 `±` 段). `DETAIL` 的 `CARRIER` 列显示探测抖动 `jit` (短名,
+  `RTT` 行去掉横条, 左对齐显示 `RTT    136ms base 134ms ±4.3ms thr 167ms` (标签列宽 6, 值和
+  `HBLOSS`/`RX` 同列; RTT 值按阈值着色, `±` 是最近 16 个 RTT 样本的 `mdev` 标准差, ASCII 模式
+  回退为 `+-`, 窄屏放不下时省略 `±` 段). `HBLOSS` 固定取心跳丢包 `hbloss`, 不随 `--tcp`
+  切换口径; TCP 预算折扣对应的 `floss` 在 `[link]` 日志与 `--once` 的 `link` 行里看.
+  `DETAIL` 的 `CARRIER` 列显示探测抖动 `jit` (短名,
   与 `[link]` 同源). `ga watch --once` 是实时快照: `rtt` 用瞬时值, `mdev` 用 16 样本
   `rtt_mdev_ms`; `--once --recent-average` 改打 `--log-ms` 窗口平均值 (`rtt` 窗口平均,
-  `mdev` 窗口标准差, UP/DOWN 窗口平均, 与 journalctl 周期日志同口径).
+  `mdev` 窗口标准差, UP/DOWN 窗口平均, 与 journalctl 周期日志同口径); 表格的 `HBLOSS` 列固定为
+  `hbloss`, `link` 行的 `floss` 字段仅启用 `--tcp` 时出现.
 - **`CHART`**: 每个 worker 按时间戳保留最近 `--chart-window` 秒内的采样 (`10..600`, 默认 300; 采样时刻取
   daemon 快照的 `sampled_ns`, 窗前最多留一个前驱样本用于左缘连线), 所有指标/平铺与堆叠布局/UTF-8 与
   ASCII 共用同一个时间窗: 曲线和刻度统一按 `(t - (t1 - W)) / W` 映射到绘图区点阵, 终端宽度和字符模式

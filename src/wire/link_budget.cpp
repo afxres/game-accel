@@ -57,7 +57,7 @@ void LinkBudget::configure(const LinkBudgetConfig& cfg, std::int64_t now_ns) {
   last_seen_ns_ = now_ns;
   last_tick_ns_ = now_ns;
   next_tick_ns_ = now_ns;
-  loss_ = -1.0;
+  floss_ = -1.0;
   probe_.configure(cfg_.probe, now_ns);
   reset_state(now_ns);
 }
@@ -102,19 +102,19 @@ void LinkBudget::begin_session(const std::string& peer_key,
   last_seen_ns_ = now_ns;
 }
 
-void LinkBudget::set_loss(double loss) { loss_ = loss; }
+void LinkBudget::set_floss(double floss) { floss_ = floss; }
 
-double LinkBudget::loss_scale() const {
-  if (!(loss_ >= 0.0)) {
+double LinkBudget::floss_scale() const {
+  if (!(floss_ >= 0.0)) {
     return 1.0;
   }
-  if (loss_ >= 0.15) {
+  if (floss_ >= 0.15) {
     return 0.50;
   }
-  if (loss_ >= 0.08) {
+  if (floss_ >= 0.08) {
     return 0.75;
   }
-  if (loss_ >= 0.03) {
+  if (floss_ >= 0.03) {
     return 0.90;
   }
   return 1.0;
@@ -217,8 +217,8 @@ LinkBudgetStats LinkBudget::stats(std::int64_t now_ns) const {
   s.udp_cap_bps = udp_stream_bps();
   s.udp_recent_bps = udp_recent_bps_;
   s.tcp_budget_bps = tcp_budget_bps();
-  s.loss = loss_;
-  s.loss_scale = loss_scale();
+  s.floss = floss_;
+  s.floss_scale = floss_scale();
   const RateProbeStats& ps = probe_.stats();
   s.backed_off = ps.backed_off;
   s.have_rtt = ps.have_rtt;
@@ -246,7 +246,7 @@ double LinkBudget::tcp_budget_bps() const {
   const double usable = rate_bps() * cfg_.usable_share;
   const double raw =
       usable * (udp_stream_active_ ? cfg_.active_split_share : 1.0);
-  return std::max(cfg_.tcp_min_bps, raw * loss_scale());
+  return std::max(cfg_.tcp_min_bps, raw * floss_scale());
 }
 
 std::int64_t LinkBudget::next_deadline_ns() const {

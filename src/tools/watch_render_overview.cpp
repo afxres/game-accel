@@ -120,7 +120,7 @@ struct OvLayout {
   bool role = true;
   bool vol = true;
   bool rtt = true;
-  bool loss = true;
+  bool hbloss = true;
   bool flows = true;
   bool win = true;
   int name_w = 12;
@@ -137,8 +137,8 @@ int ov_fixed_width(const OvLayout& o) {
   if (o.rtt) {
     s += 6 + 2;
   }
-  if (o.loss) {
-    s += 5 + 2;
+  if (o.hbloss) {
+    s += 6 + 2;
   }
   s += 6 + 2;  // link
   if (o.flows) {
@@ -166,8 +166,8 @@ OvLayout layout_overview(int inner) {
       o.role = false;
       continue;
     }
-    if (o.loss) {
-      o.loss = false;
+    if (o.hbloss) {
+      o.hbloss = false;
       continue;
     }
     if (o.rtt) {
@@ -206,8 +206,8 @@ void build_overview(std::vector<std::string>* out, const RenderCtx& ctx,
   if (ov.rtt) {
     right += std::string(" ") + gl.bullet + " RTT ms";
   }
-  if (ov.loss) {
-    right += std::string(" ") + gl.bullet + " loss %";
+  if (ov.hbloss) {
+    right += std::string(" ") + gl.bullet + " hbloss %";
   }
   if (win_start > 0 || win_start + disp_n < n) {
     right += std::string(" ") + gl.bullet + " " +
@@ -241,8 +241,8 @@ void build_overview(std::vector<std::string>* out, const RenderCtx& ctx,
       put(l, "RTT", 6, true, st.header, th.panel);
       l->repeat(" ", 2, st.value, th.panel);
     }
-    if (ov.loss) {
-      put(l, "LOSS", 5, true, st.header, th.panel);
+    if (ov.hbloss) {
+      put(l, "HBLOSS", 6, true, st.header, th.panel);
       l->repeat(" ", 2, st.value, th.panel);
     }
     put(l, "LINK", 6, true, st.header, th.panel);
@@ -352,10 +352,10 @@ void build_overview(std::vector<std::string>* out, const RenderCtx& ctx,
             with_bold(rtt_s, selected), bg);
         l->repeat(" ", 2, space_style, bg);
       }
-      if (ov.loss) {
-        const double loss = active ? link_window_loss(*s) : -1.0;
-        const Style loss_s = active ? loss_style(loss, st) : st.placeholder;
-        put(l, active ? fmt_pct(loss) : std::string("-"), 5, true,
+      if (ov.hbloss) {
+        const double hb_loss = active ? s->hbloss_pct : -1.0;
+        const Style loss_s = active ? loss_style(hb_loss, st) : st.placeholder;
+        put(l, active ? fmt_pct(hb_loss) : std::string("-"), 6, true,
             with_bold(loss_s, selected), bg);
         l->repeat(" ", 2, space_style, bg);
       }

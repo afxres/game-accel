@@ -117,14 +117,13 @@ std::string plain_row(const Conn& c, std::size_t w, bool selected,
                           ? (is_client ? s.rx_avg_mbps : s.tx_avg_mbps)
                           : direction_down(c.snap.header, s);
   const double rtt = recent_average ? s.rtt_10s_ms : s.rtt_ms;
-  const double loss = link_window_loss(s);
   char line[256];
   std::snprintf(line, sizeof(line),
-                "%c%2zu %-6s %-5s %-7s %-7s %-6s %-5s %-7s %-7s %-2llu %-5s",
+                "%c%2zu %-6s %-5s %-7s %-7s %-6s %-6s %-7s %-7s %-2llu %-5s",
                 selected ? '>' : ' ', w, s.active != 0 ? "active" : "idle",
                 strm.c_str(), fmt_rate_short(up).c_str(),
                 fmt_rate_short(down).c_str(), fmt_rtt_short(rtt).c_str(),
-                fmt_pct(loss).c_str(),
+                fmt_pct(s.hbloss_pct).c_str(),
                 fmt_rate_short(s.link_rate_bps / 1e6).c_str(),
                 fmt_rate_short(s.tcp_budget_bps / 1e6).c_str(),
                 static_cast<unsigned long long>(s.link_bo),
@@ -140,7 +139,7 @@ std::vector<std::string> render_once_lines(const std::vector<Conn>& conns,
   lines.push_back(recent_average ? "GA WATCH once (recent-average)"
                                  : "GA WATCH once");
   lines.push_back(
-      "  W STATE  STRM  UP      DOWN    RTT    LOSS  LINK    TCP     BO WIN");
+      "  W STATE  STRM  UP      DOWN    RTT    HBLOSS LINK    TCP     BO WIN");
   for (std::size_t i = 0; i < conns.size(); ++i) {
     const Conn& c = conns[i];
     std::string head = std::string(i == 0 ? "> " : "  ") + "[" +
@@ -199,11 +198,16 @@ std::vector<std::string> render_once_lines(const std::vector<Conn>& conns,
       const double tcp_down = is_client ? s.tcp_rx_mbps : s.tcp_tx_mbps;
       const double udp_up = is_client ? s.udp_tx_mbps : s.udp_rx_mbps;
       const double udp_down = is_client ? s.udp_rx_mbps : s.udp_tx_mbps;
+      char floss_buf[32] = "";
+      if (s.tcp_max > 0) {
+        std::snprintf(floss_buf, sizeof(floss_buf), "  floss %s",
+                      fmt_pct(s.floss_pct).c_str());
+      }
       char l2[512];
       std::snprintf(
           l2, sizeof(l2),
           "  link rate %s  udp_cap %s  tcp_bud %s  tcp_tx %s  tcp_rx %s  "
-          "udp_tx %s  udp_rx %s  rtt_base %s  thr %s  jit %s  loss %s  "
+          "udp_tx %s  udp_rx %s  rtt_base %s  thr %s  jit %s%s  "
           "paused %lldms  cong %lldms",
           fmt_rate_long(s.link_rate_bps / 1e6).c_str(),
           fmt_rate_long(s.udp_cap_bps / 1e6).c_str(),
@@ -212,7 +216,7 @@ std::vector<std::string> render_once_lines(const std::vector<Conn>& conns,
           fmt_rate_long(udp_up).c_str(), fmt_rate_long(udp_down).c_str(),
           fmt_rtt_long(s.rtt_base_ms).c_str(),
           fmt_rtt_long(s.rtt_thr_ms).c_str(),
-          fmt_rtt_long(s.rtt_jitter_ms).c_str(), fmt_pct(s.loss_pct).c_str(),
+          fmt_rtt_long(s.rtt_jitter_ms).c_str(), floss_buf,
           static_cast<long long>(s.paused_ms),
           static_cast<long long>(s.cong_ms));
       lines.push_back(l2);

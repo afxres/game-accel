@@ -18,7 +18,7 @@
 // (0.70R 单边上限来自既有压测: 放到 0.90R 会吃掉 critical 的队头余量.)
 // 闲置流不占份额: TCP 以"有未确认段或本地待读数据"为活跃 (与窗口均分同一
 // 口径), UDP stream 以整形队列/最近真的发过 stream 为活跃; 空闲 UDP 流没有
-// 帧, 自然不占预算. 丢包只对 TCP 做温和折扣.
+// 帧, 自然不占预算. floss (出方向底层数据帧丢包样本) 只对 TCP 做温和折扣.
 namespace ga::wire {
 
 // 一条路径的共享预算快照, 只给日志/面板看, 不携带可变状态. 单独抽出来是
@@ -31,9 +31,10 @@ struct LinkBudgetStats {
   double udp_cap_bps = 0.0;
   double udp_recent_bps = 0.0;
   double tcp_budget_bps = 0.0;
-  double loss = -1.0;
-  // 当前丢包对 TCP 预算的折扣 (1.0 / 0.90 / 0.75 / 0.50).
-  double loss_scale = 1.0;
+  // 最近一次出方向底层数据帧丢包样本 (<0 = 未知).
+  double floss = -1.0;
+  // 当前 floss 对 TCP 预算的折扣 (1.0 / 0.90 / 0.75 / 0.50).
+  double floss_scale = 1.0;
   std::uint64_t backed_off = 0;
   bool have_rtt = false;
   // 长期窗口 (60s) 的 P5 低基线 (长期窗口未就绪时为短窗最小值); 原始最新样本
@@ -86,10 +87,10 @@ class LinkBudget {
   void begin_session(const std::string& peer_key, std::int64_t now_ns);
   const std::string& peer_key() const { return peer_key_; }
 
-  // 最近一次 UDP 丢包估计 (<0 = 未知). 只影响 TCP 的温和折扣.
-  void set_loss(double loss);
-  double loss() const { return loss_; }
-  double loss_scale() const;
+  // 最近一次出方向底层数据帧丢包估计 (<0 = 未知). 只影响 TCP 的温和折扣.
+  void set_floss(double floss);
+  double floss() const { return floss_; }
+  double floss_scale() const;
 
   // 活跃状态: UDP stream 由 SendPacer 按整形队列/最近发送维护; TCP 由
   // TcpStreamManager 按是否有未确认段或待读数据维护 (与窗口均分同一口径).
@@ -145,7 +146,7 @@ class LinkBudget {
   double udp_recent_bps_ = 0.0;
   bool udp_stream_active_ = false;
   bool tcp_active_ = false;
-  double loss_ = -1.0;
+  double floss_ = -1.0;
   std::int64_t last_input_rtt_ns_ = -1;
   std::int64_t last_input_now_ns_ = -1;
 };

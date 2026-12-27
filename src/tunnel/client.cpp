@@ -259,7 +259,7 @@ class TunnelClient {
   RttMdev rtt_mdev;
   PeerFrameLoss frame_loss;
   PeerObservation peer_obs;
-  double last_tcp_loss = -1.0;
+  double last_floss = -1.0;
   int sample_ms = 0;
   LinkMetrics link_metrics;
   std::int64_t t0_ns = 0;
@@ -613,7 +613,7 @@ void TunnelClient::init_session_state() {
   rtt_mdev.configure(args.log_ms);
   frame_loss = PeerFrameLoss{};
   peer_obs = PeerObservation{};
-  last_tcp_loss = -1.0;
+  last_floss = -1.0;
   // 采样周期取 stats_ms 与 log_ms 的较小值 (理由见服务端同名注释).
   sample_ms = std::min(args.stats_ms, args.log_ms);
   link_win.configure(sample_ms, args.log_ms);
@@ -1245,11 +1245,11 @@ void TunnelClient::poll_tx(std::int64_t tns, bool fb_due) {
 
 void TunnelClient::poll_tcp_and_budget(std::int64_t tns) {
   if (tcp_mgr != nullptr) {
-    double loss = 0.0;
-    if (frame_loss.loss(&loss)) {
-      last_tcp_loss = loss;
+    double floss = 0.0;
+    if (frame_loss.loss(&floss)) {
+      last_floss = floss;
     }
-    tcp_mgr->set_udp_loss(last_tcp_loss);
+    tcp_mgr->set_floss(last_floss);
     tcp_mgr->poll(tns);
   }
   if (link_budget != nullptr) {

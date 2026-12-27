@@ -527,10 +527,6 @@ Style loss_style(double pct, const Styles& st) {
   return pct > 0.05 ? st.value : st.good;
 }
 
-double link_window_loss(const monitor::SlotSnapshot& s) {
-  return s.loss_pct >= 0.0 ? s.loss_pct : s.hbloss_pct;
-}
-
 // ── 顶部栏 ──────────────────────────────────────────────────────────────────
 
 }  // namespace ga::watch

@@ -233,7 +233,6 @@ int active_slots(const Conn& c);
 std::size_t display_slot(const Conn& c, bool selected, std::size_t sel_worker);
 Style rtt_style(double rtt_ms, double thr_ms, const Styles& st);
 Style loss_style(double pct, const Styles& st);
-double link_window_loss(const monitor::SlotSnapshot& s);
 
 void build_top_bar(std::vector<std::string>* out, const RenderCtx& ctx);
 void build_overview(std::vector<std::string>* out, const RenderCtx& ctx,

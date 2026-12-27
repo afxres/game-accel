@@ -207,7 +207,7 @@ void print_cable_panel(const char* who, const ga::net::Cable& cable,
 // 模式每拍输出一条永远停在初始值的 4 Mbps.
 void print_link_panel(const char* who, const ga::wire::LinkBudget& budget,
                       std::int64_t now_ns, const ga::wire::PaceStats* pace,
-                      bool show_loss) {
+                      bool show_floss) {
   const ga::wire::LinkBudgetStats s = budget.stats(now_ns);
   char rtt_base[32] = "-";
   char thr[32] = "-";
@@ -217,13 +217,13 @@ void print_link_panel(const char* who, const ga::wire::LinkBudget& budget,
     std::snprintf(thr, sizeof(thr), "%.2fms", s.rtt_threshold_ms);
     std::snprintf(jit, sizeof(jit), "%.2fms", s.rtt_jitter_ms);
   }
-  char loss_buf[32] = "";
-  if (show_loss) {
-    char loss[24] = "-";
-    if (s.loss >= 0.0) {
-      std::snprintf(loss, sizeof(loss), "%.1f%%", s.loss * 100.0);
+  char floss_buf[32] = "";
+  if (show_floss) {
+    char floss[24] = "-";
+    if (s.floss >= 0.0) {
+      std::snprintf(floss, sizeof(floss), "%.1f%%", s.floss * 100.0);
     }
-    std::snprintf(loss_buf, sizeof(loss_buf), "  loss %s", loss);
+    std::snprintf(floss_buf, sizeof(floss_buf), "  floss %s", floss);
   }
   const std::int64_t paused_ms = (s.paused_remaining_ns + 999'999) / 1'000'000;
   const std::int64_t cong_ms = (s.congested_remaining_ns + 999'999) / 1'000'000;
@@ -245,7 +245,7 @@ void print_link_panel(const char* who, const ga::wire::LinkBudget& budget,
       "[%s][link] rate %s  bo %llu  rtt_base %s  thr %s  jit %s  "
       "udp_cap %s  udp_tx %s  tcp %s%s  paused %lldms  cong %lldms%s\n",
       who, rate_buf, static_cast<unsigned long long>(s.backed_off), rtt_base,
-      thr, jit, udp_cap_buf, udp_tx_buf, tcp_buf, loss_buf,
+      thr, jit, udp_cap_buf, udp_tx_buf, tcp_buf, floss_buf,
       static_cast<long long>(paused_ms), static_cast<long long>(cong_ms),
       drop_buf);
   std::fflush(stdout);

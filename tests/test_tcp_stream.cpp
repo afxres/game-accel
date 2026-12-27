@@ -212,11 +212,11 @@ TEST_CASE("TcpStreamManager: 积压抬速, 丢包温和折扣, 跨会话保留�
   CHECK(clean_eff == doctest::Approx(mgr.probed_rate_bps() * 0.90));
 
   // 10% 丢包乘 0.75, 20% 丢包乘 0.50 (相对干净路径的 TCP 预算).
-  mgr.set_udp_loss(0.10);
+  mgr.set_floss(0.10);
   CHECK(mgr.effective_rate_bps() == doctest::Approx(clean_eff * 0.75));
-  mgr.set_udp_loss(0.20);
+  mgr.set_floss(0.20);
   CHECK(mgr.effective_rate_bps() == doctest::Approx(clean_eff * 0.50));
-  mgr.set_udp_loss(-1.0);
+  mgr.set_floss(-1.0);
   CHECK(mgr.effective_rate_bps() == doctest::Approx(clean_eff));
 
   const double kept = mgr.probed_rate_bps();

@@ -201,15 +201,15 @@ grep -q "flows 1/64" <<<"$SPANEL" &&
   ok "服务端流表: 同一本地源只占 1 条出口流" ||
   bad "服务端流表: 同一本地源只占 1 条出口流" "$SPANEL"
 
-# 直通中继两端仍打印 [link], 且无 --tcp 时不出现 loss 字段.
+# 直通中继两端仍打印 [link], 且无 --tcp 时不出现 floss 字段.
 CLINK=$(grep -E '^\[client\]\[link\]' "$CLI_LOG" | tail -1)
 SLINK=$(grep -E '^\[srv[0-9]+\]\[link\]' "$SRV_LOG" | tail -1)
 if [ -n "$CLINK" ] && [ -n "$SLINK" ] &&
-  [[ "$CLINK" == *" udp_cap "* && "$CLINK" == *" drop "* && "$CLINK" != *" loss "* ]] &&
-  [[ "$SLINK" == *" udp_cap "* && "$SLINK" == *" drop "* && "$SLINK" != *" loss "* ]]; then
-  ok "直通中继两端打印 [link] (含 drop, 无 TCP 时不输出 loss)"
+  [[ "$CLINK" == *" udp_cap "* && "$CLINK" == *" drop "* && "$CLINK" != *" floss "* ]] &&
+  [[ "$SLINK" == *" udp_cap "* && "$SLINK" == *" drop "* && "$SLINK" != *" floss "* ]]; then
+  ok "直通中继两端打印 [link] (含 drop, 无 TCP 时不输出 floss)"
 else
-  bad "直通中继两端打印 [link] (含 drop, 无 TCP 时不输出 loss)" \
+  bad "直通中继两端打印 [link] (含 drop, 无 TCP 时不输出 floss)" \
     "client=${CLINK:-<none>} server=${SLINK:-<none>}"
 fi
 

@@ -131,9 +131,9 @@ void TcpStreamManager::set_sender(FrameSender sender) {
   sender_ = std::move(sender);
 }
 
-void TcpStreamManager::set_udp_loss(double loss) {
+void TcpStreamManager::set_floss(double floss) {
   if (budget_ != nullptr) {
-    budget_->set_loss(loss);
+    budget_->set_floss(floss);
   }
 }
 

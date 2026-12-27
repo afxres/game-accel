@@ -74,8 +74,8 @@ if [ $? -ne 0 ]; then
   echo "regress-watch: --once failed" >&2
   fail=1
 fi
-for pat in "GA WATCH once" "server" "client" "link rate" "jit" "mdev" \
-  "relay flows" "pin 0/16" "tcp open" "active 0/64"; do
+for pat in "GA WATCH once" "HBLOSS" "server" "client" "link rate" "jit" \
+  "mdev" "floss" "relay flows" "pin 0/16" "tcp open" "active 0/64"; do
   case "$OUT" in
     *"$pat"*) ;;
     *)
@@ -92,8 +92,8 @@ if [ $? -ne 0 ]; then
   echo "regress-watch: --once --recent-average failed" >&2
   fail=1
 fi
-for pat in "GA WATCH once (recent-average)" "link rate" "jit" "mdev" \
-  "relay flows"; do
+for pat in "GA WATCH once (recent-average)" "HBLOSS" "link rate" "jit" \
+  "mdev" "floss" "relay flows"; do
   case "$OUT_AVG" in
     *"$pat"*) ;;
     *)
@@ -228,7 +228,8 @@ s = Session()
 try:
     _, plain = s.wait("link + TX/RX (Mbps)")
     for needle in ("GA WATCH", "OVERVIEW", "FOCUS", "TRAFFIC", "LINK BUDGET",
-                   "CHART", "DETAIL", "TCP", "UDP", "PIN", "server", "client"):
+                   "HBLOSS", "CHART", "DETAIL", "TCP", "UDP", "PIN",
+                   "server", "client"):
         if needle not in plain:
             raise SystemExit("tui missing " + needle)
     if "TX throughput" in plain or "RX throughput" in plain:

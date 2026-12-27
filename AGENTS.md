@@ -40,7 +40,7 @@
 | 碰过什么 | 跑什么 | 查什么 | 要 root |
 |---|---|---|---|
 | 中继, 信封, 记录层 | `bash scripts/regress-relay.sh` | 完整链路 (SOCKS5 → 隧道 → 出口 → 目标), 域名信封 (ATYP=3) 出口侧解析与缓存, 超长丢弃, 无认证失败; 约 10 秒, 不碰 netns | 否 |
-| 动态 UDP 出口的 full-cone 语义 (`tunnel/exit_relay.*`, 流键) | `bash scripts/regress-fullcone.sh` | 同一本地源打两个不同目标时目标看到同一出口 IP:端口且两端流表各 1 条流 (端点无关映射); 未联系过的第三方直接打该出口端口, 本地源收到且信封源地址是第三方, 本地回包仍从同一出口端口出去 (端点无关过滤); 两端打印 `[link]` 且无 `--tcp` 时不输出 `loss`; 约 2 秒, 不碰 netns | 否 |
+| 动态 UDP 出口的 full-cone 语义 (`tunnel/exit_relay.*`, 流键) | `bash scripts/regress-fullcone.sh` | 同一本地源打两个不同目标时目标看到同一出口 IP:端口且两端流表各 1 条流 (端点无关映射); 未联系过的第三方直接打该出口端口, 本地源收到且信封源地址是第三方, 本地回包仍从同一出口端口出去 (端点无关过滤); 两端打印 `[link]` 且无 `--tcp` 时不输出 `floss`; 约 2 秒, 不碰 netns | 否 |
 | fakeTCP 承载 (`src/net/cable.cpp`, `src/carrier/`) | `sudo scripts/regress-rst.sh build/ga` + `sudo scripts/regress-open-fatal.sh build/ga` | 重建 netns lab; 伪造 RST 打不掉已建立连接; 两个客户端并发各落一个 worker; 单个 worker 的 `open()` 失败不带走整池 | 是 |
 | seq/ack 形状 (高水位 ACK, 模拟重传) | `sudo scripts/regress-retx.sh build/ga` | retx/dup 随丢包率变化 | 是 |
 | 部署脚本 (`deploy/`) | `bash scripts/regress-multi.sh` | profile 路径锚点, 默认防火墙名不互相覆盖, FEC 关掉时链路仍通 | 否 |
@@ -65,7 +65,7 @@
 | 业务闲时重连 soak | `sudo scripts/soak-reconnect.sh build/ga` | 30 轮闲时↔建链后 fd/RSS 不增长; 等待状态空载 10s 的 CPU 增量 <=5 jiffies; 空闲后 50 发 burst 全回 | 是 |
 | 业务闲时重连并发压测 | `sudo scripts/stress-reconnect.sh build/ga` | 6 客户端各 10 轮"活动几发 → 静默 → 按需重连"风暴: 180/180 发都有回包; 服务端不退出, 无致命/环境错误, 无跨客户端 slot 抢占; fd 不增长 | 是 |
 | 发送侧整形, critical 优先级, 拥塞退让 (`wire/send_pacer`, `wire/block_link`) | `sudo scripts/regress-pacing.sh build/ga` | 1 Mbit/s 瓶颈下 bulk 持续灌流: game (60Hz) 回程 ≥95%, p95 ≤100ms; stream 批次被限速丢弃且估算速率受控, 进程存活 | 是 |
-| 直通模式中继 UDP 整形 (`wire/record_pacer.*`, `wire/flow_density.h`, `wire/link_budget.*`) | `ctest --test-dir build -R unit` + `bash scripts/regress-fullcone.sh build/ga` | 稀疏流 critical 直发, 密集流进 stream 桶; UDP stream 单边 0.70R, 与活跃 TCP 平分 0.90R (各 0.45R), 空闲 TCP 流不占速率份额; 直通中继两端打印 `[link]` 且无 TCP 时不输出 `loss`, full-cone 流表/端点语义不变 | 否 |
+| 直通模式中继 UDP 整形 (`wire/record_pacer.*`, `wire/flow_density.h`, `wire/link_budget.*`) | `ctest --test-dir build -R unit` + `bash scripts/regress-fullcone.sh build/ga` | 稀疏流 critical 直发, 密集流进 stream 桶; UDP stream 单边 0.70R, 与活跃 TCP 平分 0.90R (各 0.45R), 空闲 TCP 流不占速率份额; 直通中继两端打印 `[link]` 且无 TCP 时不输出 `floss`, full-cone 流表/端点语义不变 | 否 |
 | 整形器空载处理, 低流量延迟 (`wire/send_pacer` 的 RTT 基线/退让, PING 周期) | `sudo scripts/regress-lowflow-latency.sh build/ga` | 空载 8s 后起 60Hz game: 干净链路 p95 ≤2xdelay+8ms, 5% 丢包链路 ≤2xdelay+12ms, 首秒不劣化; 干净链路叠加 260pps 轻 stream 时 game 仍达标; 全程 bko=0, 估算速率不低于下限, q 不积压且无丢弃 | 是 |
 
 rtt 只卡上限不够: 用错时间戳也可能报出**低于物理可能**的往返, 所以上下界都要卡.

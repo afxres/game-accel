@@ -61,7 +61,8 @@ TEST_SUITE("monitor_slot") {
     CHECK(s.fec_enabled == 0);
     CHECK(s.rtt_jitter_ms == doctest::Approx(-1.0));
     CHECK(s.rtt_long_sigma_ms == doctest::Approx(-1.0));
-    CHECK(s.loss_scale == doctest::Approx(1.0));
+    CHECK(s.floss_pct == doctest::Approx(-1.0));
+    CHECK(s.floss_scale == doctest::Approx(1.0));
   }
 
   TEST_CASE("make_monitor_slot maps LinkBudget rtt jitter") {
@@ -82,12 +83,12 @@ TEST_SUITE("monitor_slot") {
     CHECK(s.rtt_mdev_ms == doctest::Approx(7.5));
   }
 
-  TEST_CASE("make_monitor_slot maps loss scale and long RTT sigma") {
+  TEST_CASE("make_monitor_slot maps floss scale and long RTT sigma") {
     auto cable = ga::net::make_cable(ga::net::CableKind::kUdp);
     REQUIRE(cable != nullptr);
     auto budget = std::make_shared<ga::wire::LinkBudget>();
     budget->configure(ga::wire::LinkBudget::default_config(), 0);
-    budget->set_loss(0.10);
+    budget->set_floss(0.10);
     for (int i = 1; i <= 20; ++i) {
       budget->on_rtt_sample(3'000'000,
                             static_cast<std::int64_t>(i) * 100'000'000);
@@ -97,7 +98,8 @@ TEST_SUITE("monitor_slot") {
     const ga::monitor::SlotSnapshot s = make_monitor_slot(
         *cable, LinkMetrics{}, nullptr, false, 64, budget.get(), nullptr,
         nullptr, proto, 2'000'000'000);
-    CHECK(s.loss_scale == doctest::Approx(0.75));
+    CHECK(s.floss_pct == doctest::Approx(10.0));
+    CHECK(s.floss_scale == doctest::Approx(0.75));
     CHECK(s.rtt_long_sigma_ms == doctest::Approx(1.0));
   }
 }

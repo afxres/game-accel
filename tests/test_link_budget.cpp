@@ -119,16 +119,17 @@ TEST_CASE("LinkBudget: UDP 用量只做 EWMA 统计, TCP 预算按活跃平分�
   const double half = 4'000'000.0 * 0.90 * 0.5;
   CHECK(b.tcp_budget_bps() == doctest::Approx(half));
 
-  // 10% 丢包: 0.75 折扣, 不是打到 64 kbps TCP 预算地板.
-  b.set_loss(0.10);
-  CHECK(b.loss_scale() == doctest::Approx(0.75));
+  // 10% floss: 0.75 折扣, 不是打到 64 kbps TCP 预算地板.
+  b.set_floss(0.10);
+  CHECK(b.floss() == doctest::Approx(0.10));
+  CHECK(b.floss_scale() == doctest::Approx(0.75));
   CHECK(b.tcp_budget_bps() == doctest::Approx(half * 0.75));
   // UDP 闲置后 TCP 恢复整份 0.90R * 折扣.
   b.set_udp_stream_active(false);
   CHECK(b.tcp_budget_bps() == doctest::Approx(3'600'000.0 * 0.75));
   b.set_udp_stream_active(true);
-  b.set_loss(0.20);
-  CHECK(b.loss_scale() == doctest::Approx(0.50));
+  b.set_floss(0.20);
+  CHECK(b.floss_scale() == doctest::Approx(0.50));
   CHECK(b.tcp_budget_bps() == doctest::Approx(half * 0.50));
   CHECK(b.tcp_budget_bps() > 64'000.0);
 }
@@ -183,8 +184,8 @@ TEST_CASE("LinkBudget: stats snapshot reports shares, threshold and remaining pa
   CHECK(s.tcp_budget_bps == doctest::Approx(1'800'000.0));
   b.set_tcp_active(false);
   b.set_udp_stream_active(false);
-  CHECK(s.loss == doctest::Approx(-1.0));
-  CHECK(s.loss_scale == doctest::Approx(1.0));
+  CHECK(s.floss == doctest::Approx(-1.0));
+  CHECK(s.floss_scale == doctest::Approx(1.0));
   CHECK(s.rtt_long_sigma_ms == doctest::Approx(-1.0));
   CHECK_FALSE(s.have_rtt);
   CHECK(s.rtt_threshold_ms == doctest::Approx(0.0));
@@ -240,10 +241,11 @@ TEST_CASE("LinkBudget: 长期高包络决定阈值, 快照仍带抖动与 mdev")
 TEST_CASE("LinkBudget: 快照带丢包折扣与长期 RTT sigma") {
   LinkBudget b;
   b.configure(LinkBudget::default_config(), 0);
-  CHECK(b.stats(0).loss_scale == doctest::Approx(1.0));
+  CHECK(b.stats(0).floss_scale == doctest::Approx(1.0));
   CHECK(b.stats(0).rtt_long_sigma_ms == doctest::Approx(-1.0));
-  b.set_loss(0.10);
-  CHECK(b.stats(0).loss_scale == doctest::Approx(0.75));
+  b.set_floss(0.10);
+  CHECK(b.stats(0).floss == doctest::Approx(0.10));
+  CHECK(b.stats(0).floss_scale == doctest::Approx(0.75));
   // 20 个样本填满长期窗口门槛; 常数 RTT 的 MAD 为 0, sigma 落到 1ms 下限.
   for (int i = 1; i <= 20; ++i) {
     b.on_rtt_sample(3 * kMs, i * 100 * kMs);

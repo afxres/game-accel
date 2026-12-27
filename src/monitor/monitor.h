@@ -125,8 +125,8 @@ struct SlotSnapshot {
   double rtt_mdev_ms = -1.0;
   double rtt_mdev_avg_ms = -1.0;
   double rtt_long_sigma_ms = -1.0;
-  double loss_pct = -1.0;
-  double loss_scale = 1.0;
+  double floss_pct = -1.0;
+  double floss_scale = 1.0;
   std::uint64_t link_bo = 0;
   std::int64_t paused_ms = 0;
   std::int64_t cong_ms = 0;
