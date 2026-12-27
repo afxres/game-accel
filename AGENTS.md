@@ -5,7 +5,15 @@
 
 ## 1. 提交前检查
 
-### 每次都跑: 六个体检脚本
+### 每次默认跑: `bash scripts/regress-all.sh quick`
+
+提交前直接跑这一条, 不用再单独拼下面的六个体检脚本: 它按构建 → 六项体检 →
+`ctest` (`unit` / `selftest` / `cli_smoke`) → quick 档无 root 回归
+(`regress-relay`, `regress-fullcone`, `regress-multi`, `regress-log-period`,
+`regress-watch`) 串跑, 全部通过才算完. 只修某个检查时可以单独跑对应的
+`check-*.sh`, 但提交前仍以 `quick` 全绿为准.
+
+六项体检是 `quick` 的一部分:
 
 | 命令 | 查什么 | 不绿怎么办 |
 |---|---|---|
@@ -19,6 +27,8 @@
 六个都 `ok` / `clean` 才算完.
 
 ### 构建与测试
+
+`quick` 已包含构建与 `ctest`; 单独调试时:
 
 - `./build/ga selftest` 末尾必须是 `selftest: 0 failure(s)`;
 - `ctest` 里 `unit`, `selftest`, `cli_smoke` 都绿: `unit` 是 `tests/` 下的单测
@@ -61,10 +71,12 @@
 rtt 只卡上限不够: 用错时间戳也可能报出**低于物理可能**的往返, 所以上下界都要卡.
 socks-udp 同时比对面板与 netem 设定, 两边都在骗人的时候才会同时偏.
 
-全量回归可用 `bash scripts/regress-all.sh quick|standard|full` 按档位串跑: `quick` 不含 root,
-`standard` 含全部不耗时回归, `full` 再加耗时统计/压测项; `--rounds N` 只重复 `full` 的慢档.
-标 `是` 的需要 root; 本机有 `sudo` + `nft` + `ip netns` 就能跑, 缺 `nft` 时只能跳过 —
-跳过要在汇报里写明, 别默认"没跑就是过了".
+`quick` 已覆盖表里的 `regress-relay`, `regress-fullcone`, `regress-multi`,
+`regress-log-period`, `regress-watch`; 表里其余项按改动面追加, 已被 `quick` 覆盖的不用重复跑.
+需要一次跑完不耗时 root 回归用 `bash scripts/regress-all.sh standard` (quick + 其余无 root
+回归 + 全部不耗时 root 回归), 再加耗时统计/压测/soak 用 `... full`, `--rounds N` 只重复
+`full` 的慢档. 标 `是` 的需要 root; 本机有 `sudo` + `nft` + `ip netns` 就能跑, 缺 `nft`
+时只能跳过 — 跳过要在汇报里写明, 别默认"没跑就是过了".
 
 ### 覆盖率
 
@@ -154,4 +166,4 @@ socks-udp 同时比对面板与 netem 设定, 两边都在骗人的时候才会�
 - 一次提交一个主题. 混在一起, 回滚时就只能在"全留"和"全丢"之间选.
 - **不改写已提交的历史**(不用 `--amend`, 不 rebase 已推送的东西). 发现前一次判断错了,
   就再提交一次, 并在正文里写明"更正 `abc1234` 的哪一句" — 那比悄悄修掉诚实, 也留下了"为什么会错".
-- 提交前跑"提交前检查"一节的六项 + `selftest`.
+- 提交前跑 `bash scripts/regress-all.sh quick` 加"提交前检查"一节按改动面追加的回归.
