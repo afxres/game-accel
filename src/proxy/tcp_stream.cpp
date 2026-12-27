@@ -467,18 +467,10 @@ void TcpStreamManager::refresh_rate_windows(std::int64_t now_ns) {
     return;
   }
   next_window_update_ns_ = now_ns + cfg_.window_update_period_ns;
-  const double rate = effective_rate();  // bytes/s
-  const std::int64_t srtt = tcp_srtt_ns_ > 0 ? tcp_srtt_ns_ : 20 * tcp::kMs;
-  const std::int64_t var = tcp_rttvar_ns_;
-  // 抖动项最多再加一个 srtt: WiFi 尖刺会把 rttvar 抬高, 不能让它把窗口
-  // 无界放大 (大窗口 + 丢一个 ACK 会逼出整窗重传).
-  const std::int64_t extra = std::min<std::int64_t>(4 * var, srtt);
-  const double rtt_s =
-      std::clamp(static_cast<double>(srtt + extra) / 1e9, 0.001, 1.0);
-  double raw = rate * rtt_s * cfg_.window_rtt_factor;
-  // 只让真正有数据要发的流平分总窗口: 有未确认段, 或本地 fd 可读但还没发出去.
-  // 游戏平台常驻十几条空闲长连接, 按全部活流均分会把 8 MiB 摊成每流几百 KiB,
-  // 高 RTT 路径上单流吞吐就被压成窗口/RTT (134ms 下只有 ~3 MB/s).
+  // 只让真正有数据要发的流参与窗口/预算平分: 有未确认段, 或本地 fd 可读但
+  // 还没发出去. 游戏平台常驻十几条空闲长连接, 按全部活流均分会把 8 MiB
+  // 摊成每流几百 KiB, 高 RTT 路径上单流吞吐就被压成窗口/RTT (134ms 下只有
+  // ~3 MB/s); 同理共享速率预算也不该给空闲 TCP 留一半.
   std::vector<Stream*> sharing;
   for (auto& entry : streams_) {
     Stream& s = entry.second;
@@ -489,6 +481,16 @@ void TcpStreamManager::refresh_rate_windows(std::int64_t now_ns) {
       sharing.push_back(&s);
     }
   }
+  budget_->set_tcp_active(!sharing.empty());
+  const double rate = effective_rate();  // bytes/s
+  const std::int64_t srtt = tcp_srtt_ns_ > 0 ? tcp_srtt_ns_ : 20 * tcp::kMs;
+  const std::int64_t var = tcp_rttvar_ns_;
+  // 抖动项最多再加一个 srtt: WiFi 尖刺会把 rttvar 抬高, 不能让它把窗口
+  // 无界放大 (大窗口 + 丢一个 ACK 会逼出整窗重传).
+  const std::int64_t extra = std::min<std::int64_t>(4 * var, srtt);
+  const double rtt_s =
+      std::clamp(static_cast<double>(srtt + extra) / 1e9, 0.001, 1.0);
+  double raw = rate * rtt_s * cfg_.window_rtt_factor;
   const std::size_t shares = std::max<std::size_t>(1, sharing.size());
   const std::size_t per_stream_total =
       std::max(cfg_.min_window_bytes, cfg_.max_total_window_bytes / shares);
@@ -572,6 +574,9 @@ void TcpStreamManager::link_down(std::int64_t now_ns) {
   sender_ = nullptr;
   tokens_ready_ = false;
   tokens_ = 0.0;
+  if (budget_ != nullptr) {
+    budget_->set_tcp_active(false);
+  }
   next_window_update_ns_ = 0;
   tcp_srtt_ns_ = 0;
   tcp_rttvar_ns_ = 0;

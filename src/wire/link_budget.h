@@ -12,10 +12,13 @@
 // 各爬各的 (都在 320 kbps 起步), 每次重连各自重置, 还会把对方造成的排队算成
 // 自己的拥塞. 这条路径实际只有一个瓶颈, 估计也应当只有一份.
 //
-// 预算分配: 探测到的总速率 R 只放行 90%, 留 10% 给 critical 和瓶颈队列;
-// UDP stream 仍最多吃 0.70R; TCP 使用 "0.90R - 最近 UDP 实际用量", 空闲时
-// 可以用满 0.90R, 不把总带宽超卖. 丢包只做温和折扣, 不再把速率按档位直接
-// 打到 128 kbps 地板.
+// 预算分配: 探测到的总速率 R 只放行 90%, 留 10% 给 critical 和瓶颈队列.
+// UDP stream 单独活跃时最多 0.70R (额外留出 critical/队列余量); 只有 TCP
+// 活跃时 TCP 可用 0.90R; 两边都活跃时按 usable 总预算平分, 各 0.45R.
+// (0.70R 单边上限来自既有压测: 放到 0.90R 会吃掉 critical 的队头余量.)
+// 闲置流不占份额: TCP 以"有未确认段或本地待读数据"为活跃 (与窗口均分同一
+// 口径), UDP stream 以整形队列/最近真的发过 stream 为活跃; 空闲 UDP 流没有
+// 帧, 自然不占预算. 丢包只对 TCP 做温和折扣.
 namespace ga::wire {
 
 // 一条路径的共享预算快照, 只给日志/面板看, 不携带可变状态. 单独抽出来是
@@ -23,6 +26,8 @@ namespace ga::wire {
 // 状态不必在调用方重复推导.
 struct LinkBudgetStats {
   double rate_bps = 0.0;
+  // 当前 UDP stream 上限: TCP 不活跃时 0.70R (单边上限), 与活跃 TCP
+  // 平分时 0.45R.
   double udp_cap_bps = 0.0;
   double udp_recent_bps = 0.0;
   double tcp_budget_bps = 0.0;
@@ -49,8 +54,12 @@ struct LinkBudgetConfig {
   RateProbeConfig probe{};
   // 总预算里允许发送类占用的比例; 余下的是 critical/队列余量.
   double usable_share = 0.90;
-  // UDP stream 最多占用探测速率的比例 (沿用原 PaceConfig::stream_share).
+  // UDP stream 单边活跃时的上限 (沿用原 PaceConfig::stream_share); 与活跃
+  // TCP 并存时改用下面的平分份额.
   double udp_stream_share = 0.70;
+  // 活跃 UDP stream 与活跃 TCP 平分 usable 预算时各占的比例; 默认 0.5.
+  // 夹在 (0, 0.5]: 超过 0.5 会让两边加起来超卖总预算.
+  double active_split_share = 0.50;
   // TCP 预算的下限 (bps). 极小速率/极端丢包下仍保留一个可工作的底.
   double tcp_min_bps = 64'000.0;
   // 抬速/反馈节拍, 与 PING/PONG 10Hz 对齐.
@@ -82,6 +91,14 @@ class LinkBudget {
   double loss() const { return loss_; }
   double loss_scale() const;
 
+  // 活跃状态: UDP stream 由 SendPacer 按整形队列/最近发送维护; TCP 由
+  // TcpStreamManager 按是否有未确认段或待读数据维护 (与窗口均分同一口径).
+  // 闲置的一侧不占份额, 另一侧可以用满 usable.
+  void set_udp_stream_active(bool active) { udp_stream_active_ = active; }
+  void set_tcp_active(bool active) { tcp_active_ = active; }
+  bool udp_stream_active() const { return udp_stream_active_; }
+  bool tcp_active() const { return tcp_active_; }
+
   // PONG RTT 样本. 同一时刻同一 RTT 的重复调用会被去重 (UDP/TCP 两边可能
   // 都转发同一个样本), 再转给 RateProbe 更新基线, 抖动与阈值.
   void on_rtt_sample(std::int64_t rtt_ns, std::int64_t now_ns);
@@ -99,10 +116,12 @@ class LinkBudget {
   bool congested(std::int64_t now_ns) const;
 
   double rate_bps() const;
+  // 当前 UDP stream 速率上限: TCP 闲置时 udp_stream_share*R (0.70R), TCP
+  // 活跃时与 TCP 平分 usable (0.45R, 不超过单边上限).
   double udp_stream_bps() const;
   double udp_recent_bps() const;
-  // TCP 当前可用预算: (0.90R - 最近 UDP stream 实际用量) * 温和丢包折扣,
-  // 不低于 tcp_min_bps. 不包含调用方自己的显式硬上限.
+  // 当前 TCP 可用预算: UDP stream 闲置时 0.90R, 活跃时与 UDP 平分, 再乘
+  // 温和丢包折扣, 不低于 tcp_min_bps. 不包含调用方自己的显式硬上限.
   double tcp_budget_bps() const;
   // 当前预算/探测状态快照 (now_ns 用来算暂停与拥塞保持的剩余时间).
   LinkBudgetStats stats(std::int64_t now_ns) const;
@@ -124,6 +143,8 @@ class LinkBudget {
   std::int64_t last_backlog_ns_ = 0;
   double udp_tx_pending_bytes_ = 0.0;
   double udp_recent_bps_ = 0.0;
+  bool udp_stream_active_ = false;
+  bool tcp_active_ = false;
   double loss_ = -1.0;
   std::int64_t last_input_rtt_ns_ = -1;
   std::int64_t last_input_now_ns_ = -1;

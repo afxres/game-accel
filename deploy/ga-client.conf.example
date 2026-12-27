@@ -42,7 +42,8 @@ SOCKS5=0.0.0.0:1080
 # TCP_IDLE_MS=1200000
 # TCP_RATE_KBPS=0
 
-# FEC 是客户端策略, 服务端跟随握手. FEC=0 直通, FEC=1 走块层.
+# FEC 是客户端策略, 服务端跟随握手. FEC=0 直通 (无块层/FEC, 中继 UDP 仍走
+# RecordPacer/LinkBudget 整形), FEC=1 走块层.
 FEC=1
 # 连续流每块数据片数 (关键流固定 k=1).
 # FEC_K=6

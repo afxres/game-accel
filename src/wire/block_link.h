@@ -11,6 +11,7 @@
 #include "fec/shard.h"
 #include "metrics/loss_monitor.h"
 #include "wire/feedback.h"
+#include "wire/flow_density.h"
 #include "wire/send_pacer.h"
 
 // 块链路: 明文流 → 块 → 加密 → 切片 → 校验片 → 线缆, 反方向再来一遍.
@@ -503,17 +504,9 @@ class LayeredSender {
   void sync_critical_ids();
 
   struct AdaptiveFlow {
-    bool have_last = false;
-    std::int64_t last_ns = 0;
+    FlowDensity density;
     std::int64_t open_ns = 0;
     std::size_t pending_bytes = 0;
-    // 两个方向都要防误判: 稀疏节奏的流 (sparse_seen) 单次快包不算密集,
-    // 要连续 kDenseConfirm 个短间隔才确认; 密集流确认后, 偶尔抖一下超过
-    // block_delay 在 dense_until_ns 的保持窗内仍按密集走.
-    int dense_run = 0;
-    bool dense_confirmed = false;
-    bool sparse_seen = false;
-    std::int64_t dense_until_ns = 0;
     std::vector<std::vector<std::uint8_t>> pending;
   };
   void adaptive_add(std::uint32_t flow, std::span<const std::uint8_t> plain,

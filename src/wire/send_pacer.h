@@ -31,7 +31,8 @@ struct OutFrame {
 };
 
 struct PaceConfig : RateProbeConfig {
-  // stream 最多花估算速率的这个比例; 余下的留给 critical 与瓶颈队列.
+  // 独立回退口径下 stream 最多花估算速率的这个比例; 接共享 LinkBudget 时
+  // 改用 LinkBudget 的份额 (单边 0.70R / 与活跃 TCP 平分时 0.45R).
   double stream_share = 0.70;
   // stream 队列预算. 字节上限按"当前速率下最多排多久"折算, 夹在 min/max 之间.
   // 至少要能装下一个完整块 (k=6 片 x ~1.45KB ≈ 8.7KB), 否则整批准入永远失败.

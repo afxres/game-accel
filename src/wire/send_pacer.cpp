@@ -115,6 +115,7 @@ void SendPacer::enqueue(OutFrame&& frame, std::int64_t now_ns) {
   } else {
     if (budget_ != nullptr) {
       budget_->note_frame_bytes(n);
+      budget_->set_udp_stream_active(true);
     } else {
       probe_.note_frame_bytes(n);
     }
@@ -142,6 +143,9 @@ void SendPacer::enqueue_stream_batch(std::vector<OutFrame>&& frames,
       budget_->note_frame_bytes(f.bytes.size());
     }
   }
+  if (budget_ != nullptr) {
+    budget_->set_udp_stream_active(true);
+  }
   if (total == 0) {
     return;
   }
@@ -163,6 +167,15 @@ void SendPacer::poll(std::int64_t now_ns,
                      std::vector<std::vector<std::uint8_t>>* out) {
   if (!enabled_ || out == nullptr) {
     return;
+  }
+  if (budget_ != nullptr) {
+    // 有积压或最近 400ms 真的发过 stream = UDP stream 活跃, 参与预算平分;
+    // 空闲或只有 critical 帧时不占 TCP 的份额.
+    const bool stream_active =
+        !stream_.empty() ||
+        (last_stream_send_ns_ != std::numeric_limits<std::int64_t>::min() &&
+         now_ns - last_stream_send_ns_ <= cfg_.rtt_stale_ns);
+    budget_->set_udp_stream_active(stream_active);
   }
   refill(now_ns);
   for (;;) {
@@ -223,6 +236,9 @@ void SendPacer::flush(std::vector<std::vector<std::uint8_t>>* out) {
   crit_bytes_ = 0;
   stream_tokens_ = 0.0;
   stats_.queued_bytes = 0;
+  if (budget_ != nullptr) {
+    budget_->set_udp_stream_active(false);
+  }
 }
 
 std::int64_t SendPacer::next_deadline_ns(std::int64_t now_ns) const {

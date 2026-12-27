@@ -25,9 +25,11 @@ void print_block_panel(const char* who, double elapsed_s,
 void print_cable_panel(const char* who, const ga::net::Cable& cable,
                        const LinkMetrics& m, bool client_side);
 
-// 共享预算自己的面板: 只在确实有消费方 (开了 FEC 整形或 --tcp) 时打印.
+// 共享预算自己的面板: 只在确实有消费方 (FEC/直通中继整形或 --tcp) 时打印.
+// pace 非空时追加直通中继整形器的队列丢弃计数 (直通模式没有 [FEC] 行).
 void print_link_panel(const char* who, const ga::wire::LinkBudget& budget,
-                      std::int64_t now_ns);
+                      std::int64_t now_ns,
+                      const ga::wire::PaceStats* pace = nullptr);
 
 void print_tcp_panel(const char* who,
                      const ga::proxy::TcpStreamManager::Stats& s,

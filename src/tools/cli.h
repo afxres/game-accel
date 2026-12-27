@@ -41,6 +41,8 @@ struct TunnelArgs {
   int business_idle_ms = 1800000;
 
   // 块模式. 不开就是直通: 一个应用包 = 一个记录层帧 = 一个 datagram.
+  // 直通只省掉块层/FEC, 中继 UDP 仍走 RecordPacer/SendPacer 与同一份
+  // LinkBudget (线缆格式不变), 不会绕过 probe R/UDP cap.
   //
   // 保留直通不是为了兼容, 是为了**对照**. 块路径多出来的那十几毫秒到底是
   // block_delay, 是交织暂存, 还是 recv 循环的粒度, 只有在同一台机器上和

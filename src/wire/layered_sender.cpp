@@ -304,14 +304,14 @@ void LayeredSender::adaptive_add(std::uint32_t flow,
           continue;
         }
         if (victim == aflows_.end() ||
-            i->second.last_ns < victim->second.last_ns) {
+            i->second.density.last_ns < victim->second.density.last_ns) {
           victim = i;
         }
       }
       if (victim == aflows_.end()) {
         for (auto i = aflows_.begin(); i != aflows_.end(); ++i) {
           if (victim == aflows_.end() ||
-              i->second.last_ns < victim->second.last_ns) {
+              i->second.density.last_ns < victim->second.density.last_ns) {
             victim = i;
           }
         }
@@ -323,48 +323,12 @@ void LayeredSender::adaptive_add(std::uint32_t flow,
     it = aflows_.emplace(flow, AdaptiveFlow{}).first;
   }
   AdaptiveFlow& f = it->second;
-  const bool had_last = f.have_last;
-  const std::int64_t gap =
-      had_last ? now_ns - f.last_ns : static_cast<std::int64_t>(1'000'000'000);
-  f.have_last = true;
-  f.last_ns = now_ns;
-
   const double q = static_cast<double>(ctl_.target_ppm()) / 1e6;
   const double p = adaptive_loss_est(now_ns);
   const std::int64_t delay = stream_.config().block_delay_ns;
   const std::size_t tag = crypto::kTagLen;
-
-  // 密集确认需要连续 kDenseConfirm 个短间隔包. 两种流区别对待:
-  //  · 从出现起一直发快包的流 (大块流量): 保持原行为, 首个短间隔即按密集走;
-  //  · 已经表现出稀疏节奏的流 (游戏 60Hz): 单次短间隔很常见 (网络排队把两个
-  //    包挤到一起, 或调度补发), 必须先连续 6 个短间隔才确认成密集流. 未确认
-  //    的单次快包仍按关键包直发, 否则会被丢进 stream 队列排在大块流量后面,
-  //    延迟从几毫秒变成几百毫秒.
-  // 确认后在 kDenseHoldNs 的抖动窗内即使偶发一次超过 block_delay 的间隔,
-  // 也仍按密集流走 stream 队列.
-  constexpr int kDenseConfirm = 6;
-  constexpr std::int64_t kDenseHoldNs = 100'000'000;
-  bool dense_flow = false;
-  if (had_last && delay > 0) {
-    if (gap < delay) {
-      if (!f.dense_confirmed) {
-        if (++f.dense_run >= kDenseConfirm) {
-          f.dense_confirmed = true;
-          f.dense_until_ns = now_ns + kDenseHoldNs;
-        }
-      } else if (now_ns + kDenseHoldNs > f.dense_until_ns) {
-        f.dense_until_ns = now_ns + kDenseHoldNs;
-      }
-      dense_flow = f.dense_confirmed || !f.sparse_seen;
-    } else if (f.dense_confirmed && now_ns <= f.dense_until_ns) {
-      // 抖动窗内: 保持密集身份, 但不刷新截止时间.
-      dense_flow = true;
-    } else {
-      f.dense_confirmed = false;
-      f.dense_run = 0;
-      f.sparse_seen = true;
-    }
-  }
+  const bool had_last = f.density.have_last;
+  const bool dense_flow = f.density.observe(now_ns, delay);
   const auto flush_pending = [&]() {
     if (!f.pending.empty()) {
       adaptive_flush_flow(f, now_ns);

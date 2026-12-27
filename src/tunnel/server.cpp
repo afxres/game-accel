@@ -64,6 +64,7 @@
 #include "wire/fec_negotiation.h"
 #include "wire/feedback.h"
 #include "wire/link_budget.h"
+#include "wire/record_pacer.h"
 
 namespace ga::tunnel {
 
@@ -173,6 +174,7 @@ class ServerSession {
   ga::net::RekeyProbeGate rekey_probe_gate;
   std::unique_ptr<ga::wire::LayeredSender> tx;
   std::unique_ptr<ga::wire::BlockReceiver> rx;
+  std::unique_ptr<ga::wire::RecordPacer> record_pacer;
   ga::wire::FecParams fec_session;
   bool fec_known = false;
   bool tcp_session = false;
@@ -533,6 +535,9 @@ void ServerSession::wait_for_events(std::int64_t& tns) {
     if (rx != nullptr) {
       wait_until = earlier(wait_until, rx->next_deadline_ns(tns));
     }
+    if (record_pacer != nullptr) {
+      wait_until = earlier(wait_until, record_pacer->next_deadline_ns(tns));
+    }
     if (tcp_mgr != nullptr && tcp_session) {
       wait_until = earlier(wait_until, tcp_mgr->next_deadline_ns(tns));
     }
@@ -613,7 +618,11 @@ void ServerSession::relay_down(std::int64_t tns) {
             ++relay->truncated;
             continue;
           }
-          cable->send(sealed, last_from, &err);
+          if (record_pacer != nullptr) {
+            record_pacer->submit(std::move(sealed), fid, tns);
+          } else {
+            cable->send(sealed, last_from, &err);
+          }
           ++relay->down;
           ++fp->down;
           local_udp_tx_bytes += body.size();
@@ -644,6 +653,19 @@ void ServerSession::poll_tx(std::int64_t tns, bool fb_due) {
     if (fb_due && rx != nullptr && have_from) {
       send_feedback(*cable, last_from, session, rx.get(), tns, &fb_scratch,
                     &err);
+    }
+  }
+  if (record_pacer != nullptr) {
+    shards.clear();
+    record_pacer->poll(tns, &shards);
+    if (!shards.empty()) {
+      if (have_from) {
+        send_shards(*cable, last_from, shards, &sim, &err);
+      } else {
+        std::printf("[%s] record: %zu frames dropped (peer address unknown)\n",
+                    tag.c_str(), shards.size());
+        std::fflush(stdout);
+      }
     }
   }
 }
@@ -833,8 +855,11 @@ void ServerSession::print_panels(std::int64_t tns) {
         tcp_mgr->current_window_bytes());
   }
   if (link_budget != nullptr && link_budget->configured() &&
-      (tx != nullptr || (tcp_mgr != nullptr && tcp_session))) {
-    print_link_panel(tag.c_str(), *link_budget, tns);
+      (tx != nullptr || record_pacer != nullptr ||
+       (tcp_mgr != nullptr && tcp_session))) {
+    print_link_panel(
+        tag.c_str(), *link_budget, tns,
+        record_pacer != nullptr ? &record_pacer->stats() : nullptr);
   }
 }
 
@@ -932,6 +957,9 @@ void ServerSession::on_handshake(std::span<const std::uint8_t> dg,
         }
         tcp_mgr->link_up(tns);
       }
+      if (fec_known) {
+        relay_cls = fec_session.cls;
+      }
       if (fec_known && fec_session.enabled) {
         const ga::wire::BlockConfig stream_cfg =
             make_tunnel_block_config(fec_session);
@@ -944,7 +972,15 @@ void ServerSession::on_handshake(std::span<const std::uint8_t> dg,
         ping_period_ns = 100'000'000;
         next_ping_ns = tns;
         rx = std::make_unique<ga::wire::BlockReceiver>(session, stream_cfg);
-        relay_cls = fec_session.cls;
+      } else if (relay != nullptr) {
+        // 直通中继: 记录层数据帧也走发送整形/共享预算, 线缆格式不变.
+        record_pacer = std::make_unique<ga::wire::RecordPacer>();
+        record_pacer->configure(ga::wire::PaceConfig{}, tns, link_budget,
+                                relay_cls);
+        if (ping_period_ns > 100'000'000) {
+          ping_period_ns = 100'000'000;
+          next_ping_ns = tns;
+        }
       }
       last_from = from;
       have_from = true;
@@ -1127,6 +1163,9 @@ bool ServerSession::on_record(const ga::crypto::OuterHeader& oh,
       rtt_mdev.add(tns, ping_rtt_ns);
       if (tx != nullptr) {
         tx->on_rtt_sample(ping_rtt_ns, tns);
+      }
+      if (record_pacer != nullptr) {
+        record_pacer->on_rtt_sample(ping_rtt_ns, tns);
       }
       if (tcp_mgr != nullptr && tcp_session) {
         tcp_mgr->on_rtt_sample(ping_rtt_ns, tns);

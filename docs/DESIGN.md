@@ -110,6 +110,8 @@ src/wire/critical_parity.cpp 关键类自适应副本控制环 (m 升档/退回�
 src/wire/layered_sender.cpp  分层发送器 (关键流副本 / 连续流块编码, 共用一条块号序列)
 src/wire/feedback.*          接收侧观测回传 (44 字节累计计数器, 含分类交付数), 发送侧据差值定倍率
 src/wire/send_pacer.*        发送侧整形: 有界优先级队列 + stream 令牌桶 (critical 直发) + RTT 退让
+src/wire/record_pacer.*      直通模式中继 UDP 整形: 记录层帧走同一份 SendPacer/LinkBudget
+src/wire/flow_density.h      稀疏/密集流节奏判定 (LayeredSender 与 RecordPacer 共用)
 src/wire/link_budget.*       路径共享预算: 探测速率, UDP/TCP 分配与丢包折扣, `[link]` 快照同源
 src/wire/rate_probe.*        速率探测环: 积压且 RTT 干净才抬速, 越线暂停/退让/冷却
 src/wire/fec_negotiation.*   会话选项: 客户端的 FEC 请求 / 服务端的校验与夹住 / 定长编解码
@@ -312,13 +314,20 @@ k=6/m=3 仍剩约 9.8% 失块, 这种链路加 m 无益, 正确动作是副本�
 排在前面的 stream 字节会让 critical 既晚到又在队尾被 tail drop. 压测里 bulk 流量把
 1 Mbit/s 瓶颈灌满后, critical 的 p95 到 100ms 以上, 开局还会整段丢包. 所以在
 `LayeredSender` 与线缆之间加了 `SendPacer` (有界优先级队列 + stream 令牌桶 + RTT 退让),
-核心是**牺牲一部分 stream 吞吐与整体带宽利用率, 换 critical 的低延迟和可用性**:
+核心是**牺牲一部分 stream 吞吐与整体带宽利用率, 换 critical 的低延迟和可用性**.
+直通模式 (不开 `--fec`) 没有块层, 但中继 UDP 仍经 `RecordPacer` 把封好的记录层帧交给同一个
+`SendPacer` 和 `LinkBudget`: 线缆上仍是一个应用包 = 一个记录帧 = 一个 datagram, 分类复用
+同一份 `FlowDensity` (稀疏游戏流 critical 直发, 密集 UDP 流进 stream 桶受当前 UDP 份额限制:
+单边 0.70R, 与活跃 TCP 平分时 0.45R), 否则直通 UDP 会绕过 `probe R`, 在 `--tcp`
+并存时超卖带宽, 面板上的预算也成了没人消费的假数.
+纯探测/回显的直通链路没有中继数据, 不建整形器:
 
 - **critical 不排令牌桶, stream 单独限速**: critical 帧到达即出队, 不受估算速率限制
   (速率估计是给 stream 用的, 若反过来让关键包在退让后低速等令牌, 空载后的首包和
   FEC 副本反而会被自己压住); critical 队列上限 8KB, 溢出丢最旧并计 `drop critical`.
-  stream 桶只按 `rate * 0.70` 补给, 突发上限 `max(1536B, rate * 2ms)`, 至少装得下
-  一个最大片.
+  stream 桶按 `LinkBudget` 给 UDP stream 的当前份额补给: UDP stream 单边活跃时是
+  0.70R, 与活跃 TCP 并存时两边平分, 各 0.45R (独立 `SendPacer` 回退口径仍用
+  `stream_share=0.70`); 突发上限 `max(1536B, rate * 2ms)`, 至少装得下一个最大片.
 - **按块准入, 丢新不挤旧**: stream 帧以 `BlockSender::poll_tagged` 一次吐出的批为单位
   准入 (默认 k=6 的一个块约 6 片); 队列加上这批超过 stream 预算就整批丢掉并计
   `drop stream`, 不从队头挤掉几片 — FEC 块缺一片就整块作废, 收半批只是让那几片白占
@@ -328,6 +337,7 @@ k=6/m=3 仍剩约 9.8% 失块, 这种链路加 m 无益, 正确动作是副本�
   节奏的流 (60Hz 游戏) 遇到单个短间隔 (网络排队把两个包挤到一起) 仍按关键包直发,
   必须连续 6 个短间隔才确认成密集流; 从出现起就发快包的新流保持原行为, 首个短间隔
   即按密集走. 确认后在 100ms 抖动窗内偶发一次超过 `block_delay` 的间隔仍是 stream.
+  这套判定在 `FlowDensity`, 块模式的 `LayeredSender` 与直通模式的 `RecordPacer` 共用.
 - **起始保守, 有 stream 积压且 RTT 干净才抬速**: 线上 client/server 的 `SendPacer` 都接共享
   `LinkBudget`, 生效的是 `LinkBudget::default_config()`: 起始 4 Mbps, 下限 256 kbps, 上限
   200 Mbps (可用 `--probe-max-kbps` 封顶). 每个 100ms tick 乘 1.25 再加 100 kbps, 但必须同时
@@ -572,24 +582,29 @@ fd, 表满准入前也会先清扫; 仍没有候选就拒绝新流. OPEN 失败�
 **跟 UDP 共享资源但不互相挤占**: 流帧不经 FEC/块层, 但和 UDP 共用同一条线缆与会话.
 速率估计与发送预算收在 `wire/link_budget.*` 的 `LinkBudget`: 一条路径只有一份探测速率,
 客户端是进程级单例, 服务端每个 worker 一份, 按对端 IP 在重连时保留估计 (换对端或空闲
-超过 10 分钟才重置); UDP stream 的 `SendPacer` 与 TCP 流表都从它取预算. 探测由
+超过 10 分钟才重置); UDP stream 的 `SendPacer` (块模式与直通中继都走同一个) 与 TCP 流表都从它取预算. 探测由
 `wire/rate_probe.*` 的 `RateProbe` 驱动, RTT 样本来自 10Hz 的 PING/PONG: 4 Mbps 起,
 地板 256 kbps, 探测上限默认 200 Mbps, 由 `--probe-max-kbps` 配置 (0 为不设上限); 有积压且 RTT 新鲜/干净时每 100ms 抬速 (x1.25 +
 100 kbps), 单次 RTT 越线先暂停新发 80ms 并轻削 10%, 连续两次或单个超过
 `peak + 3 * (thr - peak)` 严重线乘性退让 0.65 并保持 1s, 冷却 300ms 后才再探;
 阈值用 60s 窗口 P95 高包络加 20ms 固定余量与帧串行化项, 两次退让最小间隔 250ms;
 连续 1.5s 没有任何 RTT 样本才按失联退让一次, 短空窗只冻结抬速. 探测速率
-的 90% 是发送总预算, UDP stream 最多占 70% R, TCP 预算为 `max(64 kbps, 0.90R - 最近
-UDP stream 实际用量)` 再按丢包样本温和折扣 (>=3% / >=8% / >=15% 分别 x0.90 / 0.75 /
-0.50), 不再把速率按档位打到地板. 显式 `--tcp-rate-kbps N` 是 TCP 的硬上限,
+的 90% 是发送可用总预算. 预算按**活跃消费方**分配: 只有 TCP 活跃时用满 0.90R; 只有
+UDP stream 活跃时沿用 0.70R 上限 (再留 20% R 的 critical/队列余量; 实测放到 0.90R 会让
+1 Mbit 瓶颈下 game p95 和丢包越线); 两边都活跃时按 0.90R 平分, 各 0.45R. 空闲流不占份额: TCP 的活跃判定与窗口均分同一口径
+(有未确认段或本地待读数据), 空闲长连接只留最小窗口, 不占速率预算; UDP stream 由 `SendPacer`
+按 stream 队列非空或最近 400ms 内真的发过 stream 帧判定活跃, 空闲 UDP 流没有帧自然不占预算.
+TCP 预算再按丢包样本温和折扣 (>=3% / >=8% / >=15% 分别 x0.90 / 0.75 / 0.50) 并守住
+64 kbps 地板, 不再把速率按档位打到地板. 显式 `--tcp-rate-kbps N` 是 TCP 的硬上限,
 `--probe-max-kbps` 是探测速率本身的封顶 (两端共享的全局预算). 探测与预算状态归自己的
-面板行: 有整形器或 TCP 消费方时每周期打 `[link]` (`rate`/`bo`/`rtt_base`/`thr`/`jit`/
-`udp_cap`/`udp_tx`/`tcp`/`loss`/`paused`/`cong`), 快照由 `LinkBudget::stats()` 统一产出,
+面板行: 有整形器 (FEC 或直通中继) 或 TCP 消费方时每周期打 `[link]` (`rate`/`bo`/`rtt_base`/`thr`/`jit`/
+`udp_cap`/`udp_tx`/`tcp`/`loss`/`paused`/`cong`, 直通中继行尾另有 `drop` stream/critical), 快照由 `LinkBudget::stats()` 统一产出,
 不在 `CABLE` 行里混入估计值, 也不让 `[tcp]`/`[FEC]` 两处各自猜一份.
 
 **窗口, RTT 与重传**: TCP 每流窗口 = TCP 预算速率 x 2 x (srtt + min(4*rttvar, srtt)),
 夹在 `[16 KiB, 4 MiB]`, 会话内总窗口 `max_total_window_bytes` (8 MiB) 只在有未确认段或
-本地还有待读数据的流之间均分, 空闲长连接只保留 16 KiB; 接收端按
+本地还有待读数据的流之间均分, 空闲长连接只保留 16 KiB (同一活跃口径也决定 TCP 是否
+参与与 UDP stream 的速率预算平分); 接收端按
 4 MiB 验收乱序段. srtt/rttvar 与 RTO 取 **ACK 实测的数据面 RTT** (从首次发出到被累计
 ACK/SACK 覆盖的时间, 重传过的段按 Karn 跳过), 不拿 PING/PONG 的低延迟样本代替 — 后者
 可能绕开数据队列, 会把窗口和 RTO 都算小. RTO = 2 x (srtt + min(4*rttvar, srtt)), 夹在

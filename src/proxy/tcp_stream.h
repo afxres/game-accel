@@ -42,7 +42,8 @@ class TcpStreamManager {
     // 动态发送窗口: 按 TCP 预算速率 * 数据面 RTT * window_rtt_factor 计算,
     // 夹在 [min_window_bytes, max_window_bytes], 会话内所有流合计不超过
     // max_total_window_bytes. 总窗口只在有未确认段或待读数据的流之间均分,
-    // 空闲长连接只保留 min_window_bytes, 不摊薄活跃流.
+    // 空闲长连接只保留 min_window_bytes, 不摊薄活跃流; 同一活跃判定也会
+    // 通知 LinkBudget, 空闲 TCP 不占与 UDP stream 平分的速率预算.
     std::size_t min_window_bytes = 16 * 1024;
     std::size_t max_window_bytes = tcp::kMaxWindow;
     std::size_t max_total_window_bytes = 8 * 1024 * 1024;

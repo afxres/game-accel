@@ -55,6 +55,7 @@
 | 业务闲时重连 soak | `sudo scripts/soak-reconnect.sh build/ga` | 30 轮闲时↔建链后 fd/RSS 不增长; 等待状态空载 10s 的 CPU 增量为 0 jiffies; 空闲后 50 发 burst 全回 | 是 |
 | 业务闲时重连并发压测 | `sudo scripts/stress-reconnect.sh build/ga` | 6 客户端各 10 轮"活动几发 → 静默 → 按需重连"风暴: 180/180 发都有回包; 服务端不退出, 无致命/环境错误, 无跨客户端 slot 抢占; fd 不增长 | 是 |
 | 发送侧整形, critical 优先级, 拥塞退让 (`wire/send_pacer`, `wire/block_link`) | `sudo scripts/regress-pacing.sh build/ga` | 1 Mbit/s 瓶颈下 bulk 持续灌流: game (60Hz) 回程 ≥95%, p95 ≤100ms; stream 批次被限速丢弃且估算速率受控, 进程存活 | 是 |
+| 直通模式中继 UDP 整形 (`wire/record_pacer.*`, `wire/flow_density.h`, `wire/link_budget.*`) | `ctest --test-dir build -R unit` + `bash scripts/regress-fullcone.sh build/ga` | 稀疏流 critical 直发, 密集流进 stream 桶; UDP stream 单边 0.70R, 与活跃 TCP 平分 0.90R (各 0.45R), 空闲 TCP 流不占速率份额; 直通中继仍打印 `[link]` 且 full-cone 流表/端点语义不变 | 否 |
 | 整形器空载处理, 低流量延迟 (`wire/send_pacer` 的 RTT 基线/退让, PING 周期) | `sudo scripts/regress-lowflow-latency.sh build/ga` | 空载 8s 后起 60Hz game: 干净链路 p95 ≤2xdelay+8ms, 5% 丢包链路 ≤2xdelay+12ms, 首秒不劣化; 干净链路叠加 260pps 轻 stream 时 game 仍达标; 全程 bko=0, 估算速率不低于下限, q 不积压且无丢弃 | 是 |
 
 rtt 只卡上限不够: 用错时间戳也可能报出**低于物理可能**的往返, 所以上下界都要卡.

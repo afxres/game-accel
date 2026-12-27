@@ -12,13 +12,41 @@ namespace {
 constexpr std::int64_t kMs = 1'000'000;
 }
 
-TEST_CASE("LinkBudget: 默认从 4 Mbps 起步, 预算按 90% 与 UDP 70% 分配") {
+TEST_CASE("LinkBudget: 默认从 4 Mbps 起步, 活跃 UDP/TCP 平分 90% 预算") {
   LinkBudget b;
   b.configure(LinkBudget::default_config(), 0);
   CHECK(b.rate_bps() == doctest::Approx(4'000'000.0));
-  CHECK(b.udp_stream_bps() == doctest::Approx(4'000'000.0 * 0.70));
-  // UDP 空闲时 TCP 可用 0.90R.
+  // 只有 UDP stream 活跃时保留单边 0.70R 上限 (给 critical 留余量);
+  // 只有 TCP 活跃时 TCP 用 0.90R.
+  CHECK_FALSE(b.udp_stream_active());
+  CHECK_FALSE(b.tcp_active());
+  CHECK(b.udp_stream_bps() == doctest::Approx(2'800'000.0));
   CHECK(b.tcp_budget_bps() == doctest::Approx(3'600'000.0));
+
+  // TCP 活跃时 UDP 让到与 TCP 平分的 0.45R; 反过来 UDP stream 活跃时
+  // TCP 也只留一半.
+  b.set_tcp_active(true);
+  CHECK(b.udp_stream_bps() == doctest::Approx(1'800'000.0));
+  CHECK(b.tcp_budget_bps() == doctest::Approx(3'600'000.0));
+  b.set_tcp_active(false);
+  b.set_udp_stream_active(true);
+  CHECK(b.udp_stream_bps() == doctest::Approx(2'800'000.0));
+  CHECK(b.tcp_budget_bps() == doctest::Approx(1'800'000.0));
+
+  // 两边都活跃: 各 0.45R.
+  b.set_tcp_active(true);
+  CHECK(b.udp_stream_bps() == doctest::Approx(1'800'000.0));
+  CHECK(b.tcp_budget_bps() == doctest::Approx(1'800'000.0));
+
+  // 非法比例被夹回 0.5, 不会把可用预算超卖.
+  LinkBudgetConfig c = LinkBudget::default_config();
+  c.active_split_share = 0.9;
+  LinkBudget clamped;
+  clamped.configure(c, 0);
+  clamped.set_udp_stream_active(true);
+  clamped.set_tcp_active(true);
+  CHECK(clamped.udp_stream_bps() == doctest::Approx(1'800'000.0));
+  CHECK(clamped.tcp_budget_bps() == doctest::Approx(1'800'000.0));
   CHECK(b.next_deadline_ns() == 0);
 }
 
@@ -74,28 +102,34 @@ TEST_CASE("LinkBudget: 同路径重连保留速率, 换对端重置") {
   CHECK(b.rate_bps() == doctest::Approx(4'000'000.0));
 }
 
-TEST_CASE("LinkBudget: UDP 实际用量扣减 TCP 预算, 丢包只做温和折扣") {
+TEST_CASE("LinkBudget: UDP 用量只做 EWMA 统计, TCP 预算按活跃平分与丢包折扣") {
   LinkBudget b;
   b.configure(LinkBudget::default_config(), 0);
-  // 每 100ms 25KB -> 2 Mbps 的 EWMA 接近 2 Mbps; TCP = 0.9*4M - UDP.
+  // 每 100ms 25KB -> 2 Mbps 的接收端用量 EWMA 接近 2 Mbps (面板 udp_tx).
   for (int i = 0; i < 40; ++i) {
     b.note_udp_stream_tx(25'000, i * 100 * kMs);
     b.tick((i + 1) * 100 * kMs);
   }
   CHECK(b.udp_recent_bps() > 1'500'000.0);
   CHECK(b.udp_recent_bps() < 2'500'000.0);
-  const double base = 4'000'000.0 * 0.90;
-  CHECK(b.tcp_budget_bps() <= base - 1'500'000.0 + 1.0);
-  CHECK(b.tcp_budget_bps() >= base - 2'500'000.0 - 1.0);
+  // 只记字节不自动算活跃; 活跃由 SendPacer 按队列/发送维护.
+  CHECK_FALSE(b.udp_stream_active());
+  CHECK(b.tcp_budget_bps() == doctest::Approx(3'600'000.0));
+  b.set_udp_stream_active(true);
+  const double half = 4'000'000.0 * 0.90 * 0.5;
+  CHECK(b.tcp_budget_bps() == doctest::Approx(half));
 
   // 10% 丢包: 0.75 折扣, 不是打到 128 kbps 地板.
-  const double clean = b.tcp_budget_bps();
   b.set_loss(0.10);
   CHECK(b.loss_scale() == doctest::Approx(0.75));
-  CHECK(b.tcp_budget_bps() == doctest::Approx(clean * 0.75));
+  CHECK(b.tcp_budget_bps() == doctest::Approx(half * 0.75));
+  // UDP 闲置后 TCP 恢复整份 0.90R * 折扣.
+  b.set_udp_stream_active(false);
+  CHECK(b.tcp_budget_bps() == doctest::Approx(3'600'000.0 * 0.75));
+  b.set_udp_stream_active(true);
   b.set_loss(0.20);
   CHECK(b.loss_scale() == doctest::Approx(0.50));
-  CHECK(b.tcp_budget_bps() == doctest::Approx(clean * 0.50));
+  CHECK(b.tcp_budget_bps() == doctest::Approx(half * 0.50));
   CHECK(b.tcp_budget_bps() > 64'000.0);
 }
 
@@ -142,6 +176,13 @@ TEST_CASE("LinkBudget: stats snapshot reports shares, threshold and remaining pa
   CHECK(s.udp_cap_bps == doctest::Approx(2'800'000.0));
   CHECK(s.udp_recent_bps == doctest::Approx(0.0));
   CHECK(s.tcp_budget_bps == doctest::Approx(3'600'000.0));
+  b.set_tcp_active(true);
+  b.set_udp_stream_active(true);
+  s = b.stats(0);
+  CHECK(s.udp_cap_bps == doctest::Approx(1'800'000.0));
+  CHECK(s.tcp_budget_bps == doctest::Approx(1'800'000.0));
+  b.set_tcp_active(false);
+  b.set_udp_stream_active(false);
   CHECK(s.loss == doctest::Approx(-1.0));
   CHECK(s.loss_scale == doctest::Approx(1.0));
   CHECK(s.rtt_long_sigma_ms == doctest::Approx(-1.0));

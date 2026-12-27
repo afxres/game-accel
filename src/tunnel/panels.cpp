@@ -203,10 +203,10 @@ void print_cable_panel(const char* who, const ga::net::Cable& cable,
 
 // 共享预算自己的面板: `g` 只在 `[tcp]` 出现, `pace` 只在 `[FEC]` 出现, 且
 // 两者命名与单位不同, "这条路径探测到多少, 分给谁"没有一个统一的家. 这行只
-// 在确实有消费方 (开了 FEC 整形或 --tcp) 时打印, 避免直通模式每拍输出一条
-// 永远停在初始值的 4 Mbps.
+// 在确实有消费方 (FEC/直通中继整形或 --tcp) 时打印, 避免纯探测/回显的直通
+// 模式每拍输出一条永远停在初始值的 4 Mbps.
 void print_link_panel(const char* who, const ga::wire::LinkBudget& budget,
-                      std::int64_t now_ns) {
+                      std::int64_t now_ns, const ga::wire::PaceStats* pace) {
   const ga::wire::LinkBudgetStats s = budget.stats(now_ns);
   char rtt_base[32] = "-";
   char thr[32] = "-";
@@ -230,12 +230,19 @@ void print_link_panel(const char* who, const ga::wire::LinkBudget& budget,
   ga::fmt::bitrate(s.udp_cap_bps / 1e6, udp_cap_buf, sizeof(udp_cap_buf));
   ga::fmt::bitrate(s.udp_recent_bps / 1e6, udp_tx_buf, sizeof(udp_tx_buf));
   ga::fmt::bitrate(s.tcp_budget_bps / 1e6, tcp_buf, sizeof(tcp_buf));
+  char drop_buf[64] = "";
+  if (pace != nullptr) {
+    std::snprintf(drop_buf, sizeof(drop_buf), "  drop %llu/%llu",
+                  static_cast<unsigned long long>(pace->dropped_stream),
+                  static_cast<unsigned long long>(pace->dropped_critical));
+  }
   std::printf(
       "[%s][link] rate %s  bo %llu  rtt_base %s  thr %s  jit %s  "
-      "udp_cap %s  udp_tx %s  tcp %s  loss %s  paused %lldms  cong %lldms\n",
+      "udp_cap %s  udp_tx %s  tcp %s  loss %s  paused %lldms  cong %lldms%s\n",
       who, rate_buf, static_cast<unsigned long long>(s.backed_off), rtt_base,
       thr, jit, udp_cap_buf, udp_tx_buf, tcp_buf, loss,
-      static_cast<long long>(paused_ms), static_cast<long long>(cong_ms));
+      static_cast<long long>(paused_ms), static_cast<long long>(cong_ms),
+      drop_buf);
   std::fflush(stdout);
 }
 

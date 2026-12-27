@@ -364,9 +364,12 @@ TEST_CASE("TcpStreamManager: 空闲长连接不摊薄活跃流窗口") {
       REQUIRE(::recv(peers[i], rep, sizeof(rep), 0) ==
               static_cast<ssize_t>(sizeof(rep)));
     }
-    // 3 条空闲流不占份额: 上限全给唯一活跃流.
+    // 3 条空闲流不占份额: 上限全给唯一活跃流; 共享预算也不该给空闲 TCP
+    // 预留一半, UDP stream 仍可用满 0.90R.
     mgr.poll(100 * kMs);
     CHECK(mgr.current_window_bytes() == 512 * 1024);
+    CHECK_FALSE(budget->tcp_active());
+    CHECK(budget->udp_stream_bps() == doctest::Approx(4'000'000.0 * 0.70));
 
     const std::vector<std::uint8_t> data(100, 0x44);
     REQUIRE(::send(peers[3], data.data(), data.size(), 0) ==
@@ -374,6 +377,9 @@ TEST_CASE("TcpStreamManager: 空闲长连接不摊薄活跃流窗口") {
     mgr.poll(200 * kMs);
     CHECK(mgr.current_window_bytes() == 512 * 1024);
     CHECK(mgr.stats().tx_data_bytes == data.size());
+    // 有未确认/待读数据的流才算活跃 TCP: UDP 上限变为两家平分 0.45R.
+    CHECK(budget->tcp_active());
+    CHECK(budget->udp_stream_bps() == doctest::Approx(4'000'000.0 * 0.45));
 
     // 第 2 条流也有积压后, 两条活跃流平分总窗口.
     const std::vector<std::uint8_t> more(100, 0x55);

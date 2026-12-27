@@ -65,6 +65,7 @@
 #include "wire/fec_negotiation.h"
 #include "wire/feedback.h"
 #include "wire/link_budget.h"
+#include "wire/record_pacer.h"
 
 namespace ga::tunnel {
 
@@ -222,6 +223,7 @@ class TunnelClient {
   std::int64_t rekey_grace_until = 0;
   std::unique_ptr<ga::wire::LayeredSender> tx;
   std::unique_ptr<ga::wire::BlockReceiver> rx;
+  std::unique_ptr<ga::wire::RecordPacer> record_pacer;
   std::array<double, 4096> sent_at{};
   std::array<double, 4096> rtt_ms{};
   std::array<bool, 4096> echoed{};
@@ -562,6 +564,7 @@ void TunnelClient::init_session_state() {
   rekey_grace_until = 0;
   tx.reset();
   rx.reset();
+  record_pacer.reset();
   sent_at.fill(0.0);
   rtt_ms.fill(0.0);
   echoed.fill(false);
@@ -722,10 +725,16 @@ TunnelClient::UpStatus TunnelClient::forward_up(
   if (!session->seal(payload, &sealed)) {
     return UpStatus::kTooBig;
   }
-  if (sim.drop()) {
-    return UpStatus::kNotReady;
+  if (record_pacer == nullptr) {
+    if (sim.drop()) {
+      return UpStatus::kNotReady;
+    }
+    cable->send(sealed, dst, &err);
+    return UpStatus::kSent;
   }
-  cable->send(sealed, dst, &err);
+  // 直通模式也把已经封好的记录帧交给同一份发送整形: 线缆上仍然是一包一帧,
+  // 但密集流和 `probe R`/TCP 共享预算, 不再绕过 LinkBudget.
+  record_pacer->submit(std::move(sealed), flow_hint, tns_now);
   return UpStatus::kSent;
 }
 
@@ -960,6 +969,9 @@ void TunnelClient::wait_for_events(double now, std::int64_t& tns,
     }
     if (rx != nullptr) {
       wait_until = earlier(wait_until, rx->next_deadline_ns(tns));
+    }
+    if (record_pacer != nullptr) {
+      wait_until = earlier(wait_until, record_pacer->next_deadline_ns(tns));
     }
     if (tcp_mgr != nullptr) {
       wait_until = earlier(wait_until, tcp_mgr->next_deadline_ns(tns));
@@ -1222,6 +1234,13 @@ void TunnelClient::poll_tx(std::int64_t tns, bool fb_due) {
       send_feedback(*cable, dst, session, rx.get(), tns, &fb_scratch, &err);
     }
   }
+  if (record_pacer != nullptr) {
+    shards.clear();
+    record_pacer->poll(tns, &shards);
+    if (!shards.empty()) {
+      send_shards(*cable, dst, shards, &sim, &err);
+    }
+  }
 }
 
 void TunnelClient::poll_tcp_and_budget(std::int64_t tns) {
@@ -1426,8 +1445,10 @@ void TunnelClient::print_panels(std::int64_t tns) {
     std::fflush(stdout);
   }
   if (link_budget != nullptr && link_budget->configured() &&
-      (tx != nullptr || tcp_mgr != nullptr)) {
-    print_link_panel("client", *link_budget, tns);
+      (tx != nullptr || record_pacer != nullptr || tcp_mgr != nullptr)) {
+    print_link_panel(
+        "client", *link_budget, tns,
+        record_pacer != nullptr ? &record_pacer->stats() : nullptr);
   }
 }
 
@@ -1620,6 +1641,15 @@ bool TunnelClient::on_handshake_packet(std::span<const std::uint8_t> dg,
       tx->enable_pacing(ga::wire::PaceConfig{}, tns, link_budget);
       ping_period_ns = 100'000'000;
       rx = std::make_unique<ga::wire::BlockReceiver>(session, stream_cfg);
+    } else if (local_ingress) {
+      // 直通: 只有记录层帧, 但中继 UDP 仍经同一套发送整形/共享预算.
+      record_pacer = std::make_unique<ga::wire::RecordPacer>();
+      record_pacer->configure(ga::wire::PaceConfig{}, tns, link_budget,
+                              relay_cls);
+      if (ping_period_ns > 100'000'000) {
+        ping_period_ns = 100'000'000;
+        next_ping_ns = tns;
+      }
     }
     next_send = steady_ms();
     deadline = steady_ms() + static_cast<double>(args.timeout_ms);
@@ -1771,6 +1801,9 @@ void TunnelClient::on_record(const ga::crypto::OuterHeader& oh,
       if (tx != nullptr) {
         tx->on_rtt_sample(rtt_ns, tns);
       }
+      if (record_pacer != nullptr) {
+        record_pacer->on_rtt_sample(rtt_ns, tns);
+      }
       if (tcp_mgr != nullptr) {
         tcp_mgr->on_rtt_sample(rtt_ns, tns);
       }
@@ -1821,6 +1854,13 @@ void TunnelClient::cleanup_and_report() {
     }
     print_block_panel("client", static_cast<double>(tns - t0_ns) / 1e9,
                       tx.get(), rx.get(), sim, tns);
+  }
+  if (record_pacer != nullptr) {
+    shards.clear();
+    record_pacer->flush(&shards);
+    if (!shards.empty()) {
+      send_shards(*cable, dst, shards, &sim, &err);
+    }
   }
 
   char rtt_buf[32];

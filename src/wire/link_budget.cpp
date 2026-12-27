@@ -32,6 +32,9 @@ LinkBudgetConfig LinkBudget::default_config() {
   c.probe.rtt_stale_ns = 400'000'000;
   // 本对象不喂 delivered_bps 样本, 关闭交付比拥塞判据.
   c.probe.loss_congest_feedback = 1'000'000;
+  // 活跃 UDP stream 与活跃 TCP 平分 0.90R.
+  c.udp_stream_share = 0.70;
+  c.active_split_share = 0.50;
   return c;
 }
 
@@ -45,6 +48,9 @@ void LinkBudget::configure(const LinkBudgetConfig& cfg, std::int64_t now_ns) {
   }
   if (cfg_.udp_rate_tau_ns <= 0) {
     cfg_.udp_rate_tau_ns = 200'000'000;
+  }
+  if (!(cfg_.active_split_share > 0.0) || cfg_.active_split_share > 0.5) {
+    cfg_.active_split_share = 0.5;
   }
   configured_ = true;
   peer_key_.clear();
@@ -61,6 +67,8 @@ void LinkBudget::reset_state(std::int64_t now_ns) {
   last_backlog_ns_ = 0;
   udp_tx_pending_bytes_ = 0.0;
   udp_recent_bps_ = 0.0;
+  udp_stream_active_ = false;
+  tcp_active_ = false;
   last_input_rtt_ns_ = -1;
   last_input_now_ns_ = -1;
   last_tick_ns_ = now_ns;
@@ -81,6 +89,8 @@ void LinkBudget::begin_session(const std::string& peer_key,
     last_backlog_ns_ = 0;
     udp_tx_pending_bytes_ = 0.0;
     udp_recent_bps_ = 0.0;
+    udp_stream_active_ = false;
+    tcp_active_ = false;
     last_input_rtt_ns_ = -1;
     last_input_now_ns_ = -1;
     last_tick_ns_ = now_ns;
@@ -184,7 +194,16 @@ double LinkBudget::rate_bps() const {
 }
 
 double LinkBudget::udp_stream_bps() const {
-  return rate_bps() * cfg_.udp_stream_share;
+  if (!configured_) {
+    return 0.0;
+  }
+  const double alone = rate_bps() * cfg_.udp_stream_share;
+  if (!tcp_active_) {
+    return alone;
+  }
+  const double shared =
+      rate_bps() * cfg_.usable_share * cfg_.active_split_share;
+  return std::min(alone, shared);
 }
 
 double LinkBudget::udp_recent_bps() const { return udp_recent_bps_; }
@@ -225,8 +244,8 @@ double LinkBudget::tcp_budget_bps() const {
     return 0.0;
   }
   const double usable = rate_bps() * cfg_.usable_share;
-  const double udp = std::min(usable, udp_recent_bps_);
-  const double raw = std::max(0.0, usable - udp);
+  const double raw =
+      usable * (udp_stream_active_ ? cfg_.active_split_share : 1.0);
   return std::max(cfg_.tcp_min_bps, raw * loss_scale());
 }
 
