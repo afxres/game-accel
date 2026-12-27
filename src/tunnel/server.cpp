@@ -449,11 +449,22 @@ bool ServerSession::feed_rekey(std::span<const std::uint8_t> in,
 }
 
 void ServerSession::expire_rekey(std::int64_t tns) {
+  // FINISH 已处理并 reset 了 rekey_hs, 但 staged 还在等对端第一帧新代数据:
+  // 同样受 10s 窗口约束, 到期作废并保留旧代.
+  if (rekey_hs == nullptr) {
+    if (sessions.has_staged() && tns >= rekey_expire_ns) {
+      sessions.drop_staged();
+      ++rekey_failed;
+      std::printf("[%s] rekey handshake expired, keeping old generation\n",
+                  tag.c_str());
+      std::fflush(stdout);
+    }
+    return;
+  }
   // rekey 响应方的收尾. 空闲态说明上一个解不开的包根本不是 INIT (或是对
   // 端重发了一个已经完成的 FINISH), 没必要为一个垃圾包保留一份临时密钥.
-  if (rekey_hs != nullptr &&
-      (rekey_hs->state() == ga::crypto::Handshake::State::kIdle ||
-       tns >= rekey_expire_ns)) {
+  if (rekey_hs->state() == ga::crypto::Handshake::State::kIdle ||
+      tns >= rekey_expire_ns) {
     if (rekey_hs->state() != ga::crypto::Handshake::State::kIdle) {
       // 握手窗口到点仍未收到对端第一帧新一代数据: 新代作废, 旧代不动.
       if (sessions.has_staged()) {
@@ -554,8 +565,9 @@ void ServerSession::wait_for_events(std::int64_t& tns) {
                       (static_cast<std::int64_t>(args.business_idle_ms) + 1) *
                           1'000'000);
     }
-    // rekey 握手过期 (INIT 已处理, 但对端再没动静) 也让主循环醒一次.
-    if (rekey_hs != nullptr) {
+    // rekey 握手/staged 过期 (INIT 已处理, 但对端再没动静或没发新代数据)
+    // 也让主循环醒一次.
+    if (rekey_hs != nullptr || sessions.has_staged()) {
       wait_until = earlier(wait_until, rekey_expire_ns);
     }
     wait_events(&poll_fds, wait_until, tns);
@@ -858,9 +870,9 @@ void ServerSession::print_panels(std::int64_t tns) {
   if (link_budget != nullptr && link_budget->configured() &&
       (tx != nullptr || record_pacer != nullptr ||
        (tcp_mgr != nullptr && tcp_session))) {
-    print_link_panel(
-        tag.c_str(), *link_budget, tns,
-        record_pacer != nullptr ? &record_pacer->stats() : nullptr);
+    print_link_panel(tag.c_str(), *link_budget, tns,
+                     record_pacer != nullptr ? &record_pacer->stats() : nullptr,
+                     tcp_mgr != nullptr && tcp_session);
   }
 }
 

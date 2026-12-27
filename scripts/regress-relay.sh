@@ -13,9 +13,10 @@
 # "超长 datagram 被静默截断"一节 — its silent form showed up at the far end
 # as an AEAD failure, with `bad 0` and nothing else);
 # 3. neither end reports an authentication failure;
-# 4. two domain-name envelopes (ATYP=3, localhost) round-trip and are counted
-#    back on the client panel (the script does not distinguish cache hit vs
-#    re-resolution).
+# 4. two domain-name envelopes (ATYP=3) are resolved on the exit side and use the
+#    DNS cache: the server runs with HOSTALIASES mapping an alias the client
+#    cannot resolve; after the first echo the alias file is broken, so the second
+#    envelope only succeeds if the exit-side 60s cache is hit.
 #
 # `--fec` is kept on purpose so the block-mode panel (`[FEC]`) is covered too;
 # passthrough mode only prints the `[CABLE]` periodic line.
@@ -72,7 +73,9 @@ while True:
 PY
 TGT_PID=$!
 
-stdbuf -oL "$BIN" tunnel-server --listen "$PORT_SRV" --bind 127.0.0.1 \
+# 只有服务端能解析 gaexitonly (客户端进程没有 HOSTALIASES), 用来证明出口侧解析.
+printf 'gaexitonly localhost\n' >"$TMP/hosts"
+HOSTALIASES="$TMP/hosts" stdbuf -oL "$BIN" tunnel-server --listen "$PORT_SRV" --bind 127.0.0.1 \
   --cable udp --psk-hex "$PSK" --relay --relay-bind 127.0.0.1 \
   --stats-ms 500 --log-ms 500 --idle-ms 20000 >"$SRV_LOG" 2>&1 &
 SRV_PID=$!
@@ -109,12 +112,32 @@ s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 # 所以它们走 k=1 关键类 (最多 4 份); 1600 超长, 必须被 trunc 挡掉.
 for ch, n in (('A', 1400), ('B', 1600), ('C', 1400), ('D', 900)):
     s.sendto(b'\x00\x00\x00' + dst + ch.encode() * n, ('127.0.0.1', relay))
-# 域名信封两条: 第一条触发出口侧解析, 第二条命中缓存; 都应原样回显.
-dom = b'\x03' + bytes([9]) + b'localhost' + struct.pack('!H', tgt)
-for ch in ('E', 'F'):
-    s.sendto(b'\x00\x00\x00' + dom + ch.encode() * 100, ('127.0.0.1', relay))
+# 第一条域名信封 (gaexitonly 只有服务端能解析) 触发出口侧解析并写入缓存.
+name = b'gaexitonly'
+dom = b'\x03' + bytes([len(name)]) + name + struct.pack('!H', tgt)
+s.sendto(b'\x00\x00\x00' + dom + b'E' * 100, ('127.0.0.1', relay))
 PY
-sleep 3
+for _ in $(seq 1 50); do
+  grep -qx 100 "$TGT_LOG" && break
+  sleep 0.1
+done
+if ! grep -qx 100 "$TGT_LOG"; then
+  echo "regress-relay: exit side did not resolve gaexitonly" >&2
+  tail -5 "$SRV_LOG" >&2
+  exit 1
+fi
+
+# 破坏别名映射后再发第二条: 如果重新解析会失败, 只有命中出口侧缓存才能回显.
+printf 'gaexitonly no-such-host.invalid\n' >"$TMP/hosts"
+python3 - "$RELAY_PORT" "$PORT_TGT" <<'PY'
+import socket, struct, sys
+relay, tgt = int(sys.argv[1]), int(sys.argv[2])
+name = b'gaexitonly'
+dom = b'\x03' + bytes([len(name)]) + name + struct.pack('!H', tgt)
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.sendto(b'\x00\x00\x00' + dom + b'F' * 101, ('127.0.0.1', relay))
+PY
+sleep 2.5
 
 # last periodic panel: numbers keep moving, so take the final line.
 PANEL=$(grep -E '^\[socks5\]' "$CLI_LOG" | tail -1)
@@ -162,12 +185,17 @@ grep -qx 1400 "$TGT_LOG" &&
 grep -qx 900 "$TGT_LOG" &&
   ok "target saw the 900-byte payload" ||
   bad "target saw the 900-byte payload" "$(tr '\n' ' ' <"$TGT_LOG")"
-[ "$(grep -cx 100 "$TGT_LOG")" -ge 2 ] &&
-  ok "target saw both domain-envelope payloads (100 bytes each)" ||
+grep -qx 100 "$TGT_LOG" && grep -qx 101 "$TGT_LOG" &&
+  ok "target saw both domain-envelope payloads (exit-side resolve + cache hit)" ||
   bad "target saw both domain-envelope payloads" "$(tr '\n' ' ' <"$TGT_LOG")"
 grep -qx 1490 "$TGT_LOG" &&
   bad "target never saw a truncated 1490-byte payload" ||
   ok "target never saw a truncated 1490-byte payload"
+
+SPANEL=$(grep -E '^\[srv[0-9]+\]\[relay\]' "$SRV_LOG" | tail -1)
+grep -q "unresolved 0" <<<"$SPANEL" &&
+  ok "server reported no unresolved domains" ||
+  bad "server reported no unresolved domains" "${SPANEL:-<none>}"
 
 grep -qiE "key confirmation|auth fail|rx_auth_fail [1-9]" "$SRV_LOG" "$CLI_LOG" &&
   bad "no authentication failures on either end" ||

@@ -43,7 +43,8 @@ struct BlockIdSpace {
 // (接收侧判畸形) 或 IP 分片 (一发就丢一片, 而丢的恰是最想保护的大块).
 // 所以上限钉在数据结构的入口, 不靠调用方自觉.
 // 1448 = IP 20 + TCP 20 + timestamps 12; 片头 11 字节整体进了外层掩码,
-// 线上占用是 kOuterHdrLen + 片体.
+// 线上占用是 kOuterHdrLen + 片体. 中继默认 shard_max=1427 留 1 字节余量,
+// 硬上限 1448 - 20 = 1428 (中继默认值必须不超过硬上限).
 inline constexpr std::size_t kMaxShardBody = 1448 - crypto::kOuterHdrLen;
 
 // 关键包 (k=1) 的副本上限. 3 个校验片 = 4 份, 独立擦除下全丢的概率已经低到

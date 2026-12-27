@@ -263,7 +263,8 @@ CLIENT_LAST=$(grep -E '\[tcp\] streams ' "$TMP/client.log" | tail -1)
 LINK_LAST=$(grep -E '\[link\] rate ' "$TMP/client.log" | tail -1)
 [ -n "$LINK_LAST" ] || fail "missing [link] panel"
 [[ "$LINK_LAST" == "[client][link] rate "* && "$LINK_LAST" == *" udp_cap "* &&
-  "$LINK_LAST" == *" tcp "* ]] || fail "bad [link] panel: $LINK_LAST"
+  "$LINK_LAST" == *" tcp "* && "$LINK_LAST" == *" loss "* ]] ||
+  fail "bad [link] panel (TCP should include loss): $LINK_LAST"
 cat "$TMP/probe.log"
 
 # 第二阶段: 业务闲时断连后按需重连. 换了同一台机器上的同一目标, 但客户端

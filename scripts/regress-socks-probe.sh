@@ -165,10 +165,14 @@ grep -q "wrong return addr 0  bad payload 0" "$RUNDIR/probe.log" &&
 grep -q "RESULT OK" "$RUNDIR/probe.log" &&
   ok "探针判据 RESULT OK" || bad "探针判据 RESULT OK"
 
+# 让静态映射阶段重建的那条 pinned 流先按 TTL 过期, 下面 65 条动态流挤流表时
+# 只保留新建立的一条 pinned 流, 面板断言才是确定的 1/16.
+sleep 2
+
 # ── 流表满: 65 个源, 两端都必须淘汰而不是拒绝 ─────────────────────────────
-NFLOWS=$(
+read -r NFLOWS PINOK < <(
   ip netns exec "$NS_CLI" python3 - "$IP_CLI" "$SOCKS_PORT" "$IP_SRV" \
-    "$ECHO_PORT" "$FLOWS" <<'PY'
+    "$ECHO_PORT" "$FLOWS" "$FWD_PORT" <<'PY'
 import socket
 import struct
 import sys
@@ -178,6 +182,7 @@ proxy_port = int(sys.argv[2])
 target_host = sys.argv[3]
 target_port = int(sys.argv[4])
 n = int(sys.argv[5])
+fwd_port = int(sys.argv[6])
 
 ctl = socket.create_connection((proxy_host, proxy_port), timeout=6)
 ctl.sendall(b"\x05\x01\x00")
@@ -191,6 +196,19 @@ bnd = (socket.inet_ntoa(rep[4:8]), struct.unpack("!H", rep[8:10])[0])
 if bnd[0] == "0.0.0.0":
     bnd = (proxy_host, bnd[1])
 
+pin = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+pin.settimeout(2.0)
+
+
+def ping_pinned(tag):
+    pin.sendto(tag, ("127.0.0.1", fwd_port))
+    data, _ = pin.recvfrom(2048)
+    return data == tag
+
+
+# 先建立一条 pinned 静态映射流; 在 65 条动态流挤流表期间定期续命并最终
+# 验证它没有被 LRU 淘汰 (服务端面板同时应报 pinned 1/16).
+pin_ok = ping_pinned(b"pin-start")
 hdr = b"\x00\x00\x00\x01" + socket.inet_aton(target_host) + \
     struct.pack("!H", target_port)
 ok = 0
@@ -206,7 +224,11 @@ for i in range(n):
             ok += 1
     finally:
         s.close()
-print(ok)
+    if i % 8 == 7:
+        pin_ok = pin_ok and ping_pinned(b"pin-%04d" % i)
+pin_ok = pin_ok and ping_pinned(b"pin-end")
+pin.close()
+print(ok, 1 if pin_ok else 0)
 PY
 )
 if [ "${NFLOWS:-0}" = "$FLOWS" ]; then
@@ -214,6 +236,9 @@ if [ "${NFLOWS:-0}" = "$FLOWS" ]; then
 else
   bad "第 $FLOWS 条流触发淘汰后仍有 $NFLOWS 发回程" "want=$FLOWS"
 fi
+[ "${PINOK:-0}" = "1" ] &&
+  ok "65 条流淘汰期间 pinned 静态映射流持续可通" ||
+  bad "65 条流淘汰期间 pinned 静态映射流持续可通" "pin=$PINOK"
 
 sleep 0.5
 CPANEL=$(grep -E '^\[socks5\]' "$RUNDIR/client.log" | tail -1)
@@ -222,6 +247,9 @@ grep -q "flows 64 " <<<"$CPANEL" &&
   ok "客户端流表稳定在上限 64" || bad "客户端流表稳定在上限 64" "$CPANEL"
 grep -q "flows 64/64" <<<"$SPANEL" &&
   ok "服务端流表稳定在上限 64" || bad "服务端流表稳定在上限 64" "$SPANEL"
+grep -q "pinned 1/16" <<<"$SPANEL" &&
+  ok "服务端流表保留了 pinned 静态映射流" ||
+  bad "服务端流表保留了 pinned 静态映射流" "$SPANEL"
 
 echo "--- socks-probe (tail) ---"
 tail -3 "$RUNDIR/probe.log"

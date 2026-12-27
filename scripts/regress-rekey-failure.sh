@@ -1,15 +1,18 @@
 #!/bin/bash
 #
-# 无缝 rekey 失败路径回归 (无 root 版):
-#   1. 客户端 stage 了新代但确认帧 (PING/FINISH) 被丢, 3s 确认超时后
-#      fallback 计数加一, 保留旧代;
-#   2. 服务端收到了 INIT 并回了 RESP, 但 FINISH 和后续新代帧被丢, 10s 后
-#      握手过期, 丢弃 staged, 保留旧代, 面板 failed 计数加一;
-#   3. 代理恢复转发后, 客户端下一次 rekey 成功提升, 业务 UDP 回环仍通.
+# 无缝 rekey 失败路径回归 (无 root 版), 分两轮覆盖服务端两条过期分支:
+#   1. 第一轮 (after-init): 客户端 stage 了新代但确认帧 (PING/FINISH) 被丢,
+#      3s 确认超时后 fallback 计数加一, 保留旧代; 服务端收到 INIT 并回了 RESP,
+#      但 FINISH 和后续新代帧被丢, 10s 后握手过期, 丢弃 staged, 保留旧代;
+#   2. 第二轮 (after-finish): 代理放行 FINISH 后再丢 client -> server 的新代帧,
+#      服务端已 reset rekey_hs 但 staged 等不到对端第一帧新代数据, 同样应在
+#      10s 后过期并 failed 计数加一;
+#   3. 两轮恢复转发后客户端下一次 rekey 都成功提升, 业务 UDP 回环仍通.
 #
-# 实现方式: 客户端 --peer 指向本地 UDP 代理. 代理正常转发, 在客户端的第 3 个
-# 大握手帧 (初始 INIT/FINISH 之后的第一次 rekey INIT) 之后短暂丢弃全部
-# client -> server 报文, 让两端的失败分支都能被真实触发, 再恢复转发.
+# 实现方式: 客户端 --peer 指向本地 UDP 代理. 代理正常转发, 第一轮在客户端的
+# 第 3 个大握手帧 (初始 INIT/FINISH 之后的第一次 rekey INIT) 后丢弃全部
+# client -> server 报文; 脚本写完 mode 文件后第二轮在 rekey INIT 之后的
+# FINISH 放行后开始丢弃, 让服务端两种 staged 过期分支都被真实触发.
 #
 # bash scripts/regress-rekey-failure.sh [path/to/ga]
 # 端口可覆盖: GA_RKF_SRV / GA_RKF_PROXY / GA_RKF_TGT / GA_RKF_FWD
@@ -38,6 +41,7 @@ FWD_PORT=${GA_RKF_FWD:-15093}
 DROP_S=${GA_RKF_DROP_S:-11.0}
 
 TMP=$(mktemp -d)
+MODE_FILE=$TMP/proxy-mode
 fail=0
 PSK=$(openssl rand -hex 32)
 
@@ -66,34 +70,75 @@ stdbuf -oL "$BIN" tunnel-server --listen "$SRV_PORT" --bind 127.0.0.1 \
 SRV_PID=$!
 sleep 0.5
 
-python3 - "$PROXY_PORT" "$SRV_PORT" "$DROP_S" >"$TMP/proxy.log" 2>&1 <<'PY' &
-import select, socket, sys, time
+python3 - "$PROXY_PORT" "$SRV_PORT" "$DROP_S" "$MODE_FILE" >"$TMP/proxy.log" 2>&1 <<'PY' &
+import os, select, socket, sys, time
 
-proxy_port, srv_port, drop_s = int(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3])
+proxy_port, srv_port = int(sys.argv[1]), int(sys.argv[2])
+drop_s = float(sys.argv[3])
+mode_file = sys.argv[4]
 cs = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 cs.bind(('127.0.0.1', proxy_port))
 ss = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 srv = ('127.0.0.1', srv_port)
 client = None
 large = 0
+finish_large = 0
+phase = 'init'  # init -> init_drop -> init_done -> finish_wait_init -> finish_drop -> finish_done
 drop_until = 0.0
+
+
+def maybe_arm_finish():
+    global phase, finish_large
+    if phase == 'init_done' and os.path.exists(mode_file):
+        try:
+            mode = open(mode_file).read().strip()
+        except OSError:
+            mode = ''
+        if mode == 'finish':
+            phase = 'finish_wait_init'
+            finish_large = 0
+            print('armed finish-drop mode', flush=True)
+
+
 while True:
+    now = time.monotonic()
+    if phase == 'init_drop' and now >= drop_until:
+        phase = 'init_done'
+        print('c->s forwarding restored after init drop', flush=True)
+    if phase == 'finish_drop' and now >= drop_until:
+        phase = 'finish_done'
+        print('c->s forwarding restored after finish drop', flush=True)
+    maybe_arm_finish()
     r, _, _ = select.select([cs, ss], [], [], 0.1)
+    maybe_arm_finish()
     if cs in r:
         d, a = cs.recvfrom(70000)
         client = a
         now = time.monotonic()
-        if 128 <= len(d) <= 255:
+        if phase == 'init' and 128 <= len(d) <= 255:
             large += 1
             if large == 3:
                 # 第 3 个大握手帧是 rekey INIT: 放过去拿 RESP, 之后一率丢弃,
                 # 让客户端 stage 后等不到确认, 服务端等不到 FINISH 与新代帧.
                 drop_until = now + drop_s
+                phase = 'init_drop'
                 print('rekey INIT forwarded; dropping c->s for %.1fs' % drop_s,
                       flush=True)
                 ss.sendto(d, srv)
                 continue
-        if now < drop_until:
+        if phase == 'finish_wait_init' and 128 <= len(d) <= 255:
+            finish_large += 1
+            if finish_large == 2:
+                # 第 1 个大帧是 rekey INIT (正常放行), 第 2 个是 FINISH:
+                # 放行后开始丢后续新代 PING/数据, 让服务端在 FINISH 已处理,
+                # staged 等不到首帧新代数据的路径上过期.
+                ss.sendto(d, srv)
+                drop_until = now + drop_s
+                phase = 'finish_drop'
+                print('rekey FINISH forwarded; dropping c->s for %.1fs' % drop_s,
+                      flush=True)
+                continue
+        if phase in ('init_drop', 'finish_drop') and now < drop_until:
             continue
         ss.sendto(d, srv)
     if ss in r:
@@ -122,7 +167,7 @@ if ! grep -q "handshake complete" "$TMP/client.log"; then
   exit 1
 fi
 
-# 等待两端都看到失败并随后完成一次新的成功提升.
+# 等待第一轮失败 (INIT 后丢弃 FINISH/新代帧) 与恢复提升.
 for _ in $(seq 1 220); do
   if grep -q "not confirmed, keeping the old generation" "$TMP/client.log" &&
     grep -q "rekey handshake expired, keeping old generation" \
@@ -132,14 +177,33 @@ for _ in $(seq 1 220); do
   fi
   sleep 0.1
 done
-sleep 1.5
 
-grep -q "not confirmed, keeping the old generation" "$TMP/client.log" &&
-  ok "client confirm timeout fell back and kept old generation" ||
-  bad "client confirm timeout fell back and kept old generation"
-grep -q "rekey handshake expired, keeping old generation" "$TMP/server.log" &&
-  ok "server rekey handshake expired and kept old generation" ||
-  bad "server rekey handshake expired and kept old generation"
+# 让代理在下一轮 rekey 的 FINISH 放行后再丢弃新代帧: 覆盖服务端已处理
+# FINISH 并 reset rekey_hs 后 staged 等不到首帧新代数据的过期分支.
+printf 'finish\n' >"$MODE_FILE"
+for _ in $(seq 1 350); do
+  if [ "$(grep -c 'not confirmed, keeping the old generation' "$TMP/client.log")" -ge 2 ] &&
+    [ "$(grep -c 'rekey handshake expired, keeping old generation' "$TMP/server.log")" -ge 2 ] &&
+    [ "$(grep -c 'promoted to the new generation' "$TMP/client.log")" -ge 2 ]; then
+    break
+  fi
+  sleep 0.1
+done
+sleep 0.5
+
+CLI_FB_COUNT=$(grep -c "not confirmed, keeping the old generation" "$TMP/client.log")
+SRV_EXP_COUNT=$(grep -c "rekey handshake expired, keeping old generation" "$TMP/server.log")
+[ "$CLI_FB_COUNT" -ge 2 ] &&
+  ok "client confirm timeout fell back in both rekey rounds (fallback=$CLI_FB_COUNT)" ||
+  bad "client confirm timeout fell back in both rekey rounds" "count=${CLI_FB_COUNT:-?}"
+[ "$SRV_EXP_COUNT" -ge 2 ] &&
+  ok "server rekey handshake expired in both rekey rounds (expired=$SRV_EXP_COUNT)" ||
+  bad "server rekey handshake expired in both rekey rounds" "count=${SRV_EXP_COUNT:-?}"
+grep -q "rekey INIT forwarded; dropping" "$TMP/proxy.log" &&
+  grep -q "rekey FINISH forwarded; dropping" "$TMP/proxy.log" &&
+  ok "proxy exercised drop-after-INIT and drop-after-FINISH paths" ||
+  bad "proxy exercised drop-after-INIT and drop-after-FINISH paths" \
+    "$(cat "$TMP/proxy.log")"
 
 CLI_RK=$(grep -oE '\[rekey\] started [0-9]+  promoted [0-9]+  fallback [0-9]+' \
   "$TMP/client.log" | tail -1)
@@ -152,19 +216,21 @@ SRV_FAILED=$(awk '{print $7}' <<<"$SRV_RK")
 printf '%s\n' "  client: ${CLI_RK:-<none>}"
 printf '%s\n' "  server: ${SRV_RK:-<none>}"
 
-[ "${CLI_PROMOTED:-0}" -ge 1 ] 2>/dev/null &&
-  ok "client recovered with a promoted generation (promoted=$CLI_PROMOTED)" ||
-  bad "client recovered with a promoted generation" "promoted=${CLI_PROMOTED:-?}"
-[ "${CLI_FALLBACK:-0}" -ge 1 ] 2>/dev/null &&
-  ok "client fallback counter moved (fallback=$CLI_FALLBACK)" ||
-  bad "client fallback counter moved" "fallback=${CLI_FALLBACK:-?}"
-[ "${SRV_PROMOTED:-0}" -ge 1 ] 2>/dev/null &&
-  ok "server recovered with a promoted generation (promoted=$SRV_PROMOTED)" ||
-  bad "server recovered with a promoted generation" \
+[ "${CLI_PROMOTED:-0}" -ge 2 ] 2>/dev/null &&
+  ok "client recovered with a promoted generation in both rounds (promoted=$CLI_PROMOTED)" ||
+  bad "client recovered with a promoted generation in both rounds" \
+    "promoted=${CLI_PROMOTED:-?}"
+[ "${CLI_FALLBACK:-0}" -ge 2 ] 2>/dev/null &&
+  ok "client fallback counter moved in both rounds (fallback=$CLI_FALLBACK)" ||
+  bad "client fallback counter moved in both rounds" \
+    "fallback=${CLI_FALLBACK:-?}"
+[ "${SRV_PROMOTED:-0}" -ge 2 ] 2>/dev/null &&
+  ok "server recovered with a promoted generation in both rounds (promoted=$SRV_PROMOTED)" ||
+  bad "server recovered with a promoted generation in both rounds" \
     "promoted=${SRV_PROMOTED:-?}"
-[ "${SRV_FAILED:-0}" -ge 1 ] 2>/dev/null &&
-  ok "server rekey failed counter moved (failed=$SRV_FAILED)" ||
-  bad "server rekey failed counter moved" "failed=${SRV_FAILED:-?}"
+[ "${SRV_FAILED:-0}" -ge 2 ] 2>/dev/null &&
+  ok "server rekey failed counter moved in both rounds (failed=$SRV_FAILED)" ||
+  bad "server rekey failed counter moved in both rounds" "failed=${SRV_FAILED:-?}"
 
 # 恢复转发后业务仍然通: UDP 静态映射发出并原样收到.
 python3 - "$FWD_PORT" <<'PY' >"$TMP/echo.out" 2>&1

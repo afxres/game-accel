@@ -236,22 +236,25 @@ for p in ["README.md", "AGENTS.md"] + sorted(glob.glob("docs/*.md")):
     for start, blk in md_blocks(text):
         scan_block(p, start, blk, norm)
 
+code_files = []
 for root in ("src", "tests", "scripts", "deploy"):
     for dp, dirs, fs in os.walk(root):
         if "third_party" in dp:
             continue
         for f in sorted(fs):
-            if not f.endswith((".cpp", ".h", ".sh", ".service", ".conf", ".example")):
-                continue
-            p = os.path.join(dp, f)
-            if p == "scripts/check-docs.sh":
-                continue  # this file's header quotes the bad patterns on purpose
-            try:
-                text = open(p, encoding="utf-8").read()
-            except OSError:
-                continue
-            for start, blk in blocks(p, text):
-                scan_block(p, start, blk, clean)
+            if f.endswith((".cpp", ".h", ".sh", ".service", ".conf", ".example")):
+                code_files.append(os.path.join(dp, f))
+code_files.append("CMakeLists.txt")
+
+for p in code_files:
+    if p == "scripts/check-docs.sh":
+        continue  # this file's header quotes the bad patterns on purpose
+    try:
+        text = open(p, encoding="utf-8").read()
+    except OSError:
+        continue
+    for start, blk in blocks(p, text):
+        scan_block(p, start, blk, clean)
 
 sys.exit(1 if bad else 0)
 PY

@@ -11,7 +11,8 @@
 #include "wire/link_budget.h"
 #include "wire/rate_probe.h"
 
-// 发送侧整形器: 有界优先级队列 + stream 令牌桶 (critical 不排队, 立即发).
+// 发送侧整形器: 有界优先级队列 + stream 令牌桶 (critical 独立有界队列, 不占
+// stream 令牌桶).
 //
 // critical 低延迟不能只靠 poll() 的先后: 字节交给内核后下游 FIFO 不认优先级.
 // 所以 stream 受令牌桶/共享预算限制, critical 走独立有界队列, stream

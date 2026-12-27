@@ -1446,9 +1446,9 @@ void TunnelClient::print_panels(std::int64_t tns) {
   }
   if (link_budget != nullptr && link_budget->configured() &&
       (tx != nullptr || record_pacer != nullptr || tcp_mgr != nullptr)) {
-    print_link_panel(
-        "client", *link_budget, tns,
-        record_pacer != nullptr ? &record_pacer->stats() : nullptr);
+    print_link_panel("client", *link_budget, tns,
+                     record_pacer != nullptr ? &record_pacer->stats() : nullptr,
+                     tcp_mgr != nullptr);
   }
 }
 

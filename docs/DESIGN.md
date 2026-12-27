@@ -608,7 +608,7 @@ TCP 预算再按丢包样本温和折扣 (>=3% / >=8% / >=15% 分别 x0.90 / 0.7
 64 kbps 地板, 不再把速率按档位打到地板. 显式 `--tcp-rate-kbps N` 是 TCP 的硬上限,
 `--probe-max-kbps` 是探测速率本身的封顶 (两端共享的全局预算). 探测与预算状态归自己的
 面板行: 有整形器 (FEC 或直通中继) 或 TCP 消费方时每周期打 `[link]` (`rate`/`bo`/`rtt_base`/`thr`/`jit`/
-`udp_cap`/`udp_tx`/`tcp`/`loss`/`paused`/`cong`, 直通中继行尾另有 `drop` stream/critical), 快照由 `LinkBudget::stats()` 统一产出,
+`udp_cap`/`udp_tx`/`tcp`/`paused`/`cong`, 启用 `--tcp` 时另含 `loss`, 直通中继行尾另有 `drop` stream/critical), 快照由 `LinkBudget::stats()` 统一产出,
 不在 `CABLE` 行里混入估计值, 也不让 `[tcp]`/`[FEC]` 两处各自猜一份.
 
 **窗口, RTT 与重传**: TCP 每流窗口 = TCP 预算速率 x 2 x (srtt + min(4*rttvar, srtt)),
@@ -768,8 +768,7 @@ WireGuard 的形状: 换密钥只换**代**, 不碰已建立的连接. `SessionS
 
 **服务端**: 会话存在时, 外层头解不开的包交给独立的 rekey 握手 (与首次握手的 `pending` 分开).
 INIT 一处理完就把新代放进 `staged`, 不等 FINISH — FINISH 丢了也能靠对端第一帧新一代数据提升.
-握手 10s 过期 (仅针对未收到 FINISH 的 rekey 握手), 未确认的新代作废, 旧代不动; 收到 FINISH 后
-若对端第一帧新代数据一直不到, staged 会保留到下一次 rekey INIT 覆盖或会话结束.
+握手 10s 过期 (未收到 FINISH, 或收到 FINISH 但未收到对端第一帧新代数据都算), 未确认的新代作废, 旧代不动.
 
 **线格式不变**: 握手帧仍是 `ga/5` 的随机定长, FINISH 仍要发. 两端必须同版本.
 

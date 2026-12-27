@@ -144,7 +144,7 @@ fakeTCP 的 CABLE 行不打印 `trunc`; `retx`/`retxB`/`dup` 仅非零时出现.
 | `rtt_base` | RTT 低基线 (60s 长期窗口 P5, ms; `-` 为尚无样本) | `thr` | 当前 RTT 越线阈值 (P95 高包络 + 固定余量与串行化项, ms) |
 | `jit` | 探测抖动 (相邻样本差绝对值的 EWMA, ms; 无 RTT 样本时 `-`, 单样本时 `0.00ms`; 只作诊断) | `udp_cap` | 当前 UDP stream 上限 (TCP 无活跃流 0.70R, 有活跃流 0.45R) |
 | `udp_tx` | 最近 UDP stream 发送速率 EWMA (自动) | `tcp` | 当前 TCP 预算 (UDP stream 空闲 0.90R, 活跃 0.45R, 含丢包折扣) |
-| `loss` | 最近一次 TCP 侧上报的丢包样本 (仅在启用 `--tcp` 时有值; 无则 `-`) | `paused` | 距解除暂停剩余 (ms) |
+| `loss` | 最近一次 TCP 侧上报的丢包样本 (仅启用 `--tcp` 时显示该字段; 无样本写 `-`) | `paused` | 距解除暂停剩余 (ms) |
 | `cong` | 距拥塞保持结束剩余 (ms) | `drop` | 直通中继整形队列丢弃 stream/critical (仅直通中继行) |
 
 `[tcp]` 的 `g` 与这里 `rate` 是同一份探测速率, `[FEC]` 的 `pace` 是同一值 (同样自动选单位).
