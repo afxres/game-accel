@@ -171,7 +171,7 @@ TEST_CASE("LinkBudget: stats snapshot reports shares, threshold and remaining pa
   CHECK(s.congested_remaining_ns == 0);
 }
 
-TEST_CASE("LinkBudget: RTT 抖动计入阈值并出现在快照里") {
+TEST_CASE("LinkBudget: 长期高包络决定阈值, 快照仍带抖动与 mdev") {
   LinkBudget b;
   LinkBudgetConfig c = LinkBudget::default_config();
   c.probe.initial_bps = 4'000'000.0;
@@ -181,12 +181,19 @@ TEST_CASE("LinkBudget: RTT 抖动计入阈值并出现在快照里") {
   b.on_rtt_sample(200 * kMs, kMs);
   b.note_backlog(101 * kMs);
   b.on_rtt_sample(215 * kMs, 101 * kMs);
-  const LinkBudgetStats s = b.stats(101 * kMs);
+  LinkBudgetStats s = b.stats(101 * kMs);
   CHECK(s.have_rtt);
   CHECK(s.rtt_jitter_ms == doctest::Approx(15.0));
   CHECK(s.rtt_mdev_ms == doctest::Approx(7.5));
-  // base 200ms + 4*15ms 抖动余量 = 260ms, 而不是固定余量的 220ms.
-  CHECK(s.rtt_threshold_ms > 250.0);
+  // 长期包络就绪后: P95=215ms, 阈值 = 215 + 20ms 固定余量 = 235ms.
+  for (int i = 2; i < 20; ++i) {
+    b.note_backlog(i * 100 * kMs);
+    b.on_rtt_sample(((i % 2) == 0 ? 200 : 215) * kMs, i * 100 * kMs);
+  }
+  s = b.stats(2'000 * kMs);
+  CHECK(s.rtt_base_ms == doctest::Approx(200.0));
+  CHECK(s.rtt_threshold_ms >= 230.0);
+  CHECK(s.rtt_threshold_ms <= 240.0);
 }
 
 TEST_CASE("LinkBudget: 快照带丢包折扣与长期 RTT sigma") {

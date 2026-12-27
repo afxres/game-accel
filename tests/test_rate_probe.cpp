@@ -114,33 +114,42 @@ TEST_CASE("RateProbe: 高丢包空窗不退让, 断流只退一次") {
   CHECK(p.stats().backed_off == 2);
 }
 
-TEST_CASE("RateProbe: 路径抖动计入阈值, 不把常态摆动当拥塞") {
+TEST_CASE("RateProbe: 长期高包络吸收周期摆动, 抖动只作诊断") {
   RateProbe p;
   RateProbeConfig c;
   c.initial_bps = 4'000'000.0;
   c.min_bps = 100'000.0;
   c.max_bps = 0.0;
   c.threshold.rtt_slack_ns = 20 * kMs;
+  c.threshold.long_min_samples = 8;
   p.configure(c, 0);
-  // 100ms 基线 + 20ms 抖动: 固定余量会把 140ms 判成越线; 先由一个干净样本
-  // 对学到 20ms 抖动, 阈值应放宽到 180ms, 后续 140ms 不再越线.
-  p.on_rtt_sample(100 * kMs, 0, true);
-  p.on_rtt_sample(120 * kMs, 100 * kMs, true);
-  CHECK(p.stats().backed_off == 0);
-  CHECK(p.stats().rtt_jitter_ms == doctest::Approx(20.0));
-  CHECK(p.stats().rtt_mdev_ms == doctest::Approx(10.0));
-  CHECK(p.rtt_threshold_ns() > 150 * kMs);
+  // 100/140ms 周期摆动: 先空载喂满 bootstrap, 让 P95 高包络学到 140ms.
+  for (int i = 0; i < 40; ++i) {
+    const std::int64_t rtt = ((i % 2) == 0 ? 100 : 140) * kMs;
+    p.on_rtt_sample(rtt, i * 100 * kMs, false);
+  }
+  CHECK(p.stats().rtt_jitter_ms == doctest::Approx(40.0));
+  CHECK(p.stats().rtt_mdev_ms == doctest::Approx(20.0));
+  CHECK(p.rtt_threshold_ns() >= 155 * kMs);
+  CHECK(p.rtt_threshold_ns() <= 165 * kMs);
   const double after_learn = p.rate_bps();
-  for (int i = 0; i < 10; ++i) {
-    const std::int64_t t = (200 + i * 100) * kMs;
-    p.on_rtt_sample(((i % 2) == 0 ? 100 : 140) * kMs, t, true);
+  for (int i = 40; i < 100; ++i) {
+    const std::int64_t rtt = ((i % 2) == 0 ? 100 : 140) * kMs;
+    p.on_rtt_sample(rtt, i * 100 * kMs, true);
   }
   CHECK(p.stats().backed_off == 0);
   CHECK(p.rate_bps() >= after_learn);
-  // 高出抖动包络的持续排队仍然会乘性退让.
-  p.on_rtt_sample(400 * kMs, 1'500 * kMs, true);
-  p.on_rtt_sample(400 * kMs, 1'600 * kMs, true);
-  CHECK(p.stats().backed_off >= 1);
+  // 高出高包络的持续排队仍然会乘性退让; 单次不严重只削速.
+  p.on_rtt_sample(180 * kMs, 10'000 * kMs, true);
+  CHECK(p.stats().backed_off == 0);
+  p.on_rtt_sample(100 * kMs, 10'100 * kMs, true);
+  p.on_rtt_sample(180 * kMs, 10'200 * kMs, true);
+  CHECK(p.stats().backed_off == 0);
+  p.on_rtt_sample(180 * kMs, 10'300 * kMs, true);
+  CHECK(p.stats().backed_off == 1);
+  // 单个远超阈值 (peak + 3*queue_slack) 的尖刺直接退让.
+  p.on_rtt_sample(400 * kMs, 12'000 * kMs, true);
+  CHECK(p.stats().backed_off == 2);
 }
 
 TEST_CASE("RateProbe: 高丢包 + 抖动链路不退让到地板") {
@@ -180,6 +189,36 @@ TEST_CASE("RateProbe: 空载 RTT 越线不暂停也不阻塞抬速") {
   p.on_rtt_sample(10 * kMs, 200 * kMs, true);
   p.on_feedback(250 * kMs, true, true, false, 0.0, 0, 0);
   CHECK(p.rate_bps() > 4'000'000.0);
+}
+
+TEST_CASE("RateProbe: 长 PONG 空窗后的再捕获期冻结越线与抬速") {
+  RateProbe p;
+  RateProbeConfig c;
+  c.initial_bps = 4'000'000.0;
+  c.min_bps = 100'000.0;
+  c.max_bps = 0.0;
+  c.threshold.rtt_slack_ns = 20 * kMs;
+  c.threshold.long_min_samples = 8;
+  c.threshold.reacquire_gap_ns = 1'000 * kMs;
+  c.threshold.reacquire_samples = 8;
+  p.configure(c, 0);
+  p.on_rtt_sample(100 * kMs, 0, true);
+  p.on_feedback(100 * kMs, true, true, false, 0.0, 0, 0);
+  const double grown = p.rate_bps();
+  CHECK(grown > 4'000'000.0);
+  // 5s 空窗后 RTT 跳到 150ms: 再捕获期不判 high/退让, 也不抬速.
+  p.on_rtt_sample(150 * kMs, 5'000 * kMs, true);
+  CHECK(p.stats().backed_off == 0);
+  CHECK(p.rate_bps() == doctest::Approx(grown));
+  p.on_feedback(5'100 * kMs, true, true, false, 0.0, 0, 0);
+  CHECK(p.rate_bps() == doctest::Approx(grown));
+  for (int i = 1; i < 8; ++i) {
+    p.on_rtt_sample(150 * kMs, (5'000 + i * 100) * kMs, true);
+  }
+  CHECK(p.stats().backed_off == 0);
+  // 8 个新鲜样本重建完包络, 之后干净样本可以恢复抬速.
+  p.on_feedback(5'900 * kMs, true, true, false, 0.0, 0, 0);
+  CHECK(p.rate_bps() > grown);
 }
 
 TEST_CASE("RateProbe: 未配置调用安全且抬速被上限夹住") {

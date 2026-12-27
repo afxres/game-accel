@@ -124,8 +124,10 @@ void RateProbe::on_rtt_sample(std::int64_t rtt_ns, std::int64_t now_ns,
       if (now_ns + cfg_.stream_pause_ns > stream_paused_until_ns_) {
         stream_paused_until_ns_ = now_ns + cfg_.stream_pause_ns;
       }
-      const std::int64_t severe =
-          res.base_ns + (res.threshold_ns - res.base_ns) * 3;
+      // 严重线相对正常高包络定义: threshold - peak 只含固定余量与串行化
+      // 时间, 不把路径自身的周期摆动算进 3 倍余量里.
+      const std::int64_t queue_slack = res.threshold_ns - res.peak_ns;
+      const std::int64_t severe = res.peak_ns + queue_slack * 3;
       // 连续两个样本都高或单个样本远超阈值才乘性退让; WiFi/调度尖刺常是孤立.
       if (high_streak_ >= 2 || rtt_ns > severe) {
         backoff(now_ns);
@@ -192,7 +194,8 @@ void RateProbe::on_feedback(std::int64_t now_ns, bool active, bool allow_growth,
       last_high_rtt_ns_ == std::numeric_limits<std::int64_t>::min() ||
       now_ns - last_high_rtt_ns_ >= cfg_.grow_cooldown_ns;
   if (rtt_fresh && rtt_clean && cooled && !congested(now_ns) && active &&
-      allow_growth && now_ns >= stream_paused_until_ns_) {
+      allow_growth && now_ns >= stream_paused_until_ns_ &&
+      !rtt_.reacquiring()) {
     rate_bps_ = std::clamp(rate_bps_ * cfg_.growth + cfg_.growth_add_bps,
                            floor_bps(), ceil_bps());
   }
