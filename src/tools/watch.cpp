@@ -209,7 +209,8 @@ bool read_one_frame(int fd, monitor::Snapshot* out, std::string* err) {
   return monitor::decode_snapshot(wire, out, err);
 }
 
-void apply_snapshot(Conn* c, const monitor::Snapshot& snap, bool paused) {
+void apply_snapshot(Conn* c, const monitor::Snapshot& snap, bool paused,
+                    std::int64_t chart_window_ns) {
   // 暂停时冻结已有画面; 还没拿到第一份快照时仍收下, 避免暂停在 waiting.
   if (paused && c->have) {
     return;
@@ -225,7 +226,9 @@ void apply_snapshot(Conn* c, const monitor::Snapshot& snap, bool paused) {
       continue;
     }
     ChartSample cs;
-    cs.t_ns = c->last_rx_ns;
+    // sampled_ns 是 daemon 采样时刻 (同机 CLOCK_MONOTONIC), 用它避免把
+    // watch 读到帧的到达抖动带进横轴; 老帧没带时间时回退到本地到达时刻.
+    cs.t_ns = sl.sampled_ns > 0 ? sl.sampled_ns : c->last_rx_ns;
     cs.link_mbps = sl.link_rate_bps / 1e6;
     cs.tcp_mbps = sl.tcp_budget_bps / 1e6;
     cs.udp_cap_mbps = sl.udp_cap_bps / 1e6;
@@ -240,11 +243,7 @@ void apply_snapshot(Conn* c, const monitor::Snapshot& snap, bool paused) {
     cs.peer_ploss_pct = sl.peer_ploss_pct;
     cs.peer_closs_pct = sl.peer_closs_pct;
     cs.peer_hbloss_pct = sl.peer_hbloss_pct;
-    auto& h = c->history[i];
-    h.push_back(cs);
-    if (h.size() > kMaxHistory) {
-      h.pop_front();
-    }
+    append_chart_sample(&c->history[i], cs, chart_window_ns);
   }
 }
 
@@ -266,7 +265,8 @@ void close_conn(Conn* c, const std::string& why) {
   }
 }
 
-void pump_conn(Conn* c, const char* watch_build, bool paused) {
+void pump_conn(Conn* c, const char* watch_build, bool paused,
+               std::int64_t chart_window_ns) {
   if (c->fd < 0) {
     return;
   }
@@ -323,12 +323,13 @@ void pump_conn(Conn* c, const char* watch_build, bool paused) {
       return;
     }
     c->build_mismatch = false;
-    apply_snapshot(c, snap, paused);
+    apply_snapshot(c, snap, paused, chart_window_ns);
     c->buf.erase(c->buf.begin(), c->buf.begin() + total);
   }
 }
 
-void try_reconnect(Conn* c, const char* watch_build, bool paused) {
+void try_reconnect(Conn* c, const char* watch_build, bool paused,
+                   std::int64_t chart_window_ns) {
   const std::int64_t now = ga::util::steady_ns();
   if (c->fd >= 0 || now < c->next_retry_ns) {
     return;
@@ -359,7 +360,7 @@ void try_reconnect(Conn* c, const char* watch_build, bool paused) {
   c->buf.clear();
   c->build_mismatch = false;
   c->err.clear();
-  apply_snapshot(c, snap, paused);
+  apply_snapshot(c, snap, paused, chart_window_ns);
 }
 
 // ── 终端 / 主循环辅助 ───────────────────────────────────────────────────────
@@ -428,11 +429,12 @@ void term_size(int* cols, int* rows) {
 void usage() {
   std::printf(
       "usage: ga watch [--socket <path>]... [--once] [--recent-average] "
-      "[--refresh-ms <ms>] [--ascii]\n"
+      "[--refresh-ms <ms>] [--chart-window <s>] [--ascii]\n"
       "  --socket <path>  monitor socket to connect (repeatable)\n"
       "  --once           print one real-time plain-text snapshot and exit\n"
       "  --recent-average with --once, use --log-ms window averages\n"
       "  --refresh-ms     TUI refresh period in 100..5000 (default 500)\n"
+      "  --chart-window   chart time window in 10..600 seconds (default 300)\n"
       "  --ascii          use ASCII glyphs instead of UTF-8 box drawing\n");
 }
 
@@ -496,6 +498,7 @@ int cmd_watch(int argc, char** argv, const char* build) {
   bool recent_average = false;
   bool ascii = false;
   int refresh_ms = kDefaultRefreshMs;
+  int chart_window_s = kDefaultChartWindowS;
   for (int i = 0; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--help" || a == "-h") {
@@ -530,7 +533,19 @@ int cmd_watch(int argc, char** argv, const char* build) {
       refresh_ms = static_cast<int>(v);
       continue;
     }
-    if (a == "--socket" || a == "--refresh-ms") {
+    if (a == "--chart-window" && i + 1 < argc) {
+      char* end = nullptr;
+      const long v = std::strtol(argv[++i], &end, 10);
+      if (end == nullptr || *end != '\0' || v < kMinChartWindowS ||
+          v > kMaxChartWindowS) {
+        std::fprintf(stderr, "watch: --chart-window must be in %d..%d\n",
+                     kMinChartWindowS, kMaxChartWindowS);
+        return 2;
+      }
+      chart_window_s = static_cast<int>(v);
+      continue;
+    }
+    if (a == "--socket" || a == "--refresh-ms" || a == "--chart-window") {
       std::fprintf(stderr, "watch: %s needs a value\n", a.c_str());
       return 2;
     }
@@ -571,6 +586,8 @@ int cmd_watch(int argc, char** argv, const char* build) {
     return 2;
   }
 
+  const std::int64_t chart_window_ns =
+      static_cast<std::int64_t>(chart_window_s) * 1'000'000'000LL;
   std::vector<Conn> conns;
   for (const std::string& path : sockets) {
     Conn c;
@@ -654,7 +671,7 @@ int cmd_watch(int argc, char** argv, const char* build) {
     if (now >= next_retry_scan_ns) {
       for (Conn& c : conns) {
         if (c.fd < 0 && now >= c.next_retry_ns) {
-          try_reconnect(&c, build, paused);
+          try_reconnect(&c, build, paused, chart_window_ns);
           dirty = true;
         }
       }
@@ -798,7 +815,8 @@ int cmd_watch(int argc, char** argv, const char* build) {
     }
     for (std::size_t k = 1; k < pfds.size(); ++k) {
       if (rc > 0 && pfds[k].revents != 0 && map[k] >= 0) {
-        pump_conn(&conns[static_cast<std::size_t>(map[k])], build, paused);
+        pump_conn(&conns[static_cast<std::size_t>(map[k])], build, paused,
+                  chart_window_ns);
         dirty = true;
       }
     }
@@ -832,6 +850,7 @@ int cmd_watch(int argc, char** argv, const char* build) {
       ctx.metric = metric;
       ctx.paused = paused;
       ctx.refresh_ms = refresh_ms;
+      ctx.chart_window_ns = chart_window_ns;
       ctx.cols = cols;
       ctx.rows = rows;
       ctx.now = after;

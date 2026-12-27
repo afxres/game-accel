@@ -433,6 +433,23 @@ Style metric_style(int metric, const Styles& st) {
   }
 }
 
+void append_chart_sample(std::deque<ChartSample>* h, const ChartSample& cs,
+                         std::int64_t window_ns) {
+  if (window_ns > 0 && !h->empty() && cs.t_ns - h->back().t_ns > window_ns) {
+    // 重连/长时间无快照: 旧样本已全在窗外, 别再把它们留成折线锚点.
+    h->clear();
+  }
+  h->push_back(cs);
+  if (window_ns <= 0) {
+    return;
+  }
+  const std::int64_t cutoff = cs.t_ns - window_ns;
+  // h[0] 是窗口左缘之外的锚点; 只有 h[1] 也已落在窗口外时 h[0] 才过期.
+  while (h->size() >= 2 && (*h)[1].t_ns <= cutoff) {
+    h->pop_front();
+  }
+}
+
 double nice_ceiling(double v) {
   if (!(v > 0.0) || !std::isfinite(v)) {
     return 1.0;

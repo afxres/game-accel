@@ -37,7 +37,7 @@ Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-
 | `ga tcp-connect --peer <ip:port> [--count n] [--payload s]` | ✅ | 主动方: 三次握手 + 发载荷等回显 |
 | `ga socks-probe probe --proxy <ip:port> --target <ip:port> [--count n] [--interval s] [--payload n]` | | 真走一遍 SOCKS5 UDP ASSOCIATE, 逐个校验回程地址与载荷, 末行 `RESULT OK\|FAIL` |
 | `ga socks-probe echo --port <n> [--bind 127.0.0.1] [--seconds n]` | | 对端临时回显: `udp-echo` 空闲 5 秒就退, 当不了跨机验证的对端 |
-| `ga watch [--socket <path>]... [--once] [--recent-average] [--refresh-ms n] [--ascii]` | | 连接本机运行中的 `ga` 监控 socket, 仪表盘式 TUI 实时刷新 (实例总览 / 聚焦指标条 / 趋势图 / 明细面板); `--once` 打一次实时纯文本快照后退出; `--once --recent-average` 改打 `--log-ms` 窗口平均值 (与周期日志同口径); `--ascii` 强制 ASCII 字符 |
+| `ga watch [--socket <path>]... [--once] [--recent-average] [--refresh-ms n] [--chart-window s] [--ascii]` | | 连接本机运行中的 `ga` 监控 socket, 仪表盘式 TUI 实时刷新 (实例总览 / 聚焦指标条 / 趋势图 / 明细面板); `--once` 打一次实时纯文本快照后退出; `--once --recent-average` 改打 `--log-ms` 窗口平均值 (与周期日志同口径); `--chart-window` 图表时间窗 10..600 秒 (默认 300); `--ascii` 强制 ASCII 字符 |
 | `ga stats-sim --table [--rate-kbps n] [--loss p]` | | 算 k → 冗余 → 块延迟 → 失块率的表 |
 | `ga stats-sim --trace [--seconds n] [--loss p] [--burst n] [--k n]` | | 在合成丢包轨迹 (Gilbert-Elliott) 上跑倍率控制环 |
 | `ga fec-sim [--k n] [--m hi] [--loss p] [--burst n] [--seconds n] [--interleave d]` | | 真编码→真丢包→真重组→真解密, 量出实测失块率与倍率 |
@@ -260,6 +260,7 @@ ga watch --socket /tmp/ga.sock                          # 手动/开发机
 ga watch --once --socket /tmp/ga.sock                   # 一次实时纯文本快照, 适合脚本
 ga watch --once --recent-average --socket /tmp/ga.sock  # --log-ms 窗口平均值, 同周期日志
 ga watch --refresh-ms 1000                              # 刷新周期 100..5000, 默认 500
+ga watch --chart-window 300                             # 图表时间窗 10..600 秒, 默认 300
 ```
 
 `ga watch` 连上后会立刻收到完整快照, 之后每次守护进程采样周期 (默认 `--stats-ms 2000`)
@@ -295,11 +296,14 @@ ga watch --refresh-ms 1000                              # 刷新周期 100..5000
   与 `[link]` 同源). `ga watch --once` 是实时快照: `rtt` 用瞬时值, `mdev` 用 16 样本
   `rtt_mdev_ms`; `--once --recent-average` 改打 `--log-ms` 窗口平均值 (`rtt` 窗口平均,
   `mdev` 窗口标准差, UP/DOWN 窗口平均, 与 journalctl 周期日志同口径).
-- **`CHART`**: 当前指标最多保留最近 240 个采样, 横轴跨度按可见样本的首末时间戳算 (`(可见点数 - 1) × 采样间隔`),
-  带纵轴刻度 / 网格与 `-Ns`/`now` 标尺 (未满窗时跨度标签与四等分时间标记跟着曲线实际占用的列区间走,
-  还没有样本时只显示 `-` 与 `now`). 默认 `--stats-ms 2000` 满 240 点时约 8 分钟, `--stats-ms 500` 时约 120 秒;
-  可见点数还受终端宽度限制: 默认 UTF-8 每列 2 点, 单图绘图区宽 `终端宽 - 14`, 单列需 >=134 列才能看满 240 点,
-  2 列平铺时每张图只有一半宽, 需终端 >=268 列.
+- **`CHART`**: 每个 worker 按时间戳保留最近 `--chart-window` 秒内的采样 (`10..600`, 默认 300; 采样时刻取
+  daemon 快照的 `sampled_ns`, 窗前最多留一个前驱样本用于左缘连线), 所有指标/平铺与堆叠布局/UTF-8 与
+  ASCII 共用同一个时间窗: 曲线和刻度统一按 `(t - (t1 - W)) / W` 映射到绘图区点阵, 终端宽度和字符模式
+  只决定横向分辨率 (Braille 每格 2 点, ASCII 每格 1 点), 不再决定显示多少秒.
+  带纵轴刻度 / 网格与 `-Ns`/`now` 标尺; 未满时间窗时曲线按时间比例占右侧, 跨度标签与四等分时间标记
+  跟着曲线实际占用的时间区间走, 满窗后从左侧铺满整个绘图区; 还没有样本时只显示 `-` 与 `now`;
+  同一列落入多个采样时按时间连线自然形成竖直包络.
+  默认 `--stats-ms 2000` 下 300s 窗约 150 点, `--stats-ms 500` 约 600 点, 采样周期只影响平滑度不影响窗长.
   默认 UTF-8 模式下用 Braille 点阵折线 (每个终端格 2x4 点), 一个终端格只能显示一种前景色:
   同格重叠时只保留优先级最高的序列, 低优先级序列不再往该格叠点 (两条线挨得太近时只看到高优先级
   那条, 避免同色双线); 若同格内点迹完全重合 (如稳定链路的 rtt 与 base 相等), 按每 4 个终端格
@@ -315,8 +319,8 @@ ga watch --refresh-ms 1000                              # 刷新周期 100..5000
   一条并只在标题报 `hbloss`, FEC 开启时才显示三条. 第五个指标 `RTT` 画黄色瞬时 RTT /
   红色阈值 thr / 绿色基线 base 三条线 (优先级 RTT > thr > base). 标题统计和序列标签统一用
   `ploss` / `closs` / `hbloss`, 单序列 loss 图也用 `hbloss min cur max` 口径. `--ascii` 同样画
-  多折线, 标题统计与时间轴标记对齐 UTF-8; 区别只是字符格为 1x1 (一格一个样本, 横向窗口约为
-  Braille 的一半, 纵向只有 `plot_h` 行). ASCII 每格只有一个点, 同格即视为点迹完全重合:
+  多折线, 标题统计与时间轴标记对齐 UTF-8; 区别只是字符格为 1x1 (横向分辨率约为 Braille 的
+  一半, 时间窗和轴跨度一致, 纵向只有 `plot_h` 行). ASCII 每格只有一个点, 同格即视为点迹完全重合:
   多个序列落进同一格时按优先级顺序每 4 个终端格轮换取色 (Braille 下仅点迹完全重合才轮换,
   部分重叠仍只显示高优先级), 不再回退为方块柱状图.
   终端宽度 >=160 列且高度足够时, 5 个指标按 2 列平铺 (第二行 `loss` 与 `peer loss` 并排便于

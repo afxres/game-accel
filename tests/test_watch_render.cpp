@@ -63,11 +63,12 @@ SlotSnapshot make_active_slot() {
   return s;
 }
 
-void fill_history(Conn* c, std::size_t w, int n) {
+void fill_history(Conn* c, std::size_t w, int n,
+                  std::int64_t step_ns = 500'000'000LL) {
   auto& h = c->history[w];
   for (int i = 0; i < n; ++i) {
     ChartSample cs;
-    cs.t_ns = kNowNs - static_cast<std::int64_t>(n - i) * 500'000'000LL;
+    cs.t_ns = kNowNs - static_cast<std::int64_t>(n - i) * step_ns;
     cs.link_mbps = 20.0;
     cs.tcp_mbps = 18.0;
     cs.udp_cap_mbps = 14.0;
@@ -154,7 +155,8 @@ std::vector<std::string> render(const std::vector<Conn>& conns, int cols,
                                 int rows, std::size_t sel_inst = 0,
                                 std::size_t sel_worker = 0, int metric = 0,
                                 bool paused = false, bool color = false,
-                                bool utf8 = false) {
+                                bool utf8 = false,
+                                int window_s = ga::watch::kDefaultChartWindowS) {
   RenderCtx ctx;
   ctx.conns = &conns;
   ctx.sel_inst = sel_inst;
@@ -162,6 +164,8 @@ std::vector<std::string> render(const std::vector<Conn>& conns, int cols,
   ctx.metric = metric;
   ctx.paused = paused;
   ctx.refresh_ms = 300;
+  ctx.chart_window_ns =
+      static_cast<std::int64_t>(window_s) * 1'000'000'000LL;
   ctx.cols = cols;
   ctx.rows = rows;
   ctx.now = kNowNs;
@@ -1251,6 +1255,8 @@ TEST_CASE("watch render: utf8 link chart reports per-series stats in order") {
 TEST_CASE("watch render: coincident series alternate colors") {
   std::vector<Conn> conns;
   conns.push_back(make_client("cli-game"));
+  conns[0].history[0].clear();
+  fill_history(&conns[0], 0, 601);
   for (auto& cs : conns[0].history[0]) {
     cs.rtt_ms = 12.0;
     cs.rtt_base_ms = 12.0;
@@ -1294,7 +1300,7 @@ TEST_CASE("watch render: ascii chart header stats align with utf8") {
   const std::string* axis = find_line(lines, "now");
   REQUIRE(axis != nullptr);
   CHECK(axis->find("-6s") != std::string::npos);
-  CHECK(axis->find("-4s") != std::string::npos);
+  CHECK(axis->find("-4s") == std::string::npos);
   CHECK(axis->find("-3s") == std::string::npos);
   CHECK(axis->find("-1s") == std::string::npos);
   const auto narrow = render(conns, 90, 60, 0, 0, 0, false, false, false);
@@ -1302,6 +1308,206 @@ TEST_CASE("watch render: ascii chart header stats align with utf8") {
   REQUIRE(narrow_head != nullptr);
   CHECK(narrow_head->find("probe R 20.00  RX 10.75  TX 2.55") !=
         std::string::npos);
+}
+
+TEST_CASE("watch render: time window maps full history across wide tiled chart") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-game"));
+  conns[0].history[0].clear();
+  // 601 点 x 0.5s = 300s, 正好铺满默认时间窗; 旧实现按 240 点截断,
+  // UTF-8 RTT 整行图会在左侧留空而 ASCII 只有 196 格.
+  fill_history(&conns[0], 0, 601);
+  auto rtt_panel = [](const std::vector<std::string>& lines) {
+    std::pair<std::size_t, std::string> out{lines.size(), {}};
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+      if (lines[i].find("CHART ") == std::string::npos ||
+          lines[i].find("RTT (ms)") == std::string::npos) {
+        continue;
+      }
+      out.first = i;
+      for (std::size_t j = i + 1; j < lines.size(); ++j) {
+        if (lines[j].find("now") != std::string::npos) {
+          out.second = strip_sgr(lines[j]);
+          break;
+        }
+      }
+      break;
+    }
+    return out;
+  };
+  const auto utf8 = render(conns, 210, 64, 0, 0, 4, false, false, true);
+  CHECK(line_widths_ok(utf8, 210));
+  const auto utf8_panel = rtt_panel(utf8);
+  REQUIRE(utf8_panel.first + 2 < utf8.size());
+  // 最左绘图列 (UTF-8 每列 2 个横向点) 应有数据点迹.
+  const std::string& urow = utf8[utf8_panel.first + 2];
+  REQUIRE(urow.size() >= 18);
+  CHECK(urow.substr(15, 3) != "   ");
+  CHECK(static_cast<unsigned char>(urow[15]) == 0xE2);
+  CHECK(static_cast<unsigned char>(urow[16]) >= 0xA0);
+  CHECK(static_cast<unsigned char>(urow[16]) <= 0xA3);
+  CHECK(utf8_panel.second.find("-300s") != std::string::npos);
+  CHECK(utf8_panel.second.find("-300s") < 20);
+
+  const auto ascii = render(conns, 210, 64, 0, 0, 4, false, false, false);
+  CHECK(line_widths_ok(ascii, 210));
+  const auto ascii_panel = rtt_panel(ascii);
+  REQUIRE(ascii_panel.first + 2 < ascii.size());
+  const std::string& arow = ascii[ascii_panel.first + 2];
+  REQUIRE(arow.size() >= 12);
+  CHECK(arow[11] == '*');
+  CHECK(ascii_panel.second.find("-300s") != std::string::npos);
+  CHECK(ascii_panel.second.find("-300s") < 20);
+}
+
+TEST_CASE("watch render: chart window clips history and stats") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-game"));
+  auto& h = conns[0].history[0];
+  h.clear();
+  // 1201 点 x 0.5s = 600s; 前 300s 的 RTT 为 99, 后 300s 为 12.
+  for (int i = 0; i < 1201; ++i) {
+    ChartSample cs;
+    cs.t_ns = kNowNs - static_cast<std::int64_t>(1201 - i) * 500'000'000LL;
+    cs.link_mbps = 20.0;
+    cs.tcp_mbps = 18.0;
+    cs.udp_cap_mbps = 14.0;
+    cs.up_mbps = 2.0;
+    cs.down_mbps = 8.0;
+    cs.rtt_ms = i < 600 ? 99.0 : 12.0;
+    cs.rtt_base_ms = 2.0;
+    cs.rtt_thr_ms = 22.0;
+    cs.ploss_pct = 0.0;
+    cs.closs_pct = 0.0;
+    cs.hbloss_pct = 0.0;
+    cs.peer_ploss_pct = 0.0;
+    cs.peer_closs_pct = 0.0;
+    cs.peer_hbloss_pct = 0.0;
+    h.push_back(cs);
+  }
+  auto rtt_title_axis = [](const std::vector<std::string>& lines) {
+    std::pair<std::string, std::string> out;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+      if (lines[i].find("CHART ") != std::string::npos &&
+          lines[i].find("RTT (ms)") != std::string::npos) {
+        out.first = strip_sgr(lines[i]);
+        for (std::size_t j = i + 1; j < lines.size(); ++j) {
+          if (lines[j].find("now") != std::string::npos) {
+            out.second = strip_sgr(lines[j]);
+            break;
+          }
+        }
+        break;
+      }
+    }
+    return out;
+  };
+  const auto narrow = rtt_title_axis(
+      render(conns, 118, 60, 0, 0, 4, false, false, true, 300));
+  CHECK(narrow.first.find("RTT 12.0 12.0 12.0") != std::string::npos);
+  CHECK(narrow.second.find("-300s") != std::string::npos);
+  const auto wide = rtt_title_axis(
+      render(conns, 118, 60, 0, 0, 4, false, false, true, 600));
+  CHECK(wide.first.find("RTT 12.0 12.0 99.0") != std::string::npos);
+  CHECK(wide.second.find("-600s") != std::string::npos);
+}
+
+TEST_CASE("watch render: full window labels boundary when anchor is clipped") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-game"));
+  auto& h = conns[0].history[0];
+  h.clear();
+  // 采样间隔 2.02s 略大于 2s: 窗内最早样本落在 -298.96s, 窗前锚点在 -300.98s.
+  // 曲线已被裁剪到左缘, 横轴起点应报窗口边界 -300s 而不是 -299s.
+  for (int i = 150; i >= 0; --i) {
+    ChartSample cs;
+    cs.t_ns = kNowNs - static_cast<std::int64_t>(i) * 2'020'000'000LL;
+    cs.link_mbps = 20.0;
+    cs.tcp_mbps = 18.0;
+    cs.udp_cap_mbps = 14.0;
+    cs.up_mbps = 2.0;
+    cs.down_mbps = 8.0;
+    cs.rtt_ms = 12.0;
+    cs.rtt_base_ms = 2.0;
+    cs.rtt_thr_ms = 22.0;
+    cs.ploss_pct = 0.0;
+    cs.closs_pct = 0.0;
+    cs.hbloss_pct = 0.0;
+    cs.peer_ploss_pct = 0.0;
+    cs.peer_closs_pct = 0.0;
+    cs.peer_hbloss_pct = 0.0;
+    h.push_back(cs);
+  }
+  const auto lines = render(conns, 210, 64, 0, 0, 4, false, false, true);
+  const std::string* axis = nullptr;
+  for (const std::string& line : lines) {
+    if (line.find("now") != std::string::npos) {
+      axis = &line;
+      break;
+    }
+  }
+  REQUIRE(axis != nullptr);
+  const std::string plain = strip_sgr(*axis);
+  CHECK(plain.find("-300s") != std::string::npos);
+  CHECK(plain.find("-299s") == std::string::npos);
+  CHECK(plain.find("-300s") < 20);
+}
+
+TEST_CASE("watch render: window clips pre-window anchor at left edge") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-game"));
+  auto& h = conns[0].history[0];
+  h.clear();
+  auto add = [&](std::int64_t t, double rtt) {
+    ChartSample cs;
+    cs.t_ns = t;
+    cs.link_mbps = 20.0;
+    cs.tcp_mbps = 18.0;
+    cs.udp_cap_mbps = 14.0;
+    cs.up_mbps = 2.0;
+    cs.down_mbps = 8.0;
+    cs.rtt_ms = rtt;
+    cs.rtt_base_ms = 2.0;
+    cs.rtt_thr_ms = 22.0;
+    cs.ploss_pct = 0.0;
+    cs.closs_pct = 0.0;
+    cs.hbloss_pct = 0.0;
+    cs.peer_ploss_pct = 0.0;
+    cs.peer_closs_pct = 0.0;
+    cs.peer_hbloss_pct = 0.0;
+    h.push_back(cs);
+  };
+  // 10s 窗: 窗前锚点 -12s, 窗内 -5s 与 0s; 边界 -10s 由锚点到 -5s 线性插值.
+  add(kNowNs - 12'000'000'000LL, 100.0);
+  add(kNowNs - 5'000'000'000LL, 10.0);
+  add(kNowNs, 10.0);
+  const auto lines = render(conns, 118, 60, 0, 0, 4, false, false, true, 10);
+  const std::string all = join_lines(lines);
+  CHECK(all.find("RTT 10.0 10.0 10.0") != std::string::npos);
+  const std::string* axis = find_line(lines, "now");
+  REQUIRE(axis != nullptr);
+  CHECK(strip_sgr(*axis).find("-5s") != std::string::npos);
+}
+
+TEST_CASE("watch render: history prunes by time and keeps one anchor") {
+  std::deque<ChartSample> h;
+  const std::int64_t window_ns = 100'000'000'000LL;
+  for (int i = 0; i <= 8; ++i) {
+    ChartSample cs;
+    cs.t_ns = static_cast<std::int64_t>(i) * 30'000'000'000LL;
+    ga::watch::append_chart_sample(&h, cs, window_ns);
+  }
+  // 最新 240s, 窗口 [140s, 240s]; 120s 是窗前最后一个锚点.
+  REQUIRE(h.size() == 5);
+  CHECK(h.front().t_ns == 120'000'000'000LL);
+  CHECK(h[1].t_ns == 150'000'000'000LL);
+  CHECK(h.back().t_ns == 240'000'000'000LL);
+  // 间隔超过窗口的断档清掉旧锚点, 只留新样本.
+  ChartSample gap;
+  gap.t_ns = 1'000'000'000'000LL;
+  ga::watch::append_chart_sample(&h, gap, window_ns);
+  REQUIRE(h.size() == 1);
+  CHECK(h.front().t_ns == gap.t_ns);
 }
 
 TEST_CASE("watch render: partial history anchors time axis to visible curve") {
@@ -1314,28 +1520,20 @@ TEST_CASE("watch render: partial history anchors time axis to visible curve") {
   REQUIRE(axis != nullptr);
   const std::string plain = strip_sgr(*axis);
   const std::size_t p26 = plain.find("-26s");
-  const std::size_t p19 = plain.find("-19s");
-  const std::size_t p13 = plain.find("-13s");
-  const std::size_t p6 = plain.find("-6s");
   const std::size_t pnow = plain.find("now");
   REQUIRE(p26 != std::string::npos);
-  REQUIRE(p19 != std::string::npos);
-  REQUIRE(p13 != std::string::npos);
-  REQUIRE(p6 != std::string::npos);
   REQUIRE(pnow != std::string::npos);
-  CHECK(p26 > 40);  // 起点锚在曲线实际左端, 不再贴着绘图区左缘.
-  CHECK(p26 < p19);
-  CHECK(p19 < p13);
-  CHECK(p13 < p6);
-  CHECK(p6 < pnow);
+  CHECK(p26 > 80);  // 时间窗 300s, 26s 曲线只占右侧.
+  CHECK(p26 < pnow);
+  CHECK(plain.find("-19s") == std::string::npos);
   const auto utf8 = render(conns, 118, 60, 0, 0, 0, false, false, true);
   const std::string* uaxis = find_line(utf8, "now");
   REQUIRE(uaxis != nullptr);
   const std::string uplain = strip_sgr(*uaxis);
-  CHECK(uplain.find("-26s") != std::string::npos);
-  CHECK(uplain.find("-19s") != std::string::npos);
-  CHECK(uplain.find("-13s") != std::string::npos);
-  CHECK(uplain.find("-6s") != std::string::npos);
+  const std::size_t up26 = uplain.find("-26s");
+  REQUIRE(up26 != std::string::npos);
+  CHECK(up26 > 80);
+  CHECK(uplain.find("-19s") == std::string::npos);
 }
 
 TEST_CASE("watch render: ascii charts draw multi-series polylines") {

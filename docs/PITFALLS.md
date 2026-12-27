@@ -397,3 +397,24 @@ return idle_no_peer ? 0 : -1;
 `tests/test_rate_probe.cpp` 与
 `tests/test_link_budget.cpp`, 端到端由 `regress-pacing.sh` 与 `regress-lowflow-latency.sh`
 覆盖.
+
+## 11. 宽终端/ASCII 图表时间尺度错乱: RTT 左侧永久空白, ASCII 只看半段
+
+**症状**: Windows Terminal 最大化 (宽 >=160 列进入 2 列平铺) 并运行一段时间后, `CHART · RTT (ms)`
+的折线只出现在绘图区右侧, 左侧一大片只有网格; 运行更久也不向左扩展. 同一屏 UTF-8 与
+`--ascii` 的横轴跨度也不一致 (如 210x64 下 UTF-8 RTT -478s / 半宽 -362s, ASCII RTT -390s /
+半宽 -180s); ASCII 的 RTT 反而从左边铺满, 因为它一格只有 1 个横向点, 196 格装不下 240 个
+采样, 只截了最近 196 点.
+
+**原因**: 历史按固定 240 点截断, 记录的是 watch 到达时间 `last_rx_ns`; chart 又用
+`shown = min(nvals, dot_cols)` 和 `x_start = dot_cols - shown` 决定窗口, 于是显示时间跨度
+`=(shown-1)*采样间隔` 同时受 240 点上限, 终端列宽, 2 列平铺和 Braille(2 点/格)/ASCII(1 点/格)
+影响; 宽而空的绘图区永远处于 "未满窗" 右对齐.
+
+**处置**: 删掉固定点数上限, 历史按时间窗追加 (`append_chart_sample`, 用 `sampled_ns` 采样
+时刻, 窗前保留一个锚点, 断档超过窗长清旧点); 所有指标/布局/字符模式共用同一个
+`--chart-window` 时间窗 (10..600 秒, 默认 300), 曲线和刻度统一按时间戳映射到点阵, 终端宽度与
+Braille/ASCII 只决定横向分辨率; 未满窗仍按时间比例右对齐, 满窗铺满. 单测在
+`tests/test_watch_render.cpp` 的 "time window maps full history across wide tiled chart" 与
+"chart window clips history and stats" 覆盖 UTF-8/ASCII 同窗, 宽屏 RTT 左缘点迹, 窗口裁剪与
+统计口径.

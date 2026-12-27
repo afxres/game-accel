@@ -12,11 +12,13 @@
 
 namespace ga::watch {
 
-constexpr std::size_t kMaxHistory = 240;
 constexpr int kMetricCount = 5;
 constexpr int kDefaultRefreshMs = 500;
 constexpr int kMinRefreshMs = 100;
 constexpr int kMaxRefreshMs = 5000;
+constexpr int kDefaultChartWindowS = 300;
+constexpr int kMinChartWindowS = 10;
+constexpr int kMaxChartWindowS = 600;
 
 struct ChartSample {
   std::int64_t t_ns = 0;
@@ -51,6 +53,11 @@ struct Conn {
   std::int64_t next_retry_ns = 0;
   std::array<std::deque<ChartSample>, monitor::kMaxWorkers> history;
 };
+
+// 按时间窗追加历史: 保留 (latest - window_ns, latest] 内的采样, 并在
+// 窗口左缘之外最多留一个前驱样本供折线裁剪/插值.
+void append_chart_sample(std::deque<ChartSample>* h, const ChartSample& cs,
+                         std::int64_t window_ns);
 
 // 方向统一按客户端视角: 上行 = 客户端→服务端, 下行 = 服务端→客户端.
 inline double direction_up(const monitor::SnapshotHeader& h,
@@ -140,6 +147,8 @@ struct RenderCtx {
   int metric = 0;
   bool paused = false;
   int refresh_ms = kDefaultRefreshMs;
+  std::int64_t chart_window_ns =
+      static_cast<std::int64_t>(kDefaultChartWindowS) * 1'000'000'000LL;
   int cols = 80;
   int rows = 24;
   std::int64_t now = 0;

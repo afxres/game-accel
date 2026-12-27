@@ -119,9 +119,15 @@ done
 expect_status 0 "$BIN" watch --help
 expect_status 2 "$BIN" watch --refresh-ms 50
 expect_status 2 "$BIN" watch --refresh-ms
+expect_status 2 "$BIN" watch --chart-window 9
+expect_status 2 "$BIN" watch --chart-window 601
+expect_status 2 "$BIN" watch --chart-window abc
+expect_status 2 "$BIN" watch --chart-window
 expect_status 2 "$BIN" watch --bogus
 expect_status 2 "$BIN" watch --recent-average --socket "$TMP/missing.sock"
 expect_status 1 "$BIN" watch --once --socket "$TMP/missing.sock"
+expect_status 1 "$BIN" watch --once --chart-window 600 \
+  --socket "$TMP/missing.sock"
 
 if [ -n "$SERVER_PID" ]; then
   kill "$SERVER_PID" 2>/dev/null || true

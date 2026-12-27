@@ -1012,8 +1012,12 @@ WireGuard 自己承认"mac2 生效前那波 INIT 照样做 ECDH". 原文: <https
   后继续服务隧道, 不因为看板拖垮数据面; watch 端连不上/版本不符明确报错并非 0 退出.
   部署单元用 `RuntimeDirectory=ga-server` / `ga-client-%i` 建 `/run/ga-*` 目录.
 - **终端与内存**: 终端用纯 `termios` + ANSI 256 色 + UTF-8 制表符/块字符/Braille 点阵 (仅 libc,
-  不引 ncurses), 全屏 alternate screen, 原始按键输入. 历史只存 watch 端内存 (每个 worker 最近
-  240 个采样, 记录到达时刻用于横轴跨度), 不增加守护进程常驻内存.
+  不引 ncurses), 全屏 alternate screen, 原始按键输入. 历史只存 watch 端内存, 不增加守护进程
+  常驻内存: 每个 worker 按时间窗保留采样 (默认 300s, `--chart-window` 可调 10..600s; 时间戳取
+  `SlotSnapshot.sampled_ns`, 窗前最多留一个前驱样本, 与上一帧间隔超过窗长时清掉旧历史), 最坏
+  `--stats-ms 100` 下 600s 约 6000 点/worker. 所有图/布局/UTF-8 与 ASCII 共用同一时间窗并按
+  时间戳映射到点阵, 终端宽度和字符模式只决定横向分辨率, 不再决定显示秒数; 未满窗按时间比例
+  右对齐, 满窗铺满, 统计也只取窗口内样本.
 
 ## 9. 部署脚本与防火墙
 

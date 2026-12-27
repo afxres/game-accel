@@ -367,11 +367,11 @@ struct SeriesStats {
 };
 
 SeriesStats calc_series_stats(const std::vector<ChartPt>& vals,
-                              double ChartPt::* member, int shown) {
+                              double ChartPt::* member, std::size_t begin,
+                              std::size_t end) {
   SeriesStats out;
-  const int n = static_cast<int>(vals.size());
-  for (int i = 0; i < shown; ++i) {
-    const double v = vals[static_cast<std::size_t>(n - shown + i)].*member;
+  for (std::size_t i = begin; i < end; ++i) {
+    const double v = vals[i].*member;
     if (!std::isfinite(v) || v < 0.0) {
       continue;
     }
@@ -409,33 +409,74 @@ int spans_width(const std::vector<PanelSpan>& parts) {
   return w;
 }
 
+int time_to_x(std::int64_t t, std::int64_t t0, std::int64_t window_ns,
+              int dot_cols) {
+  if (dot_cols <= 1 || window_ns <= 0) {
+    return 0;
+  }
+  const double frac =
+      static_cast<double>(t - t0) / static_cast<double>(window_ns);
+  return static_cast<int>(
+      std::lround(frac * static_cast<double>(dot_cols - 1)));
+}
+
 template <typename Canvas>
 void draw_series(Canvas* canvas, const std::vector<ChartPt>& vals,
-                 double ChartPt::* member, int shown, int x_start, int dot_h,
-                 double ymax, Style style, double priority) {
-  const int n = static_cast<int>(vals.size());
+                 double ChartPt::* member, std::int64_t t0,
+                 std::int64_t window_ns, int dot_cols, int dot_h, double ymax,
+                 Style style, double priority) {
   bool have_prev = false;
+  bool have_pre = false;
+  std::int64_t pre_t = 0;
+  int pre_y = 0;
   int prev_x = 0;
   int prev_y = 0;
-  for (int i = 0; i < shown; ++i) {
-    const ChartPt& p = vals[static_cast<std::size_t>(n - shown + i)];
+  for (const ChartPt& p : vals) {
     const double v = p.*member;
     if (!std::isfinite(v) || v < 0.0) {
       have_prev = false;
+      have_pre = false;
       continue;
     }
     const double f = std::clamp(v / ymax, 0.0, 1.0);
     const int y = static_cast<int>(
         std::lround((1.0 - f) * static_cast<double>(dot_h - 1)));
-    const int x = x_start + i;
-    if (have_prev) {
-      canvas->line(prev_x, prev_y, x, y, style, priority);
+    const int x = time_to_x(p.t, t0, window_ns, dot_cols);
+    if (x < 0) {
+      have_prev = false;
+      have_pre = true;
+      pre_t = p.t;
+      pre_y = y;
+      continue;
+    }
+    if (x >= dot_cols) {
+      continue;
+    }
+    if (!have_prev) {
+      if (have_pre && p.t > pre_t && t0 > pre_t) {
+        const double edge_frac =
+            static_cast<double>(t0 - pre_t) / static_cast<double>(p.t - pre_t);
+        const int edge_y = static_cast<int>(std::lround(
+            static_cast<double>(pre_y) +
+            (static_cast<double>(y) - static_cast<double>(pre_y)) * edge_frac));
+        canvas->dot(0, edge_y, style, priority);
+        if (x == 0) {
+          if (edge_y != y) {
+            canvas->line(0, edge_y, 0, y, style, priority);
+          }
+        } else {
+          canvas->line(0, edge_y, x, y, style, priority);
+        }
+      } else {
+        canvas->dot(x, y, style, priority);
+      }
     } else {
-      canvas->dot(x, y, style, priority);
+      canvas->line(prev_x, prev_y, x, y, style, priority);
     }
     prev_x = x;
     prev_y = y;
     have_prev = true;
+    have_pre = false;
   }
 }
 
@@ -466,18 +507,12 @@ void build_chart_panel(std::vector<std::string>* out, const RenderCtx& ctx,
 
   std::vector<ChartPt> vals;
   if (c.have && w < c.history.size()) {
+    vals.reserve(c.history[w].size());
     for (const ChartSample& sm : c.history[w]) {
       const double up = sm.up_mbps;
       const double down = sm.down_mbps;
-      const double v = overlay ? std::max(up, down) : metric_value(sm, metric);
-      if (!std::isfinite(v)) {
-        continue;
-      }
-      if (!rate_metric && v < 0.0) {
-        continue;
-      }
       ChartPt pt;
-      pt.v = v;
+      pt.v = overlay ? std::max(up, down) : metric_value(sm, metric);
       pt.up = up;
       pt.down = down;
       pt.link = sm.link_mbps;
@@ -537,20 +572,30 @@ void build_chart_panel(std::vector<std::string>* out, const RenderCtx& ctx,
   const int axis_w = 8;  // 6 位数值 + 空格 + 轴
   const int plot_w = std::max(4, inner - axis_w);
   const int ph = std::max(1, plot_h);
-  const int nvals = static_cast<int>(vals.size());
   const int dot_cols = gl.utf8 ? plot_w * 2 : plot_w;
-  const int shown = std::min(nvals, dot_cols);
-  const int x_start = dot_cols - shown;
+  // 所有图共用同一个时间窗: 横轴按时间戳映射到点阵, UTF-8/ASCII 和
+  // 半宽/整行只差横向分辨率, 不再用绘图区点数决定显示多少秒.
+  const std::int64_t window_ns =
+      ctx.chart_window_ns > 0
+          ? ctx.chart_window_ns
+          : static_cast<std::int64_t>(kDefaultChartWindowS) * 1'000'000'000LL;
+  const std::int64_t t1 = vals.empty() ? 0 : vals.back().t;
+  const std::int64_t t0 = t1 - window_ns;
+  std::size_t first_win = 0;
+  while (first_win < vals.size() && vals[first_win].t < t0) {
+    ++first_win;
+  }
 
   std::vector<PanelSpan> right_parts;
   if (vals.empty()) {
     right_parts.push_back({"collecting samples...", st.subtitle});
   } else {
-    // 右上角按覆盖顺序逐序列报可见窗口的 min/cur/max; 放不下时退化为每序列
-    // 只报 cur, 再窄只留首序列. ASCII 模式也走同一套, 颜色标签仍有色.
+    // 右上角按覆盖顺序逐序列报可见时间窗内的 min/cur/max; 放不下时退化为
+    // 每序列只报 cur, 再窄只留首序列. ASCII 模式也走同一套, 颜色标签仍有色.
     std::vector<SeriesStats> stats;
     for (const ChartSeries& s : series) {
-      stats.push_back(calc_series_stats(vals, s.member, shown));
+      stats.push_back(
+          calc_series_stats(vals, s.member, first_win, vals.size()));
     }
     auto make_parts = [&](int count, bool full) {
       std::vector<PanelSpan> parts;
@@ -584,7 +629,8 @@ void build_chart_panel(std::vector<std::string>* out, const RenderCtx& ctx,
   const double ymin = 0.0;
   const double min_axis = rate_metric ? 0.01 : 1.0;
   double scale_peak = 0.0;
-  for (const ChartPt& p : vals) {
+  for (std::size_t i = first_win; i < vals.size(); ++i) {
+    const ChartPt& p = vals[i];
     for (const ChartSeries& s : series) {
       const double sv = p.*s.member;
       if (std::isfinite(sv) && sv >= 0.0) {
@@ -602,8 +648,8 @@ void build_chart_panel(std::vector<std::string>* out, const RenderCtx& ctx,
     const int dot_h = gl.utf8 ? ph * 4 : ph;
     if (gl.utf8) {
       for (const ChartSeries& s : series) {
-        draw_series(&canvas, vals, s.member, shown, x_start, dot_h, ymax,
-                    s.style, s.priority);
+        draw_series(&canvas, vals, s.member, t0, window_ns, dot_cols, dot_h,
+                    ymax, s.style, s.priority);
       }
       canvas.resolve();
       canvas.guide(0, st.grid);
@@ -613,8 +659,8 @@ void build_chart_panel(std::vector<std::string>* out, const RenderCtx& ctx,
       }
     } else {
       for (const ChartSeries& s : series) {
-        draw_series(&ascii_canvas, vals, s.member, shown, x_start, dot_h, ymax,
-                    s.style, s.priority);
+        draw_series(&ascii_canvas, vals, s.member, t0, window_ns, dot_cols,
+                    dot_h, ymax, s.style, s.priority);
       }
       ascii_canvas.resolve();
       ascii_canvas.guide(0, st.grid);
@@ -659,27 +705,37 @@ void build_chart_panel(std::vector<std::string>* out, const RenderCtx& ctx,
     out->push_back(wrap_inner(&row, cols, th, gl, inner));
   }
 
-  // x 轴标注行: 左侧是窗口跨度, 右侧是 now; 中间按时间等分补时间标记.
-  // 未满窗时曲线右对齐, 跨度标签与时间标记跟着实际曲线占用的列区间走,
-  // 不按整个绘图区宽度铺开; 还没有样本时只显示 "-" 与 now.
+  // x 轴标注行: 左侧是可见曲线时间跨度, 右侧是 now; 中间按时间四等分补
+  // 标记. 未满时间窗时曲线占右侧, 跨度标签与标记跟着曲线实际占用的时间区间
+  // 走 (坐标仍由同一 t->x 映射换算); 满窗后铺满整个绘图区.
   UiLine x(inner, th.color);
   std::string left_lab = "-0s";
   double span_s = 0.0;
   bool have_span = false;
-  if (!vals.empty() && shown >= 2) {
-    const std::size_t first =
-        static_cast<std::size_t>(std::max(0, nvals - shown));
-    span_s = static_cast<double>(vals.back().t - vals[first].t) / 1e9;
+  std::int64_t t_first = t1;
+  if (!vals.empty() && first_win > 0) {
+    // 窗前锚点会被裁剪/插值到窗口左缘, 可见曲线实际从 t0 开始; 若只按
+    // 窗内第一个采样算跨度, 采样间隔略大于 2s 时会停在 -298s 这种值.
+    t_first = t0;
+    span_s = static_cast<double>(t1 - t_first) / 1e9;
     have_span = span_s > 0.0;
+  } else if (!vals.empty() && first_win + 1 < vals.size()) {
+    t_first = vals[first_win].t;
+    span_s = static_cast<double>(t1 - t_first) / 1e9;
+    have_span = span_s > 0.0;
+  }
+  if (vals.empty()) {
+    left_lab = "-";
+  } else if (have_span) {
     char lb[24];
     std::snprintf(lb, sizeof(lb), "-%.0fs", std::max(0.0, span_s));
     left_lab = lb;
-  } else if (vals.empty()) {
-    left_lab = "-";
   }
   const std::string right_lab = "now";
   const int right_start = std::max(0, inner - text_cols(right_lab));
-  const int data_left = have_span ? (gl.utf8 ? x_start / 2 : x_start) : 0;
+  const int first_x =
+      have_span ? time_to_x(t_first, t0, window_ns, dot_cols) : 0;
+  const int data_left = have_span ? (gl.utf8 ? first_x / 2 : first_x) : 0;
   const int lw = text_cols(left_lab);
   int left_start = axis_w + data_left;
   if (left_start + lw > right_start - 1) {
@@ -700,9 +756,10 @@ void build_chart_panel(std::vector<std::string>* out, const RenderCtx& ctx,
       std::snprintf(tb, sizeof(tb), "-%.0fs", remain);
       const int tw = text_cols(tb);
       const double frac = static_cast<double>(k) / 4.0;
-      const int pos =
-          x_start +
-          static_cast<int>(std::lround(static_cast<double>(shown - 1) * frac));
+      const std::int64_t t_mark =
+          t_first + static_cast<std::int64_t>(
+                        std::llround(static_cast<double>(t1 - t_first) * frac));
+      const int pos = time_to_x(t_mark, t0, window_ns, dot_cols);
       const int center = axis_w + (gl.utf8 ? pos / 2 : pos);
       int start = center - tw / 2;
       if (start < prev_end + 1) {
