@@ -1227,6 +1227,70 @@ TEST_CASE("watch render: utf8 budgets and rtt charts draw three series") {
         std::string::npos);
 }
 
+TEST_CASE("watch render: short rtt chart keeps thr dots in shared cell") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-game"));
+  conns[0].history[0].clear();
+  fill_history(&conns[0], 0, 601);
+  for (auto& cs : conns[0].history[0]) {
+    cs.rtt_ms = 139.3;
+    cs.rtt_base_ms = 139.4;
+    cs.rtt_thr_ms = 160.2;
+  }
+  // 118x40 的画图高只有 3 行 (12 个 Braille 点行), RTT/base 与 thr 落在同一个
+  // 终端格的相邻点行 (thr 优先级 2 低于 RTT 的 3); thr 的点迹仍必须保留.
+  const auto lines = render(conns, 118, 40, 0, 0, 4, false, true, true);
+  std::string plot;
+  std::string first_row;
+  bool in_rtt = false;
+  for (const std::string& line : lines) {
+    if (!in_rtt) {
+      if (line.find("CHART ") != std::string::npos &&
+          line.find("RTT (ms)") != std::string::npos) {
+        in_rtt = true;
+      }
+      continue;
+    }
+    if (line.find("\xE2\x95\xB0") != std::string::npos ||
+        line.find("now") != std::string::npos) {
+      break;
+    }
+    if (first_row.empty()) {
+      first_row = strip_sgr(line);
+    }
+    plot += line;
+  }
+  REQUIRE(!first_row.empty());
+  // 高度不同的序列同格时也按每个终端格轮换, 三种颜色都可见;
+  // 同一格只画一条线的点行, 不合并成双行.
+  CHECK(plot.find("38;5;220") != std::string::npos);  // RTT
+  CHECK(plot.find("38;5;203") != std::string::npos);  // thr
+  CHECK(plot.find("38;5;78") != std::string::npos);   // base
+  bool has_upper_row = false;
+  bool has_lower_row = false;
+  bool has_both_rows = false;
+  for (std::size_t i = 0; i + 2 < first_row.size(); ++i) {
+    const unsigned char b0 = static_cast<unsigned char>(first_row[i]);
+    const unsigned char b1 = static_cast<unsigned char>(first_row[i + 1]);
+    if (b0 != 0xE2 || b1 < 0xA0 || b1 > 0xA3) {
+      continue;
+    }
+    const unsigned cp =
+        (0xE2u << 12) | ((static_cast<unsigned>(b1) & 0x3Fu) << 6) |
+        (static_cast<unsigned char>(first_row[i + 2]) & 0x3Fu);
+    const unsigned bits = cp - 0x2800u;
+    const bool upper = (bits & (0x04u | 0x20u)) != 0;  // 点行 2, thr 所在行
+    const bool lower = (bits & (0x40u | 0x80u)) != 0;  // 点行 3, RTT/base 所在行
+    has_upper_row = has_upper_row || upper;
+    has_lower_row = has_lower_row || lower;
+    has_both_rows = has_both_rows || (upper && lower);
+    i += 2;
+  }
+  CHECK(has_upper_row);
+  CHECK(has_lower_row);
+  CHECK_FALSE(has_both_rows);
+}
+
 TEST_CASE("watch render: utf8 link chart reports per-series stats in order") {
   std::vector<Conn> conns;
   conns.push_back(make_client("cli-game"));
@@ -1636,9 +1700,11 @@ TEST_CASE("watch render: wide tall terminal fills available rows") {
   CHECK(last_content >= 70);
 }
 
-TEST_CASE("watch render: budgets hides TCP when too close to R") {
+TEST_CASE("watch render: budgets keeps close TCP in shared braille cell") {
   std::vector<Conn> conns;
   conns.push_back(make_client("cli-game"));
+  conns[0].history[0].clear();
+  fill_history(&conns[0], 0, 601);
   auto budgets_panel = [](const std::vector<std::string>& lines) {
     std::pair<std::string, std::string> out;
     for (std::size_t i = 0; i < lines.size(); ++i) {
@@ -1660,15 +1726,39 @@ TEST_CASE("watch render: budgets hides TCP when too close to R") {
     }
     return out;
   };
-  // 118x40 画图高 3 行, R=20 与 TCP=18 落在同一 Braille 格:
-  // TCP 不叠进 R 的格子, 避免变成同色双线.
+  // 118x40 画图高 3 行, R=20 与 TCP=18 落在同一 Braille 格的相邻点行:
+  // 每个终端格在 R/TCP 间轮换, 每格只画一条线的单行点迹, 颜色都可见.
   const auto close = render(conns, 118, 40, 0, 0, 1, false, true, true);
   const auto close_panel = budgets_panel(close);
   REQUIRE(close_panel.first.find("budgets (Mbps)") != std::string::npos);
   CHECK(close_panel.first.find("38;5;78") != std::string::npos);  // 图例
   CHECK(close_panel.second.find("38;5;220") != std::string::npos);  // R
-  CHECK(close_panel.second.find("38;5;78") == std::string::npos);   // TCP 被遮
+  CHECK(close_panel.second.find("38;5;78") != std::string::npos);   // TCP
   CHECK(close_panel.second.find("38;5;75") != std::string::npos);   // UDP cap
+  const std::string close_plain = strip_sgr(close_panel.second);
+  bool has_r_row = false;
+  bool has_tcp_row = false;
+  bool has_both_rows = false;
+  for (std::size_t i = 0; i + 2 < close_plain.size(); ++i) {
+    const unsigned char b0 = static_cast<unsigned char>(close_plain[i]);
+    const unsigned char b1 = static_cast<unsigned char>(close_plain[i + 1]);
+    if (b0 != 0xE2 || b1 < 0xA0 || b1 > 0xA3) {
+      continue;
+    }
+    const unsigned cp =
+        (0xE2u << 12) | ((static_cast<unsigned>(b1) & 0x3Fu) << 6) |
+        (static_cast<unsigned char>(close_plain[i + 2]) & 0x3Fu);
+    const unsigned bits = cp - 0x2800u;
+    const bool r_row = (bits & (0x04u | 0x20u)) != 0;    // 点行 2, R 所在行
+    const bool tcp_row = (bits & (0x40u | 0x80u)) != 0;  // 点行 3, TCP 所在行
+    has_r_row = has_r_row || r_row;
+    has_tcp_row = has_tcp_row || tcp_row;
+    has_both_rows = has_both_rows || (r_row && tcp_row);
+    i += 2;
+  }
+  CHECK(has_r_row);
+  CHECK(has_tcp_row);
+  CHECK_FALSE(has_both_rows);
   // 拉开到不同格后绿色 TCP budget 恢复.
   for (auto& cs : conns[0].history[0]) {
     cs.tcp_mbps = 10.0;

@@ -79,8 +79,8 @@ struct BrailleCanvas {
     }
   }
 
-  // 合并各序列到最终字符格: 同格内点迹不同时只保留高优先级 (避免同色双线);
-  // 点迹完全重合时按每 4 个终端格轮流取色, 让重合的序列都还能看到.
+  // 同格内多序列按优先级顺序每个终端格轮换, 每格只画其中一个序列的点迹和
+  // 颜色: 不丢线, 也不把不同高度的点迹合并成同格双行导致分不清哪条高哪条低.
   void resolve() {
     for (int cy = 0; cy < rows; ++cy) {
       for (int cx = 0; cx < cols; ++cx) {
@@ -105,29 +105,7 @@ struct BrailleCanvas {
             }
           }
         }
-        const BrailleLayer* top = active[0];
-        int same = 0;
-        for (int i = 0; i < n; ++i) {
-          if (active[i]->bits == top->bits) {
-            ++same;
-          }
-        }
-        const BrailleLayer* chosen = top;
-        if (same > 1) {
-          const int want = (cx / 4) % same;
-          int seen = 0;
-          for (int i = 0; i < n; ++i) {
-            const BrailleLayer* layer = active[i];
-            if (layer->bits != top->bits) {
-              continue;
-            }
-            if (seen == want) {
-              chosen = layer;
-              break;
-            }
-            ++seen;
-          }
-        }
+        const BrailleLayer* chosen = active[cx % n];
         bits[idx] = chosen->bits;
         style[idx] = chosen->style;
       }
@@ -157,7 +135,7 @@ struct AsciiLayer {
 };
 
 // ASCII 1x1 字符格画布: 与 BrailleCanvas 同角色, 只是每格一个点, 多序列同格时
-// 按优先级排序后每 4 个终端格轮换取色, 避免重合/交叉的线永远只看见一条.
+// 按优先级排序后每个终端格轮换取色, 避免重合/交叉的线永远只看见一条.
 struct AsciiCanvas {
   int cols;
   int rows;
@@ -243,7 +221,7 @@ struct AsciiCanvas {
             }
           }
         }
-        const AsciiLayer* chosen = active[(cx / 4) % n];
+        const AsciiLayer* chosen = active[cx % n];
         bits[idx] = 1;
         style[idx] = chosen->style;
       }
@@ -501,8 +479,8 @@ void build_chart_panel(std::vector<std::string>* out, const RenderCtx& ctx,
   // 各指标画多折线: metric 0 = R/RX/TX, metric 1 = R/TCP budget/UDP cap,
   // metric 2 = loss, metric 3 = peer loss, metric 4 = RTT/thr/base.
   // UTF-8 用 Braille 2x4 点阵, ASCII 用 1x1 字符格, 折线规则相同;
-  // 同格冲突只保留优先级最高者的点, 点迹完全重合时按每 4 个终端格轮换取色,
-  // 避免同色双线或重合序列消失.
+  // 同格内多序列按优先级顺序每个终端格轮换, 每格只画其中一个序列的点迹和
+  // 颜色, 不丢低优先级折线, 也不把不同高度的线叠成同格双行.
   const bool overlay = metric == 0;
 
   std::vector<ChartPt> vals;

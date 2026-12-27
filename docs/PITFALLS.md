@@ -420,3 +420,20 @@ Braille/ASCII 只决定横向分辨率; 未满窗仍按时间比例右对齐, �
 `tests/test_watch_render.cpp` 的 "time window maps full history across wide tiled chart" 与
 "chart window clips history and stats" 覆盖 UTF-8/ASCII 同窗, 宽屏 RTT 左缘点迹, 窗口裁剪与
 统计口径.
+
+## 12. 窄/矮终端图表: 同 Braille 格只留高优先级导致顶部 thr 折线消失
+
+**症状**: 120x30 (两个实例时画图高 6 行) 等小窗口下 `CHART · RTT (ms)` 图例统计里 `thr`
+仍有 `min cur max`, 图上却只剩 RTT/base 的折线, 红色 thr 在大部分列不渲染; 放大到
+270x72 (画图高 14 行) 后三条线都正常.
+
+**原因**: Braille 每个终端格是 2x4 点阵, 矮图里 139ms 与 160ms 只差 2 个点行, 落进同一个
+终端格. `BrailleCanvas::resolve` 在同格点迹不完全相同时只保留优先级最高层的 bits, 而 RTT
+图里 `thr` 优先级 (2) 低于 `RTT` (3), 于是 thr 的点被整格丢弃; 标题统计直接取样本值,
+所以数字还在. 终端格只能有一种前景色, 但点迹本身不需要因此丢弃.
+
+**处置**: `resolve` 同格内多序列按优先级顺序每个终端格轮换, 每格只保留被选中序列的 bits
+和颜色 (点迹高度相同或不同都轮换, 与 ASCII 一致): 不丢低优先级折线, 也不把不同高度的点迹
+合并成同格双行. 单测在 `tests/test_watch_render.cpp` 的 "short rtt chart keeps thr dots
+in shared cell" 与 "budgets keeps close TCP in shared braille cell" 覆盖同格双线不丢点,
+每格单行且颜色轮换.
