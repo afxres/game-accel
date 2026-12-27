@@ -24,8 +24,9 @@ inline constexpr std::uint8_t kFrameFin = 6;
 inline constexpr std::uint8_t kFrameRst = 7;
 
 // 单帧上限受两层共同约束: 记录层明文上限 1400; fakeTCP 通告 MSS 1448,
-// 记录层封装 (外层头 + 内层头 + tag) 47 字节, 所以明文 1400 的线上总长是
-// 1447, 正好装进一个伪 TCP 段. DATA 帧头 13 字节, 故 payload 上限 1387.
+// 记录帧封装 (20 B 外层头, 已含 11 B 内层, + 16 B tag) 36 字节, 所以明文 1400
+// 的线上总长是 1436, 装得进一个伪 TCP 段. DATA 帧头 13 字节, 故 payload 上限
+// 1387.
 inline constexpr std::size_t kMaxChunk = 1387;
 // 默认/最小发送窗口. 实际窗口由 TcpStreamManager 按共享速率和 RTT 动态设定,
 // 但不会小于这个值; 接收端按 kMaxWindow 验收乱序段 (窗口不在线上通告).

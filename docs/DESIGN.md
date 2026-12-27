@@ -18,7 +18,7 @@
    看不到 TCP 头与 seq, 也管不到内核 RST, 只能改 `carrier/` 与 `net/cable.*` (见第 6 节
    `fakeTCP 载体加固`).
 2. **配置文件永不 `source`** (`AGENTS.md` 的"代码纪律"一节): 给 conf 加一行不该等于给代码执行权.
-3. **只在本地提交, 推送要用户明确同意** (`AGENTS.md` 的"提交纪律"一节): 仓库没有 remote, 这是现状不是待办.
+3. **只在本地提交, 推送要用户明确同意** (`AGENTS.md` 的"提交纪律"一节).
 4. **`ga` 的依赖只有 OpenSSL 的 `libcrypto`** (3.5+, `AGENTS.md` 的"代码纪律"一节): 不要引 `libssl`, 不要引第三方网络库.
 5. **文档不写易漂移的数字** (`AGENTS.md` 的"文档纪律"一节): 引用代码用符号名, `scripts/check-docs.sh` 会拦.
 
@@ -58,7 +58,7 @@
 - ack 跳过洞, 只有有状态的全量观察者能识破. 这是刻意接受的取舍: ack 冻结是每个单包设备都能
   看出, 且持续几分钟的异常, ack 跳洞需要完整重组才成立.
 - 丢包率 p 来自 PING/PONG 带回的对端 `rx_frames` 与本端 `tx_frames` 对账:
-  `p = 1 - Δrx_peer / Δtx_self` (`--log-ms` 窗口, 默认 10 秒). 这条口径不经过 FEC, FEC 开/关, 有无载荷都能用;
+  `p = 1 - Δrx_peer / Δtx_self` (固定 128 条报告滑窗, 首尾至少间隔 2 秒, 与 `--log-ms` 无关; 1Hz 下约 127 秒, 10Hz 下约 12.7 秒). 这条口径不经过 FEC, FEC 开/关, 有无载荷都能用;
   样本不足 (刚启动或心跳连续丢失) 时保持 0; p 超过 50% 按 50% 封顶. 真正贴标签的比例
   是 p 的一半 (`kRetxScale`): 目标只是让观察者看到重传形状, 不复刻真 TCP 的 1:1 重传;
   减半后 seq 前进更平滑, 中高丢包下也不会让面板看起来像在刷重传. 高水位 ACK 始终生效.
@@ -114,6 +114,8 @@ src/wire/record_pacer.*      直通模式中继 UDP 整形: 记录层帧走同�
 src/wire/flow_density.h      稀疏/密集流节奏判定 (LayeredSender 与 RecordPacer 共用)
 src/wire/link_budget.*       路径共享预算: 探测速率, UDP/TCP 分配与丢包折扣, `[link]` 快照同源
 src/wire/rate_probe.*        速率探测环: 积压且 RTT 干净才抬速, 越线暂停/退让/冷却
+src/wire/rtt_threshold.*     RTT 长期分位数包络, 路径漂移检测与阈值计算
+src/wire/block_link_internal.h  块层内部共享断言/类型
 src/wire/fec_negotiation.*   会话选项: 客户端的 FEC 请求 / 服务端的校验与夹住 / 定长编解码
 src/tunnel/probe.*           PING/PONG 探活载荷编解码与发送
 src/tunnel/exit_relay.*      出口中继流表 / DNS 缓存 / 目标解析 (一条流一个 UDP socket)
@@ -137,8 +139,9 @@ src/tools/format.h           速率文本自动单位 (Kbps/Mbps), 累计流量�
 src/monitor/monitor.*        本地监控快照结构, GAW1 线格式与编解码 (同版本)
 src/monitor/hub.*            进程内槽位快照 hub + 只读 Unix socket 推送线程
 src/tools/watch.*            `ga watch` 客户端: 自动发现, 仪表盘 TUI (overview/focus/chart/detail) 与 --once/--recent-average
-src/tools/watch_render.*     面板渲染入口 (render_tui / render_once)
+src/tools/watch_render.*     面板渲染入口 (render_tui / render_once_lines)
 src/tools/watch_render_common.* 面板共用: 行缓冲/边框/数值格式/指标映射
+src/tools/watch_render_internal.h  watch_render_*.cpp 内部共享件
 src/tools/watch_render_overview.cpp / _focus.cpp / _chart.cpp / _detail.cpp  各面板块 (单测直接构造快照覆盖)
 src/proxy/socks5.*           SOCKS5 控制状态机 (UDP ASSOCIATE + CONNECT 移交) + 隧道载荷信封
 src/proxy/tcp_protocol.*     TCP 流代理帧编解码与收发窗口/乱序/FIN 纯状态机
@@ -147,7 +150,7 @@ src/carrier/tcp_header.*     fakeTCP 的 IPv4+TCP 头构造/解析, seq 回绕�
 src/carrier/tcp_state.*      最小 TCP 状态机 (三次握手 + seq/ack 推进; 无重传, 无流控)
 src/carrier/raw_tcp_socket.* raw socket + BPF 过滤 + GRO 拆包
 scripts/netns-lab.sh         双 namespace 测试台 (用法见 docs/OPERATIONS.md)
-scripts/                     其余为开发脚本: 提交前体检 (check-*.sh)、回归 (regress-*.sh, 共用 regress-lib.sh; 全量三档入口 regress-all.sh) 与老发行版构建 (build-trixie.sh)
+scripts/                     其余为开发脚本: 提交前体检 (check-*.sh)、回归 (regress-*.sh, 共用 regress-lib.sh; 压力/soak 脚本; 全量三档入口 regress-all.sh) 与老发行版构建 (build-trixie.sh / Containerfile.trixie)
                              体检与回归的选跑/断言/root 要求见 AGENTS.md 的"提交前检查"一节与各脚本头部; 构建用法见 docs/OPERATIONS.md
 deploy/install.sh            自包含安装: 二进制/配置/PSK/服务单元 (不覆盖已有配置与密钥; --profile 装多实例之一)
 deploy/run.sh                读 ga.conf → 装 RST 抑制规则 (nft / iptables) → exec bin/ga; GA_DRY_RUN=1 只打印命令行; 带 profile 时锚到 profiles/<name>/
@@ -156,6 +159,7 @@ deploy/ga-server.service     systemd 单元 (ambient capabilities, 不以 root �
 deploy/ga-client@.service    客户端单元模板 (systemd 实例名即 profile; 同样不以 root 跑, 关掉启动限流, 多一个低端口能力)
 deploy/lib.sh                配置解析与防火墙后端选择 (run.sh / teardown.sh 共用)
 deploy/teardown.sh           撤掉 RST 抑制规则; 幂等且永不失败, 由 ExecStopPost 调用
+deploy/ga-server.conf.example / ga-client.conf.example  两端配置模板
 docs/                        见 README.md 开头的文档表, 各文件用途不在这里重复
 ```
 
@@ -177,11 +181,11 @@ QUIC 唯一值钱的是"与标准生态互通", 而本项目对端唯一, 客户
 替换成 32 字节 PSK + 临时 X25519 + ChaCha20-Poly1305 + 64 位计数器 + 重放窗口 (与 WireGuard 同形状).
 **代价**: 没有标准互操作; 前向保密靠握手带临时 DH (已实现).
 
-**帧开销与块摊薄**: 记录帧是 `12 B 头 + 16 B tag` (每帧 28 B); 块模式让一次 AEAD 覆盖
-整块, tag 摊成 `16/k`, 头变成 11 B 片头. `ga fec-sim` (2540 kbps, 120 B 包, 12 ms 块)
-实测上线/载荷: m=0/1/2/3 分别 1.02x/1.19x/1.36x/1.53x. 但有一个反例: 12 B 的小包
-自成一块会走 k=1, 片长下限 64, m=3, 变成 4 x 74 = 296 B (24 倍) — 省头的前提是块里
-装的是聚合流量, 不是每包一块.
+**帧开销与块摊薄**: 记录帧是 `20 B 外层头 (seed 8 + masked 12, 其中 masked 含 kind 与 11 B 内层) + 16 B tag`
+(每帧 36 B); 块模式让一次 AEAD 覆盖整块, tag 摊成 `16/k`, 每片线上占用是 `20 B 外层头 + 片体`.
+`ga fec-sim` (2540 kbps, 120 B 包, 12 ms 块) 实测上线/载荷: m=0/1/2/3 分别
+1.04x/1.21x/1.38x/1.55x. 但有一个反例: 12 B 的小包自成一块会走 k=1, 流类片长下限 64,
+m=3, 变成 4 x (20 + 64) = 336 B (28 倍) — 省头的前提是块里装的是聚合流量, 不是每包一块.
 
 ### fakeTCP 是默认线缆, 但没有运行时迁移
 原计划是"默认 UDP, 检测到黑洞再切 fakeTCP". 这个方案有循环依赖: **UDP 被完全黑洞时握手都过不去,
@@ -283,9 +287,10 @@ shard_max, interleave, fb_ms, target_ppm, crit_gap_ms), RESP 回显**实际生�
 被算成了丢块).
 
 **突发**: 实测整块失效率明显高于 `p^(m+1)` 时, 说明副本是一起丢的. 阈值减半
-(更早升档) 且禁止降到 0. 突发判定要求至少 3 块丢样本, 否则"丢 1 块"就能翻面.
+(更早升档) 且禁止任何降档. 突发判定要求至少 3 块丢样本, 否则"丢 1 块"就能翻面.
 
-**代价**: 控制环每 2.5s 才动一次, 链路形状快速变化时会晚一拍; 累计量的差分对
+**代价**: 稳态下控制环每 2.5s 才动一次 (开局 `<=20` 块丢 `>=3` 块的快升路径可提前改档),
+链路形状快速变化时会晚一拍; 累计量的差分对
 反馈丢失免疫, 但连续丢反馈会让窗口变长.
 
 ### 反馈回传累计计数器, 不回传瞬时丢包率
@@ -394,12 +399,13 @@ k=6/m=3 仍剩约 9.8% 失块, 这种链路加 m 无益, 正确动作是副本�
 语义统一到"最多付多少冗余", 而不是"现在就发多少份". 流类的上限另受 `k/2` 约束
 (m > k/2 时块延迟换来的冗余已经不如"再等一个包").
 
-### 片长上限 1427 是从线缆单包倒推的
-**代价**: 带宽倍率上升, 所以关键流限长 (`shard_max=1427` 并只对关键类启用).
-1427 是"片体 + 20 字节外层头 = 1447 ≤ 1448"倒推出来的: 1400 字节载荷加密后
-1416 B 仍能装进一片, 不会触发 `LayeredSender` 的降级. 流编码的满片从 1436 降到 1427,
-块容量略降. 改这两个数之前先让 `kMaxShardBody` 与中继默认值保持一致 — 不一致时满片会在
-线上被截断, 而截断只表现为"某些块莫名丢失".
+### 片长上限由线缆单包倒推 (硬上限 1428, 中继默认 1427)
+**代价**: 带宽倍率上升, 所以流编码也有片长上限. `kMaxShardBody = 1448 - 20 字节外层头
+= 1428`; 中继模式未显式指定时默认设 `shard_max=1427`, 给 1448 B 线缆单包留 1 字节余量.
+1400 字节载荷加密后 1416 B 仍能装进一片, 不会触发 `LayeredSender` 的降级. 流编码的满片
+从 1436 降到 1427, 块容量略降. `shard_max` 是会话级参数, 对连续流和关键类都生效. 改这两个数
+之前先让 `kMaxShardBody` 不小于中继默认值 — 默认值超过硬上限时满片会被截断, 而截断只表现为
+"某些块莫名丢失".
 
 ### 交织: 一次突发不该只砸一个块
 一块的 n 片连续上线, 一次突发会把同一块的校验片一起耗掉; 交织把相邻 d 块的片交替发.
@@ -453,7 +459,8 @@ TTL 只负责清理, 不是安全边界 — 窗口内的包仍然可以被伪造
 
 ### 会话寿命分三层: 失联, 业务闲时, 流回收
 三个窗口回答三个不同的问题, 不能合并:
-- `--idle-ms` (15s): 对端还活着吗. 双方每秒 PING, 连续 15 次没回就判定失联.
+- `--idle-ms` (15s): 对端还活着吗. 纯探测/回显直通模式下每秒 PING; 整形/FEC/中继/TCP 模式
+  PING 提到 10Hz; 判定仍是 `last_rx_ns` 超过 `--idle-ms` 没有认证帧.
 - `--business-idle-ms` (30min): 这条隧道还有用吗. PING/PONG/反馈/rekey 都不算业务帧;
   到点就结束会话, 对端的 worker/端口/流表随会话一起销毁.
 - `--flow-ttl-ms` (10min): 单条流还要不要留着. 它比会话窗口短, 因为流级回收不打断
@@ -462,8 +469,9 @@ TTL 只负责清理, 不是安全边界 — 窗口内的包仍然可以被伪造
 入口 (SOCKS5 / 静态映射) 的端口原地不动, 但也不马上连回去 — 空载重连只是白占对端
 一个 worker. 它停在"等本地流量"上, 等到本地入口真的来了 datagram 才建链: 重新解析
 `--peer` (服务端换 IP 不必重启客户端), 重新握手, fakeTCP 拿到新的 ISN. 连接失败时
-从 1s 起退避, 30s 封顶, ±20% 抖动, 成功建立会话后清零; 只有重试无意义的错误
-(PSK 不符, 本地环境坏) 才退出, 交给 systemd 的 `Restart=always`.
+从 1s 起退避, 30s 封顶, ±20% 抖动, 成功建立会话后清零; 只有启动/配置类不可恢复错误
+(PSK 文件不可读或格式错, 本地环境坏) 才退出, 交给 systemd 的 `Restart=always`. 运行期 PSK 不符
+表现为握手无响应/超时, 本地入口模式按退避重试继续.
 **代价**: 空闲后第一个包要等一次 DNS + 握手 (通常 1~2 个 RTT). 这个包不会被丢 —
 会话建立前本地入口不读 socket, 它留在内核接收缓冲里, 握手一完成就原样送出; 缓冲
 被灌满 (长时间连不上且业务持续发包) 才会丢. 本地流表在重连时清空 (服务端的新
@@ -486,13 +494,13 @@ worker 本来就没有旧流), 恢复后的第一个包会分配新的流 ID.
   该客户端. 客户端自己不会产生, 出现即 bug 或恶用. 也正因为有这个上限, 64 条的流表不可能
   被静态流占满, 所以没有"满了只能拒新流"这种合法状态 (`full`). 静态流同样受空闲 TTL
   约束: 长期不用的固定映射没有保留价值, 留着只是多一个对全网可写的出口端口.
-- 目标只收 IPv4 字面量 (沿用 `parse_addr` 的边界); 域名要等信封支持 ATYP=3 原样携带.
+- 静态映射的目标只收 IPv4 字面量 (沿用 `parse_addr` 的边界); 动态 SOCKS5 信封已支持 ATYP=3 并在出口侧解析域名.
 - 出口 socket 的绑定地址按目标选: 目标是回环 (静态映射常见 `127.0.0.1`) 时绑
   `127.0.0.1`, 其余照旧 `--relay-bind`. 绑 `0.0.0.0` 会让这个随机端口对整个网络可写:
   任何外来包都会被当成"目标的回包"塞进隧道. 动态流不做这个收窄 — 它的键是客户端
   源地址, 同一来源可能先后打回环与公网目标, 绑死回环会让后续的公网包发不出去.
 - 本地绑 `0.0.0.0` 等于把这条固定目标隧道借给整个局域网; 默认 `127.0.0.1`.
-- 服务端必须 `--relay`, 否则回的是 echo, 客户端只会累计 `bad`.
+- 服务端必须 `--relay`, 否则回的是 echo: 客户端会把原信封送回本地入口 (应用收到自己的回包), 不会累计 `bad`.
 **被否决**: 独立转发进程 (多一个 unit, 且 SOCKS5 的 UDP 会话状态与 TCP 控制连接绑定, 得
 自己实现 ASSOCIATE); 服务端反向端口映射 (会话由客户端发起, 多 worker 下"公网端口归哪个客户端"
 没有答案, 见 `ISSUES.md`).
@@ -536,9 +544,10 @@ fd. 单测钉住"成功打开后 socketpair 读到 EAGAIN 而不是 10 字节, O
 每轮两端流表归零, `[tcp-forward] accepted` 与 `[tcp]` 的 open/fail/full 对账,
 fd/RSS 不增长; 压测目标是静态映射入口本身, 与 SOCKS5 路径的 `stress-tcp-proxy.sh` 互补.
 
-### 流表用 LRU 64, 不按时间过期
-挂机, 过场动画几分钟不出包是正常的. 按时间回收会在"复活"那一刻把包送进一个已经不存在的流,
-症状是"游戏卡住但面板一切正常". 被挤掉的流再收到回包记 `noflow` 并**丢弃** —
+### 流表用 LRU 64, 空闲流另有 TTL
+LRU 只在表满时按最近使用时间淘汰; 空闲流由独立的 `--flow-ttl-ms` (默认 600s) 定时回收.
+挂机, 过场动画几分钟不出包是正常的, 所以 TTL 按分钟级设计; 被挤掉或过期后重建的流源端口会变化,
+只当清理不当安全边界. 被挤掉的流再收到回包记 `noflow` 并**丢弃** —
 猜一个进程会把 A 的回显送给 B, 双方都只觉得"偶尔抽一下", 没有任何日志能追.
 
 ### 超长 datagram 一律丢弃并计数, 绝不截断转发
@@ -549,8 +558,9 @@ fd/RSS 不增长; 压测目标是静态映射入口本身, 与 SOCKS5 路径的 
 这条链路上其实有**两道不同的天花板**, 各丢各的, 都记在 `trunc` 里:
 - **线缆/缓冲**: UDP 1500, fakeTCP 1448 (TCP 头带 12 字节 Timestamps, MSS 相应降 12).
   超过接收缓冲的 datagram 在这里丢.
-- **记录层**: `Session::kMaxPlainLen = 1400` (含 flow_id 4 + 信封头 7), 所以游戏包 ≥ 1390 B
-  在 `seal()` 处就被拒. 它比 MTU 还小, 是这条链路真正的应用层上限; 以前 seal 返回 false 与
+- **记录层**: `Session::kMaxPlainLen = 1400` (含 flow_id 4 + 信封头 7), 直通记录层下应用包 ≥ 1390 B
+  在 `seal()` 处就被拒 (FEC 块模式不走 `seal()`, 由 `BlockSender` 按 `k * shard_max - kTagLen` 的块容量约束,
+  入口 datagram 另受 `kMaxDatagram=1500` 限制); 以前 seal 返回 false 与
   "还没握手"共用一个分支, 静默丢弃, 计数不动, 现在同样计入 `trunc`.
 
 **代价**: 超过记录层上限的包直接丢, 不做分片 (真要支持得在应用层加一层分片/重组, 那是另一个特性).
@@ -566,7 +576,7 @@ fd/RSS 不增长; 压测目标是静态映射入口本身, 与 SOCKS5 路径的 
 协议刻意很土: 每条 TCP 流一个单调递增且不复用的 `stream_id`; 数据帧带字节偏移 `seq`,
 累计 ACK 只推进"已写进本地 socket 的连续字节", 接收端缓存有界乱序段并生成最多
 `kMaxSackRanges` 个合并后的 SACK 区间; 发送端据此做选择重传 (只补未 SACK 且不在队列
-里的段), 3 个重复 ACK 触发快速重传, RTO 到期只把最早几个未确认段入重传队列 (不整窗
+里的段), 3 个重复 ACK 且带非空 SACK 时触发快速重传, RTO 到期只把最早几个未确认段入重传队列 (不整窗
 倒出, 否则一次假超时就能把队列打成重传风暴). FIN 占一个序号;
 重传必须重新 seal 拿新记录层 counter, 不能重发旧密文 (会被 8192 位重放窗口当重放丢掉).
 没有流迁移或断线续传. 打开流程是 `OPEN -> OPEN_OK/ERR`: 服务端目标 TCP 连接成功后才回
@@ -619,9 +629,9 @@ ACK/SACK 覆盖的时间, 重传过的段按 Karn 跳过), 不拿 PING/PONG 的�
 ~30 Mbps). 主循环在上一轮 `cable->recv` 读到包时不立刻再 `poll`, 连续从队列取下一发.
 每个会话的 TCP 活跃流也让 `--business-idle-ms` 看到业务帧, 不会在长连接活着时把会话断掉.
 
-**失效语义**: 会话中断 / rekey 失败 / 业务空闲到点时, 所有 TCP 流收 RST 并关闭本地与
-出口 fd; 本地 SOCKS 监听不动, 下一个 CONNECT 触发按需重连. `--fec` 与 `--tcp` 可以同时
-开但互不进入对方路径. **实测** (netns fakeTCP 双向 5% 丢包 + 20ms 延迟, `--tcp-rate-kbps
+**失效语义**: 会话中断 / 业务空闲到点时, 所有 TCP 流收 RST 并关闭本地与
+出口 fd; rekey 失败/超时只丢弃 staged 新代并保留旧代, 不打断现有 TCP 流. 本地 SOCKS 监听不动,
+下一个 CONNECT 触发按需重连. `--fec` 与 `--tcp` 可以同时开但互不进入对方路径. **实测** (netns fakeTCP 双向 5% 丢包 + 20ms 延迟, `--tcp-rate-kbps
 8192`): 单流 4 KiB 回显与半关闭, 双子流并发, 目标拒绝映射 0x05, 满员拒绝后活跃流持续
 数据续命, 无数据超时回收并释放容量后新流成功; 同条件 `scripts/regress-tcp-proxy.sh` 全部通过.
 **压测** (`scripts/stress-tcp-proxy.sh`, netns fakeTCP + veth): 0 丢包 500 顺序建毁 + 160 并发
@@ -758,7 +768,8 @@ WireGuard 的形状: 换密钥只换**代**, 不碰已建立的连接. `SessionS
 
 **服务端**: 会话存在时, 外层头解不开的包交给独立的 rekey 握手 (与首次握手的 `pending` 分开).
 INIT 一处理完就把新代放进 `staged`, 不等 FINISH — FINISH 丢了也能靠对端第一帧新一代数据提升.
-握手 10s 过期, 未确认的新代作废, 旧代不动.
+握手 10s 过期 (仅针对未收到 FINISH 的 rekey 握手), 未确认的新代作废, 旧代不动; 收到 FINISH 后
+若对端第一帧新代数据一直不到, staged 会保留到下一次 rekey INIT 覆盖或会话结束.
 
 **线格式不变**: 握手帧仍是 `ga/5` 的随机定长, FINISH 仍要发. 两端必须同版本.
 
@@ -767,7 +778,7 @@ INIT 一处理完就把新代放进 `staged`, 不等 FINISH — FINISH 丢了也
 一个 rekey 周期, 并让密钥老化与游戏流量解耦. 默认 10 分钟; `0` 关闭, 非 0 时下限 1000ms
 (再小就没有稳态可言, 握手 RTT 抖动本身就在几百毫秒量级).
 
-**已知的代价**: 每代多一份展平后的重放窗 (几十 KB 量级) 与最多两代旧密钥; 换代瞬间对端可能
+**已知的代价**: 每代带 record/block 两套 8192 位重放窗 (各约 1 KB, 加随机池约数 KB) 与最多两代旧密钥; 换代瞬间对端可能
 在两代上各收到几个包, 由 `SessionSet` 按代试解. 这些都只在 rekey 窗口内发生, 稳态开销为零.
 
 ### 已做: INIT 单调时间戳防重放 (`ga/5`)
@@ -912,10 +923,10 @@ TCP 段在记录层 AEAD 之外, 构造合法形状的伪造段不需要 PSK; �
 
 **实际采用方案** (优于 cookie 往返, 且无需改帧格式之外的东西): 两端本来就有对称 PSK
 (与 WireGuard 公钥公开不同), 且可停机同步升级, 所以在 `INIT` 末尾直接加 16 字节
-`mac1 = HKDF-SHA256(salt = PSK, ikm = INIT 前缀, info = "ga/1 init-mac")[0..16]`,
-`kInitLen` 由 56 B 变为 72 B (已大于 `RESP` 68 B). `Handshake::on_init()` 在生成临时 X25519 密钥
-与变更状态之前先用 `equal_ct()` 校验 `mac1`, 不通过直接 `Step::kIgnored` 静默丢弃:
-0 次 ECDH/HKDF, 0 反射放大, 不打断 `kWaitFinish` 中的合法握手, 0 额外 RTT.
+`mac1 = HKDF-SHA256(salt = PSK, ikm = INIT 前缀, info = "ga/5 init-mac")[0..16]`,
+当前最小 `kInitLen=92` 与 `kRespLen=80` (帧总长随机落在 `[128,255]`). `Handshake::on_init()` 在生成临时 X25519 密钥
+与变更状态之前先解覆盖并校验 `mac1` (共 2 次 HKDF, 0 次 ECDH), 不通过直接 `Step::kIgnored` 静默丢弃:
+0 反射放大, 不打断 `kWaitFinish` 中的合法握手, 0 额外 RTT.
 
 **代价 / 注意**: `mac1` 改变握手线格式, 两端必须同步升级二进制, 不能灰度; 回滚也必须两端一起回滚.
 
@@ -938,7 +949,8 @@ pad 仍把控制帧统一到 80..127 B.)
 `ga/3` 分两层把它们一起收掉:
 
 - **握手**: 三帧总长统一在 `[128, 255]` 内独立均匀抽取, pad 追加在末尾. `INIT/RESP` 的
-  消息体, pad, `mac1/tag` 全部落在 `HKDF(PSK, salt, "ga/3 frame-cover")` 派生的覆盖流里,
+  消息体, pad, `mac1/tag` 全部落在 `HKDF(PSK, salt, "<version> frame-cover")` 派生的覆盖流里
+  (ga/3 时为 `"ga/3 frame-cover"`, 当前 ga/5 为 `"ga/5 frame-cover"`),
   `FINISH` 整帧 (header|tag|pad) 都被掩码. 接收侧先解覆盖再校验 `mac1`, 空闲态每个垃圾包
   花 2 次 HKDF (原为 1 次). **线上只剩 salt (16 B) 一个明文引导随机值**.
 - **会话**: record 与 shard 共用 20 B 外层头 `seed[8] | masked[12]`,
@@ -1025,14 +1037,15 @@ WireGuard 自己承认"mac2 生效前那波 INIT 照样做 ECDH". 原文: <https
 界面布局, 键位与 `--once` / `--once --recent-average` 文本格式见 `README.md` 的"实时面板"一节; 这里只记数据链路与取舍:
 
 - **数据源**: 每个进程持有一个 `MonitorHub`, 服务端每个 worker 一个槽位, 客户端单槽;
-  在 `--stats-ms` 采样时刻 (默认 2s) 把面板同口径的计数装成 `SlotSnapshot` 发布;
+  在 `min(--stats-ms, --log-ms)` 采样时刻 (默认 2s) 把面板同口径的计数装成 `SlotSnapshot` 发布;
   journald 面板按独立的 `--log-ms` (默认 10s) 打印, 两者共用同一次采样. 主循环只做一次短互斥
   拷贝, 不碰 socket; 展示与日志不会出现两套口径.
 - **推送**: `WatchServer` 独立线程监听 `AF_UNIX`, 每次 epoch 变化把整份快照按长度前缀推送
   给所有已连接 watcher; 新连接立刻收到当前帧. 消息用 `GAW1` + 协议版本 + build id 校验,
   只支持同版本二进制 (与仓库"两端同版本"约束一致). 权限 `0660`, 只读无命令面.
 - **失败边界**: 监控是旁路观测, `--watch-socket` 绑定失败时打印 `[monitor] disabled: ...`
-  后继续服务隧道, 不因为看板拖垮数据面; watch 端连不上/版本不符明确报错并非 0 退出.
+  后继续服务隧道, 不因为看板拖垮数据面; `ga watch --once` 连不上/版本不符明确报错并非 0 退出,
+  交互模式在界面显示 disconnected/build mismatch 并自动重连/尝试 re-exec.
   部署单元用 `RuntimeDirectory=ga-server` / `ga-client-%i` 建 `/run/ga-*` 目录.
 - **终端与内存**: 终端用纯 `termios` + ANSI 256 色 + UTF-8 制表符/块字符/Braille 点阵 (仅 libc,
   不引 ncurses), 全屏 alternate screen, 原始按键输入. 历史只存 watch 端内存, 不增加守护进程

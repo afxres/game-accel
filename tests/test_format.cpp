@@ -38,7 +38,7 @@ TEST_SUITE("format") {
     CHECK(bytes_str(1023) == "1023B");
     CHECK(bytes_str(1024) == "1.0KB");
     CHECK(bytes_str(1536) == "1.5KB");
-    // 档位切换按字节判断, 数值本身按 1 位小数四舍五入.
+    // 档位切换按字节判断, KB/MB 1 位小数, GB/TB/PB 2 位小数.
     CHECK(bytes_str(1024ull * 1024 - 1) == "1024.0KB");
     CHECK(bytes_str(1024ull * 1024) == "1.0MB");
     CHECK(bytes_str(3ull * 1024 * 1024 * 1024) == "3.00GB");

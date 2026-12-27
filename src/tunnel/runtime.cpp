@@ -26,8 +26,8 @@ namespace ga::tunnel {
 
 using ga::cli::TunnelArgs;
 
-// 握手重传的抖动. 固定 200ms 重发完全相同的字节, 本身就是一条不依赖载荷
-// 内容的行为指纹. 这里只改发送时刻, 不改内容 — 重传必须逐字节相同,
+// 握手重传的抖动. 固定间隔重发完全相同的字节, 本身就是一条不依赖载荷
+// 内容的行为指纹. 这里只改发送时刻 (150-400ms), 不改内容 — 重传必须逐字节相同,
 // on_init 靠"字节相等"识别重传并原样重发 RESP.
 double retry_jitter_ms(double lo, double hi) {
   static thread_local std::mt19937_64 rng{std::random_device{}()};
@@ -54,7 +54,7 @@ std::string peer_path_key(const sockaddr_storage& addr) {
 }
 
 // 块的公共参数. 两端必须完全一致: k/m/类别每片都带, 对不上会在接收侧被当成
-// 参数自相矛盾而丢; shard_max 只在发送侧用, 但两端不一致会让一端的"合格片"
+// 参数自相矛盾而丢; shard_max 两端都用于校验/切块, 不一致会让一端的"合格片"
 // 在另一端超长.
 //
 // ga/4 起这份参数不再各自配置: 客户端把策略写进握手的会话选项, 服务端按
@@ -98,8 +98,9 @@ ga::wire::FecParams fec_params_from_args(const TunnelArgs& args) {
 }
 
 // 中继模式的尺寸默认值: 抬到 1427 让 1400 字节的载荷仍走关键类 k=1 副本,
-// 不触发降级 (推导见 docs/DESIGN.md 的"片长上限 1427 是从线缆单包倒推的"一节).
-// 不覆盖用户显式写的 --shard-max; 只在客户端生效, 服务端跟随协商结果.
+// 不触发降级 (推导见 docs/DESIGN.md 的"片长上限由线缆单包倒推 (硬上限 1428,
+// 中继默认 1427)"一节). 不覆盖用户显式写的 --shard-max; 只在客户端生效,
+// 服务端跟随协商结果.
 void apply_relay_defaults(TunnelArgs* args) {
   const bool relay_path = args->relay || args->socks5_port != 0 ||
                           !args->udp_forwards.empty() ||

@@ -6,9 +6,9 @@
 
 #include "wire/rtt_threshold.h"
 
-// 发送速率的共享探测/退让逻辑: UDP stream 的 SendPacer 与 TCP 流代理各持有
-// 一个实例, 喂同一个来源的 PING/PONG RTT 样本和同样的 feedback 周期.
-// 它只算速率与死线, 不碰队列, 令牌桶与线上协议.
+// 发送速率的共享探测/退让逻辑: 生产路径由 LinkBudget 持有一个实例, SendPacer
+// (含直通中继的 RecordPacer) 与 TCP 流代理共用; 独立 SendPacer 回退用法各自持有
+// 一个实例. 它只算速率与死线, 不碰队列, 令牌桶与线上协议.
 //
 // 形状是"积压 + RTT 干净才慢慢抬, RTT 越线先暂停/轻削, 连续或严重越线乘性
 // 退让, 之后冷却一段时间才继续探". 丢包本身不是这里的核心信号: 丢包时队列
@@ -26,7 +26,7 @@ struct RateProbeConfig {
   double growth = 1.10;
   double growth_add_bps = 40'000.0;
   double backoff = 0.5;
-  // RTT 越线阈值与路径抖动余量由 RttThresholdModel 维护.
+  // RTT 基线与越线阈值由 RttThresholdModel 维护; 抖动只作诊断, 不进阈值.
   RttThresholdConfig threshold{};
   // 拥塞保持与最短退让间隔: 防止单个窗口里重复乘性退让.
   std::int64_t congestion_hold_ns = 1'000'000'000;

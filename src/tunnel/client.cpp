@@ -89,7 +89,7 @@ constexpr int kReconnectMaxMs = 30000;
 }  // namespace
 
 // 客户端一次会话尝试的结局. 代理/映射模式下 kRetry 走进程内重连 (重新解析
-// --peer, 重新握手, 重建线缆); 只有重试无意义的错误才 kFatal 退进程.
+// --peer, 重新握手, 重建线缆); 只有启动/配置类不可恢复错误才 kFatal 退进程.
 enum class SessionEnd { kProbeDone, kRetry, kFatal };
 
 namespace {
@@ -639,7 +639,7 @@ void TunnelClient::init_session_state() {
   update_link_metrics(tx.get(), &link_win, 0, 0, -1.0, cable->tx_ip_bytes(),
                       cable->rx_ip_bytes(), t0_ns, &link_metrics);
   // PING 与反馈, 面板同在主循环顶部按时钟发. 放在 recv 超时分支里会被
-  // 线缆的收包节奏绑住: 块模式下 recv 每 3ms 一次, PING 混在里面发,
+  // 线缆的收包节奏绑住: 旧实现块模式下 recv 周期很短, PING 混在里面发,
   // 一旦线缆层在忙乱序段, PING 就永远发不出去 — 而它本该是独立于
   // 流量的定时控制帧.
   // 整形器打开后改成 10Hz (见 serve_one_client 的同一处注释).
@@ -1064,8 +1064,8 @@ void TunnelClient::poll_local_socks5(std::int64_t tns) {
   //
   // 必须先于 tx->poll:
   // 这一轮收进来的包能在同一轮发出去,
-  // 否则每个游戏包都要白等一整轮 (块模式 3ms,
-  // 直通模式 20ms).
+  // 否则每个游戏包都要白等一整轮 (块模式攒批死线,
+  // 直通模式下一个事件/兜底 250ms).
   if (socks5 != nullptr) {
     socks5->poll(tns);
     // 会话没建立起来时不要把 datagram
@@ -1460,7 +1460,7 @@ TunnelClient::ProbeStep TunnelClient::send_timers_and_probe(double now,
     // 不复用旧状态. 时刻抖动, 字节不变.
     next_init = now + retry_jitter_ms(150.0, 400.0);
   }
-  // FINISH 未被确认: 每 200ms 重发一次. 对端在收到 FINISH
+  // FINISH 未被确认: 每 150-400ms 抖动重发一次. 对端在收到 FINISH
   // 之前会静默丢弃我们所有数据帧 — 不重发的话,
   // 客户端会带着一个"对端不存在"的会话一直等到 --idle-ms (默认 15s) 才发现,
   // 期间游戏流量全黑洞.
@@ -2122,8 +2122,9 @@ int TunnelClient::run(int argc, char** argv, const char* build_rev) {
   // 否则游戏看到的是"连接被拒" 而不是"卡一下".
   // 会话失败也不退出进程靠 systemd 重试 —
   // 那样本地监听会消失再出现,
-  // 重试间隔还不受控. 只有 PSK
-  // 不符这类重试无意义的错误才退出.
+  // 重试间隔还不受控. 启动/配置类不可恢复错误 (PSK 文件不可读/格式错)
+  // 才退出; 运行期握手超时/PSK 不符会按退避重试.
+  // (仅本地入口模式如此; 纯探测模式握手超时直接退出失败.)
   monitor_hub = std::make_unique<ga::monitor::MonitorHub>(
       ga::monitor::Role::kClient, 1, build_rev);
   start_watch_socket(args, monitor_hub.get(), &watch_server);

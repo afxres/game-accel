@@ -6,8 +6,8 @@
 # 判定:
 #   · 加丢包之前 hbloss 必须是 0.00% (把在途 PING 算成丢包就会在这里露出来);
 #   · 双向 20% 丢包后, 丢包阶段至少一个日志窗口的 hbloss 落在 10%~70% (PING 与
-#     PONG 各丢 20%, 理论 36%; 1Hz 采样下 10 秒窗口只有约 10 个样本, 单个窗口
-#     偶尔会抽到全通, 所以看多个窗口, 只要命中一个就证明 hbloss 在报丢包);
+#     PONG 各丢 20%, 理论 36%; 该客户端带 --socks5 走 10Hz PING, 10 秒窗口约 100 个
+#     样本, 仍会出现窗口波动, 所以看多个窗口, 只要命中一个就证明 hbloss 在报丢包);
 #   · rtt 仍然有值, 说明探活链路没断.
 #
 # 初始握手在装 tc 之前完成: fakeTCP 的 SYN 重传是秒级, 先压丢包就变成赌握手能不成.
@@ -93,9 +93,9 @@ PRE_COUNT=$(grep -cE '^\[client CABLE\]' "$LO" || true)
 ip netns exec ga-srv tc qdisc add dev gsrv0 root netem loss "${LOSS}%"
 ip netns exec ga-cli tc qdisc add dev gcli0 root netem loss "${LOSS}%"
 
-# 默认日志窗口 10s; 再等 32s 让丢包阶段的多个日志周期落盘. 1Hz 心跳在 10s
-# 窗口里只有约 10 个样本, 20% 双向丢包下偶尔会抽到全通 (0.00%); 只看最后
-# 一行会把统计波动误判成回归, 因此对丢包阶段的所有窗口判定.
+# 默认日志窗口 10s; 再等 32s 让丢包阶段的多个日志周期落盘. 该客户端带 --socks5
+# 走 10Hz PING, 10s 窗口约 100 个样本, 仍会有窗口波动; 只看最后一行会把统计波动
+# 误判成回归, 因此对丢包阶段的所有窗口判定.
 sleep 32
 
 POST_LINES=$(grep -E '^\[client CABLE\]' "$LO" | tail -n +"$((PRE_COUNT + 1))")

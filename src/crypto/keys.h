@@ -42,8 +42,9 @@ std::string psk_to_hex(const Psk& psk);
 
 // HKDF-SHA256, 一次调用完成 Extract + Expand.
 //
-// 本协议里 salt 恒为 PSK (HMAC 的密钥), ikm 恒为"临时公钥共享秘密 || 会话
-// 转录哈希", info 是用途标签. 这样每次会话的密钥都不同, 且密钥之间相互独立.
+// 会话密钥派生用 PSK 作 salt, "临时公钥共享秘密 || 会话转录哈希"作 ikm;
+// 外层头键用全零 salt + 会话密钥作 ikm; info 始终是用途标签.
+// 这样每次会话的密钥都不同, 且密钥之间相互独立.
 bool hkdf(std::span<const std::uint8_t> salt, std::span<const std::uint8_t> ikm,
           std::span<const std::uint8_t> info, std::span<std::uint8_t> out);
 

@@ -489,9 +489,10 @@ bool ServerSession::check_idle(std::int64_t tns) {
                 static_cast<double>(silent_ms));
     return false;
   }
-  // 业务闲时. 上面的判据问"对端还活着吗" — 两端每秒 PING, 所以健康但空载
-  // 的隧道永远不会触发它. 这一项问"这条隧道还有用吗": 半小时没有一帧数据
-  // 就结束会话, worker 回池子等下一个人, 端口/流表随会话一起销毁. 0 = 关闭.
+  // 业务闲时. 上面的判据问"对端还活着吗" — PING/PONG 持续刷新 last_rx_ns,
+  // 所以健康但空载的隧道永远不会触发它. 这一项问"这条隧道还有用吗":
+  // 半小时没有一帧数据 就结束会话, worker 回池子等下一个人,
+  // 端口/流表随会话一起销毁. 0 = 关闭.
   if (session != nullptr && args.business_idle_ms > 0) {
     const auto business_silent_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -568,7 +569,7 @@ void ServerSession::wait_for_events(std::int64_t& tns) {
 
 void ServerSession::relay_down(std::int64_t tns) {
   // 目标 → 客户端. 必须先于 tx->poll: 排在它后面的话, 每个回复都要多等
-  // 一整轮 (块模式 3ms, 直通模式 250ms), 而 250ms 在游戏里就是一条命.
+  // 一整轮 (块模式攒批死线, 直通模式兜底 250ms), 而 250ms 在游戏里就是一条命.
   //
   // 每轮上限 64 个: 不限的话, 一个高速率目标 (比如 200pps 的语音) 能把主循环
   // 钉在这里, 而攒块, 反馈, 探活全在同一轮里推进 — 那会表现为"加了中继之后

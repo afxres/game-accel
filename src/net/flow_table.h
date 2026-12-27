@@ -5,9 +5,10 @@
 
 // 多路复用流表的准入与淘汰策略.
 //
-// 表本身在 main.cpp (两端各一张, 键是流 ID), 但"谁不许进来, 该淘汰谁"是纯
-// 策略, 抽出来是为了能单测: 这块一旦错, 症状是静默的 — 静态流被淘汰等于让
-// 游戏服看到一个全新的源端口, 而面板上一切正常.
+// 表本身在 tunnel/client.cpp 与 tunnel/server.cpp / exit_relay.cpp (两端各一张,
+// 键是流 ID), 但"谁不许进来, 该淘汰谁"是纯 策略, 抽出来是为了能单测:
+// 这块一旦错, 症状是静默的 — 静态流被淘汰等于让 游戏服看到一个全新的源端口,
+// 而面板上一切正常.
 namespace ga::net {
 
 // 静态流 (`--udp-forward`) 的硬上限. 两端共用: 客户端不允许建第 17 条
@@ -28,7 +29,7 @@ inline constexpr bool pinned_admissible(std::size_t pinned_count) {
 //
 // 严格大于才算过期: 恰好等于 TTL 时多留一个采样周期, 比提前一秒杀掉正在用的
 // 流便宜. 两端各扫自己那张表, 判定规则必须一致 (见 docs/DESIGN.md 的
-// "流表用 LRU 64, 不按时间过期"一节).
+// "流表用 LRU 64, 空闲流另有 TTL"一节).
 inline bool flow_expired(std::int64_t now_ns, std::uint64_t last_ns,
                          std::int64_t ttl_ns) {
   return now_ns - static_cast<std::int64_t>(last_ns) > ttl_ns;

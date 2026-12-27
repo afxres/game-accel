@@ -28,7 +28,7 @@ inline constexpr std::uint8_t kFrameShard = 4;
 // 擦除率算成流量的擦除率, 再喂给控制环就是拿假数据调参.
 enum TrafficClass : std::uint8_t {
   kClassStream = 0,    // 连续流: 块编码, 倍率由控制环给
-  kClassCritical = 1,  // 关键小包: k=1 + 校验片, 等价 4 副本
+  kClassCritical = 1,  // 关键小包: k=1 + 0..3 自适应校验片 (最多 4 份)
 };
 // 会话级模式, 不上线到片头: 片头仍然只允许 kClassStream / kClassCritical,
 // 接收侧按每块的 cls 解码; 发送侧在 adaptive 模式下按实测为每块选编码.

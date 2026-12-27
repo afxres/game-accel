@@ -12,8 +12,8 @@
 # A. 发完 SYN 约 1s 后 (idle_ms 还没到):
 # - 日志里不能出现 "cable open failed"(那是 kEnvBroken 的日志, 说明
 # 又一个"对端行为被当成环境坏了"的回归);
-# - "opening faketcp" 行数必须 > worker 数 — 证明至少一个 worker 真的
-# 从 open() 里提前回来了. 没有超时参与, 所以这只能是 RST 路径.
+# - 启动期 "opening faketcp" 应恰好每个 worker 一行 (握手期 RST 不刷 opening,
+# 场景是否触发改由进程在 idle 超时前仍存活判断, 见脚本主体注释).
 # B. 再等 idle_ms + 2s: 进程必须还活着. 修复前 fatal 标志会让所有 worker
 # 在各自 open() 超时返回后退出; 只查 A 阶段会在"还有 worker 没返回"时
 # 漏判.

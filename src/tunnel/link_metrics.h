@@ -14,18 +14,21 @@ std::uint64_t delivered_of(std::uint64_t total, double loss);
 
 // 链路健康指标: 瞬时值给 watch 快照, 日志只用窗口平均 (窗口长度 = log_ms).
 struct LinkMetrics {
-  double rtt_ms = -1.0;          // 最近一次 PING/PONG (快照用)
-  double rtt_10s_ms = -1.0;      // 最近一个日志窗口的平均 (日志用)
-  bool closs_10s_known = false;  // 关键流交付丢包 (post-FEC, 日志窗口)
+  double rtt_ms = -1.0;      // 最近一次 PING/PONG (快照用)
+  double rtt_10s_ms = -1.0;  // 最近一个日志窗口的平均 (日志用)
+  bool closs_10s_known =
+      false;  // 块层残余丢包 (post-FEC, 日志窗口; adaptive 为两类合计)
   double closs_10s = 0.0;
-  bool rloss_10s_known = false;  // 关键流片级丢包 (pre-FEC, 日志窗口)
+  bool rloss_10s_known =
+      false;  // 块层片级丢包 (pre-FEC, 日志窗口; adaptive 为两类合计)
   double rloss_10s = 0.0;
   // 严格全量外层包丢失率: 在片级擦除的基础上, 把"整块一片都没到"的块按 n 片
   // 补回分子和分母. 接收侧看不见那些块, 只有发送侧知道自己封过多少块.
   bool ploss_10s_known = false;
   double ploss_10s = 0.0;
   // 心跳丢包 (PING/PONG 对账, 日志窗口). 直通模式没有块层, 这是唯一能看见
-  // 线缆丢包的观测; 1Hz 采样下窗口样本数随 log_ms 缩放, 分辨率有限.
+  // 线缆丢包的观测; 纯探测/回显 1Hz 或整形/中继/TCP 10Hz 采样下窗口样本数随
+  // log_ms 缩放, 分辨率有限.
   bool hbloss_10s_known = false;
   double hbloss_10s = 0.0;
   // 本端最近一个采样周期的线速 (Mbps), 按底层 IP 包字节算 (含 IP/传输层头),

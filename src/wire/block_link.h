@@ -71,19 +71,20 @@ struct BlockConfig {
   std::uint16_t target_ppm = 8000;
   // 单片上限, 受路径 MTU 约束. 片头另算. 超过 kMaxShardBody 会被构造时夹住.
   std::size_t shard_max = 1200;
-  // 单片下限. 它挡的是"12 字节载荷也切成 6 片, 每片 5 字节, 片头 10 字节"
+  // 单片下限. 它挡的是"12 字节载荷也切成 6 片, 每片 5 字节, 片头 11 字节"
   // 这种荒谬情形 — 那不是 FEC, 那是把带宽换成幻觉.
   //
   // 关键流要把它调小: k=1 时"切成几片"已经由 k 定死, 下限就只剩"补多少零".
-  // 64 的下限会让 12 字节输入包变成 4×75=300 字节, 比 3 副本该有的开销贵一倍.
+  // 64 的下限会让 12 字节输入包变成 4×(20+64)=336 字节 (最多 4 份), 比 3
+  // 副本该有的开销贵一倍.
   std::size_t shard_min = 64;
   // 一块最多等多久. 这是 FEC 加给每一个包的固定延迟, 也是它全部的代价.
   //
   // 但它只在"死线之前真能等来第 2 个包"时才是代价, 否则是纯税. 所以它是一个
   // 上限, 不是定值: 运行期用实测的入包间隔 (BlockStats::gap_ns) 复核, 间隔一旦
-  // 不小于它就自动退化成 0 (见 BlockSender::hold_ns). 默认 4ms, 双方向最多
-  // 8ms, 也就是 120 tick 模式下的一帧; 120/128 tick 的包间隔已不小于 4ms,
-  // 不会进池等待.
+  // 不小于它就自动退化成 0 (见 BlockSender::effective_hold_ns). 默认 4ms,
+  // 双方向最多 8ms, 也就是 120 tick 模式下的一帧; 120/128 tick 的包间隔已不小于
+  // 4ms, 不会进池等待.
   //
   // 判据是闭式的: 可用的 k ≤ 延迟预算 / 包间隔. 想让 k 变大, 只能加预算,
   // 不能靠调这个数 — 它只能在"等了也没用"时把税退回来.
@@ -369,7 +370,7 @@ struct LayeredObservation {
   double critical_loss = 0.0;
   std::uint64_t crit_lost = 0;
   // 关键流的片级对账 (pre-FEC), 反馈里原样带回的累计值: 应有片数 / 缺失片数.
-  // 它回答"在 4 副本之前丢了多少", 和 critical_loss (交付对账, post-FEC) 是
+  // 它回答"在 FEC 恢复之前丢了多少", 和 critical_loss (交付对账, post-FEC) 是
   // 两个不同的问题. 整块全丢不在这个口径里 (接收侧看不到没出现过的块),
   // 那部分只有 critical_loss 能看见.
   std::uint32_t crit_expected = 0;
@@ -453,8 +454,8 @@ class LayeredSender {
   // 两条流里更早的那个死线.
   std::int64_t next_deadline_ns(std::int64_t now_ns) const;
 
-  // 只有连续流吃控制环. 关键流是固定档: 它的形状是 k=1, 控制环能调的只有 m,
-  // 而 m 由"想达到多低的失效率"直接定, 不是解方程解出来的.
+  // 连续流由 LossMonitor 控制倍率; 关键流由 CriticalParityController 按目标
+  // 残损率与交付前沿控制 0..max_m 副本.
   void on_feedback(const Feedback& fb, std::int64_t now_ns);
 
   BlockSender& stream() { return stream_; }
@@ -593,7 +594,7 @@ class BlockReceiver {
   std::int64_t next_deadline_ns(std::int64_t now_ns) const;
 
   // 产出一份观测, 交给对端. 观测在接收侧算, 因为只有这里知道"缺了什么".
-  // 调用频率由上层定 (20–50ms 一次), 本层不持有时钟.
+  // 调用频率由上层定 (默认 fb_ms=200ms, 可配 10..1000ms), 本层不持有时钟.
   Feedback feedback(std::int64_t now_ns);
 
   const metrics::Snapshot& snapshot(std::int64_t now_ns) {
@@ -602,8 +603,8 @@ class BlockReceiver {
   const BlockStats& stats() const { return stats_; }
 
  private:
-  // 槽位数必须容得下"宽限期 × 块速率". 120ms × 500 块/s = 60 个并发块,
-  // 再留四倍余量给突发与交织暂存. 给小了的症状不是报错, 是擦除率的分母
+  // 槽位数必须容得下"重组死线 + 宽限期 × 块速率". 默认各 60ms, 500 块/s 约 60
+  // 个并发块, 再留余量给突发与交织暂存. 给小了的症状不是报错, 是擦除率的分母
   // 悄悄变小 (被覆盖的槽位没结算), 表现为"链路明明很烂, 估计却很干净".
   static constexpr std::size_t kSlots = 256;
 
@@ -643,9 +644,9 @@ class BlockReceiver {
   // 观测结算: 宽限期结束时把"这一块收到过几片"记进观测层, 然后释放槽位.
   void finalize(Slot* s, std::int64_t now_ns);
 
-  // 每类一份累计计数器. 反馈只带连续流那一份去驱动控制环, 关键流那一份只用来
-  // 显示 — 把关键流喂进控制器会得到一张腐烂的估计: 它的块只有 1 个数据片,
-  // 擦除率永远落在 0 / 25 / 50 / 75 这几档上, 等于往方程里塞噪声.
+  // 每类一份累计计数器. 连续流驱动 LossMonitor, 关键流驱动
+  // CriticalParityController, 两类分开统计避免把 k=1
+  // 关键块的片级擦除率混进连续流控制环.
   struct ClassTally {
     std::uint32_t blocks = 0;
     std::uint32_t blocks_lost = 0;

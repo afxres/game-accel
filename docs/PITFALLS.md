@@ -14,7 +14,7 @@
 | `rx` 完全不涨 | 包根本没到 (防火墙 / 路由 / BPF / 端口错) |
 | `bad` 在涨 | 头和预期不符 (四元组, seq, GSO 拆包) |
 | `crit` 少一两个但业务正常 | 单包记账滞后, 不是丢包 |
-| `trunc` 在涨 | 收到 >1500 B 的 datagram, 被丢弃 (发送方问题, 不是链路) |
+| `trunc` 在涨 | 收到 >1500 B 的 datagram, 或直通记录层明文 >1400 B (应用载荷 >=1390 B) 被丢弃 (发送方问题, 不是链路) |
 
 字段是英文缩写 (`rx` 收包 / `dlv` 交付 / `tx` 发帧 / `bad` 畸形), 完整对照表见 `README.md` 的"日志字段"一节.
 
@@ -82,8 +82,9 @@ FINISH 一丢 (fakeTCP 会吞乱序 payload, 重连风暴时更常见), 就永�
 1. **线缆缓冲**: 内核 `recvfrom` 默认只拷前 1500 B 并**如实返回 1500**, 调用方看不出原包更大;
    截断包照常封信封, 进 FEC, 送对端, 只在 AEAD 处因片长与 tag 不匹配而失败. 两处入口都要查:
    客户端 BND 口, 服务端每流出口.
-2. **记录层上限**: `Session::kMaxPlainLen = 1400` (含 flow_id 4 + 信封头 7), 所以游戏包
-   ≥ 1390 B 在 `seal()` 处就被拒. 以前失败与"还没握手"共用一个 `else if`, 静默丢弃 —
+2. **记录层上限**: `Session::kMaxPlainLen = 1400` (含 flow_id 4 + 信封头 7), 所以直通记录层下游戏包
+   ≥ 1390 B 在 `seal()` 处就被拒 (FEC 块模式不走 `seal()`, 受块容量 `k * shard_max - kTagLen` 约束).
+   以前失败与"还没握手"共用一个 `else if`, 静默丢弃 —
    现场形态是"flows 1, up 0, down 0, 什么计数都不动".
 **处置**: 不可信入口一律按 `MSG_TRUNC` 收, 超长即丢并计 `trunc`; seal 被拒同样计 `trunc`.
 接收缓冲保持 1500 就够: 块模式下装的是片 (≤ `shard_max`), 直通模式下装的是记录
@@ -193,15 +194,16 @@ PONG), 但同一轮算出的 `wait_until` 还包含线缆的延迟 ACK 定时器
    短命回显, **不能当常驻服务**. 跨机验证改用 `ga socks-probe echo --port <n> --seconds <n>`
    (同一个子命令还带 `probe`, 能真走一遍 SOCKS5 并校验回程地址).
 3. **镜像里没有 `tcpdump`**. netns 内抓包用 Python 起 `AF_PACKET` socket.
-4. **node-a 必须用它的 IPv4 地址连**: fakeTCP 是 `AF_INET` raw socket, 而同一台机器上还挂着别的
-   地址族 (IPv6 隧道, WireGuard). 用域名或 IPv6 连过去, 握手会一直在超时里打转.
+4. **node-a 的 `--peer` 解析结果必须是 IPv4**: fakeTCP 是 `AF_INET` raw socket, 而同一台机器上还挂着别的
+   地址族 (IPv6 隧道, WireGuard). `--peer` 支持域名 (按 `AF_INET` 解析, 每次重连重新解析),
+   IPv6 字面量会在解析阶段直接失败.
 5. **`User=ga` 但没建用户** → `217/USER`; **psk 是 `0600 root`** → 进程起来但 `cannot open psk file`.
    `install.sh` 现在会建用户并 `chown ga:ga`.
 6. **防火墙规则写成 INPUT 就自断隧道**: 必须拦**出向**的 RST (`-A OUTPUT ... --tcp-flags RST RST -j DROP`).
    入向那条丢的是对端发来的隧道数据本身, 症状正是"两边都在发, 都没日志, 就是不通".
 7. **客户端被 SIGTERM 杀掉** → 服务端认领槽要等 `--idle-ms` (默认 15s) 才释放, 这期间同源端口重连
    卡在 `opening faketcp`. 当时的处置只能 `systemctl restart ga-server`.
-   **已修 (`4dd848a`):** `AcceptGate` 对已静默 ≥3s 的槽允许同 `ip:port` 新 SYN
+   **已修 (`4dd848a`):** `AcceptGate` 对已静默 ≥3s 的已认证槽 (未认证槽为 2s) 允许同 `ip:port` 新 SYN
    安全抢占, SIGKILL 后 3.3s 同四元组重连可立即接管 (20/20). 保留本条作历史记录.
    注意这条和下面的**第 5 节**是同一个场景的两个表现: 卡住的是认领槽, 炸掉的是致命性误判.
 8. **systemd 启动限流**: 默认 10 秒 5 次失败就锁 `failed` 且不再重试. 客户端单元已 `StartLimitIntervalSec=0`;
@@ -216,7 +218,7 @@ PONG), 但同一轮算出的 `wait_until` 还包含线缆的延迟 ACK 定时器
 ## 4. 测试方法本身的坑
 
 1. **探针 `echo` 模式不是客户端**: 它在本机起回显服务, 不发 SOCKS5 请求. 等 40 秒什么都不动就是
-   用错了. 真正发请求的是 `probe <proxy> <target> <count> <interval>`.
+   用错了. 真正发请求的是 `socks-probe probe --proxy <ip:port> --target <ip:port> --count <n> --interval <s>`.
 2. **测配置校验必须改配置文件**: `FW_BACKEND=pf ./run.sh` 显示"通过"是假象 — 配置只从 `ga.conf` 读,
    不看环境变量. 那次测到的是 shell 环境, 不是脚本逻辑.
 3. **直通模式没有 `[FEC]` 块面板**: 客户端只有 `[CABLE]` 周期行 (开了 `--tcp` 或中继整形器时
@@ -262,8 +264,8 @@ return idle_no_peer ? 0 : -1;
 握手超时 / 握手期被 RST 都是 `kNoPeer`, 回池子继续等; 只有 socket/bind/BPF/权限/源地址这类
 `kEnvBroken` 才致命. `serve_one_client` 的 `int(-1)` 约定同时换成 `ServeResult{kDone,kFatal}`,
 "空闲 worker 不打日志"也改成按类型判, 不再依赖文案.
-回归脚本 `scripts/regress-open-fatal.sh` (root, 约 6 秒): 手工发 SYN 让本机内核回 RST —
-同一脚本修复前 `FAIL[B]: 服务端进程已退出`, 修复后 `PASS: 进程存活; 13 行 opening(worker=8)`.
+回归脚本 `scripts/regress-open-fatal.sh` (root, 约 10 秒): 手工发 SYN 让本机内核回 RST —
+同一脚本修复前 `FAIL[B]: 服务端进程已退出`, 修复后 `PASS: 进程存活; 启动期 8 行 opening(worker=8); 无环境错误`.
 
 **教训**: 这里错的方向不是"漏了一个判断", 是"用了一个会静默失效的判断". 字符串匹配的判据在日后
 改文案, 加错误分支时不会报错, 只会把八个 worker 一起带走 — 和本文件开头那句"最贵的 bug 都是
@@ -286,11 +288,11 @@ return idle_no_peer ? 0 : -1;
 ## 7. 客户端驱动的 FEC: 五个只看日志会读错的地方
 
 1. **服务端报 `--fec is a client-side option`**. 不是二进制坏了, 是配置里还给服务端留了
-   `FEC=1` / `FEC_K` / `FEC_M` / `FB_MS` / `CRIT_GAP_MS` / `RELAY_CLASS`. 块参数是每会话的, 由客户端在握手里
+   `FEC=1` / `FEC_K` / `FEC_M` / `FEC_TARGET` / `FB_MS` / `CRIT_GAP_MS` / `RELAY_CLASS`. 块参数是每会话的, 由客户端在握手里
    给, 服务端没有自己的 FEC 配置. `deploy/run.sh` 在服务端配置里发现这些键时也会直接拒启,
    所以两个入口报的是同一件事.
 2. **握手一直不完成, 两端都没有认证失败**. 先查版本: 会话选项把握手抬到了 ga/4,
-   ga/5 又在 INIT 体里加了单调时间戳; ga/4 与 ga/5 的帧长和派生标签都不同, 混跑时
+   ga/5 又在 INIT 体里加了单调时间戳; ga/4 与 ga/5 的 INIT 体长度与派生标签都不同, 混跑时
    表现为 INIT 被静默丢弃 (长度/掩码对不上), 不是"PSK 不对".
    两端必须同版本升级 — 仓库本来就不做跨版本兼容.
 3. **关键类 `crit m=0/3` 是正常状态**, 不是 FEC 没生效: 干净链路上当前副本数就该是 0 (与直通同形),
@@ -328,7 +330,7 @@ return idle_no_peer ? 0 : -1;
 "应用都成功了但 streams 不归零, bad 在涨"就是这一类.
 
 **同一个控制环接到 TCP 上还有两处坑**:
-- RTT 样本频率: `RateProbe` 的 `rtt_stale` (抬速新鲜度) 是 400ms, 而纯探测/回显直通默认
+- RTT 样本频率: `RateProbe` 的 `rtt_stale_ns` (抬速新鲜度) 是 400ms, 而纯探测/回显直通默认
   1s 一次 PING; 不把 `--tcp` 会话与直通中继整形器的 PING 提到 100ms (与 FEC 整形同频),
   抬速条件永远不满足, 速率锁在起始值 (旧版把 400ms 判成 RTT 失联并乘性退让, 面板 rate
   一直 64 kbps, bo 在涨).
@@ -392,11 +394,12 @@ return idle_no_peer ? 0 : -1;
 丢失很常见, 400ms 无样本就判失联并乘性退让; 空载越线也会更新冷却起点并暂停 stream, 和
 "空载不暂停"的设计不符.
 
-**处置**: `RateProbe` 维护相邻 RTT 样本差绝对值的 EWMA 抖动, 阈值加 `4*jitter` (封顶
-`3*base`), 只用空载或基础阈值内的干净样本对更新, 活跃期排队高样本不参与; 失联退让改成
+**处置**: `RttThresholdModel` 改用 60s 长期窗口的 P5 低基线与 P95 高包络, 阈值 = 高包络 +
+`rtt_slack` 固定余量 + 帧串行化项, 稳定后长期窗口只收空载的非越线样本; 抖动 `jit` 只用空载
+或基础阈值内的干净样本对更新且只作诊断, 不再进阈值. 路径漂移按方向重基线; 失联退让改成
 `rtt_lost_ns` 1.5s 且同一段无样本期只退一次, 短空窗只冻结抬速; 空载越线不再暂停/更新冷却.
-`[link]` 面板增加 `jit` 字段, `[CABLE]` 增加 `mdev` (日志窗口 RTT 标准差). 单测在
-`tests/test_rate_probe.cpp` 与
+`[link]` 面板保留 `jit` 字段, `[CABLE]` 增加 `mdev` (日志窗口 RTT 标准差). 单测在
+`tests/test_rate_probe.cpp`, `tests/test_rtt_threshold.cpp` 与
 `tests/test_link_budget.cpp`, 端到端由 `regress-pacing.sh` 与 `regress-lowflow-latency.sh`
 覆盖.
 

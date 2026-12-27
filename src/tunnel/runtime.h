@@ -42,8 +42,8 @@ inline constexpr std::int64_t kNoDeadline =
 // 兜底让它们仍在原来直通模式的粒度内被看见.
 inline constexpr int kMaxIdleWaitMs = 250;
 
-// 握手重传的抖动. 固定 200ms 重发完全相同的字节, 本身就是一条不依赖载荷
-// 内容的行为指纹. 这里只改发送时刻, 不改内容 — 重传必须逐字节相同.
+// 握手重传的抖动. 固定间隔重发完全相同的字节, 本身就是一条不依赖载荷
+// 内容的行为指纹. 这里只改发送时刻 (150-400ms), 不改内容 — 重传必须逐字节相同.
 double retry_jitter_ms(double lo, double hi);
 
 // 路径身份只取对端 IP (不含端口): 客户端重连换源端口, 服务端 worker 复用,
@@ -51,7 +51,7 @@ double retry_jitter_ms(double lo, double hi);
 std::string peer_path_key(const sockaddr_storage& addr);
 
 // 块的公共参数. 两端必须完全一致: k/m/类别每片都带, 对不上会在接收侧被当成
-// 参数自相矛盾而丢; shard_max 只在发送侧用, 但两端不一致会让一端的"合格片"
+// 参数自相矛盾而丢; shard_max 两端都用于校验/切块, 不一致会让一端的"合格片"
 // 在另一端超长.
 ga::wire::BlockConfig make_tunnel_block_config(const ga::wire::FecParams& p);
 ga::wire::FecParams fec_params_from_args(const ga::cli::TunnelArgs& args);

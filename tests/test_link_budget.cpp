@@ -119,7 +119,7 @@ TEST_CASE("LinkBudget: UDP 用量只做 EWMA 统计, TCP 预算按活跃平分�
   const double half = 4'000'000.0 * 0.90 * 0.5;
   CHECK(b.tcp_budget_bps() == doctest::Approx(half));
 
-  // 10% 丢包: 0.75 折扣, 不是打到 128 kbps 地板.
+  // 10% 丢包: 0.75 折扣, 不是打到 64 kbps TCP 预算地板.
   b.set_loss(0.10);
   CHECK(b.loss_scale() == doctest::Approx(0.75));
   CHECK(b.tcp_budget_bps() == doctest::Approx(half * 0.75));
@@ -146,7 +146,7 @@ TEST_CASE("LinkBudget: 单次 RTT 尖刺只轻度削速, 连续两次才乘性�
   const double grown = b.rate_bps();
   CHECK(grown > 20'000'000.0);
 
-  // 单次 60ms (> 3+35=38ms 阈值, 但 < 严重线 ~143ms): 只削 10%.
+  // 单次 60ms (> 3+20=23ms 阈值, 但 < 严重线 ~63ms): 只削 10%.
   b.note_backlog(200 * kMs);
   b.on_rtt_sample(60 * kMs, 200 * kMs);
   CHECK(b.rate_bps() < grown);

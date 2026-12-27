@@ -316,7 +316,7 @@ struct ChartPt {
   double up = 0.0;       // TX 方向速率
   double down = 0.0;     // RX 方向速率
   double link = 0.0;     // 探测速率 R
-  double udp_cap = 0.0;  // UDP cap (0.90R or 0.45R by active TCP)
+  double udp_cap = 0.0;  // UDP cap (0.70R or 0.45R by active TCP)
   double tcp = 0.0;      // TCP budget
   double rtt = 0.0;      // 瞬时 RTT
   double rtt_base = -1.0;

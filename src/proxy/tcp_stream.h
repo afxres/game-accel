@@ -65,8 +65,8 @@ class TcpStreamManager {
     std::uint64_t open_fail = 0;
     std::uint64_t open_timeout = 0;
     std::uint64_t connect_fail = 0;
-    std::uint64_t rejected_full = 0;  // 表满且没有可回收的空闲流
-    std::uint64_t idle_close = 0;     // 无数据超时回收 (含表满优先回收)
+    std::uint64_t rejected_full = 0;  // 表满且清扫超时流后仍无候选
+    std::uint64_t idle_close = 0;  // 无数据超时回收 (定时扫描及表满准入前清扫)
     std::uint64_t link_down_closed = 0;
     std::uint64_t tx_data_bytes = 0;
     std::uint64_t rx_data_bytes = 0;

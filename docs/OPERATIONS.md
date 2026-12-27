@@ -25,7 +25,7 @@ ctest --test-dir build --output-on-failure
 文件这一层点一遍子命令 (含本机 UDP 回环). 需要 root 或 netns 的检查不在这三条里, 见
 `AGENTS.md` 的"提交前检查"一节.
 
-`ga watch` 的纯渲染逻辑在 `tools/watch_render.*`, `tests/test_watch_render.cpp` 直接构造
+`ga watch` 的纯渲染逻辑在 `src/tools/watch_render.*`, `tests/test_watch_render.cpp` 直接构造
 `monitor::Snapshot` 覆盖布局与尺寸断点 (列/区块降级, 两位小数与小数点对齐, 多 worker,
 `--ascii`/`NO_COLOR`); 真实终端交互, 缩放, 自动发现, 断开重连与 build mismatch 重载仍在 `scripts/regress-watch.sh` 的 pty 段.
 
@@ -109,7 +109,8 @@ sudo scripts/netns-lab.sh down          # 删 ns, veth/路由/表随之消失
 ### 防火墙: nft 与 iptables 两种后端
 
 `FW_BACKEND=auto|nft|iptables|none`, 默认 `auto`: **有 nft 就用 nft, 否则用 iptables**.
-没有 `nft` 命令的机器退回 iptables. 两种后端的形态与取舍见 `docs/DESIGN.md` 的
+没有 `nft` 命令的机器退回 iptables; `FW_BACKEND=none` 需配合 `FW_ENABLE=0`, 否则 `run.sh`
+在 `FW_ENABLE=1` 时报错. 两种后端的形态与取舍见 `docs/DESIGN.md` 的
 "部署脚本与防火墙"一节.
 
 - **nft** 走 `nftables.conf` 模板 (`__TABLE__` / `__PORT__` 由 `run.sh` 用 `sed` 注入后
@@ -140,16 +141,18 @@ table ip ga_syn_limit {
 比启动失败难查一个数量级.
 
 `FW_NAME` 在 nft 下是表名, 在 iptables 下是链名, 默认服务端 `ga`, 客户端按 profile 生成
-`ga_<name>`, 同机部署不会互相覆盖. 想收窄匹配范围可在模板里加 `ip saddr <对端>` — 无差别丢 RST 会
+`ga_<name>` (profile 里的 `-` 会换成 `_`), 同机部署不会互相覆盖. 想收窄匹配范围可在模板里加 `ip saddr <对端>` — 无差别丢 RST 会
 影响宿主其它 TCP 流的半连接清理 (见上文"在共享 IP 的 VPS 上的纪律"). 多实例的命名冲突见
 "多实例: 一台客户端挂多个服务端"一节.
 
-旧的 `NFT_ENABLE` / `NFT_TABLE` 仍被读取 (`FW_*` 未设置时回退), 所以上一版 conf 不用改
+旧的 `NFT_ENABLE` / `NFT_TABLE` 仍被读取: `NFT_ENABLE=1` 会与 `FW_ENABLE` 做 OR (即使显式写
+`FW_ENABLE=0` 也会启用防火墙), `NFT_TABLE` 仅在 `FW_NAME` 为空时作为表名/链名回退, 所以上一版 conf 不用改
 就能跑.
 
-非 root 路径有两条: `FW_ENABLE=0` + 预先用 firewall 模板装好规则; 或
-`setcap cap_net_raw,cap_net_admin+ep /opt/ga/bin/ga`. systemd 单元用
-`AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN`, 不必以 root 跑守护进程.
+非 root 路径: 设 `FW_ENABLE=0` + 预先用 firewall 模板装好规则 (或由 systemd 的 ambient caps 之类有权限
+的方式装好), 再给 `ga` 能力 (如 `setcap cap_net_raw,cap_net_admin+ep /opt/ga/bin/ga`, 客户端绑低端口还需
+`cap_net_bind_service+ep`). `run.sh` 自己装规则的 `nft`/`iptables` 仍需相应权限. systemd 服务端单元用
+`AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN`, 客户端模板另加 `CAP_NET_BIND_SERVICE`, 不必以 root 跑守护进程.
 
 ## 4. 升级与回滚
 
@@ -214,8 +217,9 @@ sudo ga watch --once --recent-average --socket /run/ga-server/monitor.sock  # --
 `ga` 组权限读取. 配置里写 `WATCH_SOCKET=off` 可关闭; 绑定失败只打
 `[monitor] disabled: ...` 并继续跑隧道.
 
-`README.md` 的"日志字段"一节是面板缩写对照表; `CABLE` 行的 `trunc` 非 0 说明有超长包被丢弃
-(线缆/缓冲超过 1500 B, 或记录层明文超过 1400 B 即应用载荷 ≥1390 B), 不是链路坏了.
+`README.md` 的"日志字段"一节是面板缩写对照表; `[socks5]` / `[forward]` / `[relay]` 行的 `trunc` 非 0
+说明有超长包被丢弃 (入口/回包超过 1500 B, 或直通记录层 `seal()` 拒绝明文 >1400 B 即应用载荷 >=1390 B);
+`[CABLE]` 行的 `trunc` 只在 UDP 分支出现, 统计线缆接收超长, 不是链路坏了.
 
 ## 6. 部署前检查
 
@@ -250,11 +254,11 @@ journalctl -u ga-client@lab -f
   profile 相同. 建议按 profile 分号段 (例如一个用 12xx, 另一个用 22xx), 比临时找空闲端口好记.
   `SOCKS5` 端口同时被 TCP 控制监听与 UDP relay 占用, 放行防火墙时 TCP 与 UDP 都要开;
   同一条 `SOCKS5` 与 `UDP_FORWARD_n` 也不能同端口 (地址重叠时启动校验直接报冲突).
-- **`FW_NAME` 默认已经按 profile 生成 `ga_<name>`**, 不要显式写成同一个名字. 两个实例都叫
+- **`FW_NAME` 默认已经按 profile 生成 `ga_<name>` (profile 里的 `-` 换成 `_`)**, 不要显式写成同一个名字. 两个实例都叫
   `ga` 时, 后启动的会先 `nft delete table ip ga` / `iptables -F ga`, 把前一个的 RST 抑制规则
   一起删掉 — 症状是"另一个 profile 突然不通", 两边日志都干净.
 - **FEC 是客户端的策略, 服务端跟随握手**: 服务端没有 FEC 参数 (配置里留着 `FEC`/`FEC_K`/
-  `FEC_M`/`FB_MS`/`CRIT_GAP_MS`/`RELAY_CLASS` 会直接拒启), 块层是否建立, k 与 m 的上限,
+  `FEC_M`/`FEC_TARGET`/`FB_MS`/`CRIT_GAP_MS`/`RELAY_CLASS` 会直接拒启), 块层是否建立, k 与 m 的上限,
   片长与校验片间隔全部来自客户端 (理由见 `docs/DESIGN.md` 的"块参数由客户端在握手里定, 服务端只跟随"一节).
   所以同一台服务端可以同时服务开与关 FEC 的客户端. 但**二进制版本仍要两端一致**: 握手是
   ga/5, 旧端连不上新端.

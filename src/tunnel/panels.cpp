@@ -164,8 +164,8 @@ void print_cable_panel(const char* who, const ga::net::Cable& cable,
   // 延迟和丢包放在同一条"链路健康"行里, log_ms 周期必打 (块面板只在计数
   // 变化时刷, 链路卡死时反而沉默). 所有平均值都按日志窗口 (--log-ms) 统计;
   // 没有样本写 -:
-  //   closs 关键流交付丢包 (post-FEC)
-  //   rloss 关键流片级丢包 (pre-FEC, 只含接收侧看见过的块)
+  //   closs 块层残余丢包 (post-FEC, adaptive 为两类合计)
+  //   rloss 块层片级丢包 (pre-FEC, adaptive 为两类合计, 只含接收侧看见过的块)
   //   ploss 严格全量外层包丢失率 (pre-FEC, 含整块全丢)
   //   hbloss 心跳丢包 (PING/PONG 对账; 直通模式下前三个没有口径, 看这个)
   // rtt 只打日志窗口平均值; 瞬时与窗口明细在 `ga watch`.

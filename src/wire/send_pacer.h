@@ -14,7 +14,7 @@
 // 发送侧整形器: 有界优先级队列 + stream 令牌桶 (critical 不排队, 立即发).
 //
 // critical 低延迟不能只靠 poll() 的先后: 字节交给内核后下游 FIFO 不认优先级.
-// 所以 stream 只花 rate * stream_share, critical 有独立队列与令牌, stream
+// 所以 stream 受令牌桶/共享预算限制, critical 走独立有界队列, stream
 // 按批准入 (缺一片整块作废, 不从队头挤). 代价是 stream 吞吐与整体利用率.
 // 完整推导与实测见 docs/DESIGN.md 的"发送侧整形: 给 critical 留出瓶颈队列"
 // 一节.
@@ -42,7 +42,7 @@ struct PaceConfig : RateProbeConfig {
   // critical 队列预算: 只装关键包, 溢出时丢最旧的. 关键流本身很小, 这里只是
   // 防误标/失控的关键流把延迟堆到秒级.
   std::size_t max_crit_queue_bytes = 8 * 1024;
-  // 令牌桶突发: 至少装得下一个最大片 (片长上限 1427 + 外层头 20).
+  // 令牌桶突发: 至少装得下一个最大片 (片长硬上限 1428 + 外层头 20).
   double burst_ms = 2.0;
   std::size_t min_burst_bytes = 1536;
 };

@@ -15,7 +15,7 @@ endif()
 #
 # 链接的是 OpenSSL::Crypto 而不是 OpenSSL::SSL: 我们不需要 libssl 的任何一个
 # 符号, 包括它的证书验证栈.
-find_package(OpenSSL 3.5 REQUIRED)
+find_package(OpenSSL 3.5 REQUIRED COMPONENTS Crypto)
 
 # 实现编成静态库, `ga` 只是它的壳. 拆库的唯一理由是单测: `ga` 的绝大多数逻辑
 # 要走真实 socket 和事件循环, 而 tests/ 需要直接构造 Session, BlockSender,
@@ -28,7 +28,7 @@ add_library(ga_core STATIC ${GA_CORE_SOURCES})
 
 target_include_directories(ga_core PUBLIC src)
 target_link_libraries(ga_core PUBLIC OpenSSL::Crypto)
-# 零警告是基线 (见 AGENTS.md §1). -Werror 把"下次再说"变成构建失败 — 这个仓库的
+# 零警告是基线 (见 AGENTS.md 的"提交前检查"一节). -Werror 把"下次再说"变成构建失败 — 这个仓库的
 # 失败大多不带症状, 警告是唯一提前出现的信号.
 target_compile_options(
   ga_core

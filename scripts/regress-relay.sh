@@ -13,8 +13,9 @@
 # "超长 datagram 被静默截断"一节 — its silent form showed up at the far end
 # as an AEAD failure, with `bad 0` and nothing else);
 # 3. neither end reports an authentication failure;
-# 4. a domain-name envelope (ATYP=3, localhost) is resolved on the exit side,
-#    echoed and counted back on the client panel.
+# 4. two domain-name envelopes (ATYP=3, localhost) round-trip and are counted
+#    back on the client panel (the script does not distinguish cache hit vs
+#    re-resolution).
 #
 # `--fec` is kept on purpose so the block-mode panel (`[FEC]`) is covered too;
 # passthrough mode only prints the `[CABLE]` periodic line.

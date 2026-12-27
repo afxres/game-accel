@@ -27,9 +27,10 @@ RELAY=1
 
 # FEC 由客户端配置, 服务端纯跟随: 是否启用块层, k/m 上限, 片长都写在握手
 # 的会话选项里, 服务端只做校验 (非法即拒绝会话) 与夹住 (超出硬上限时回显
-# 实际值). 所以这里没有 FEC= / FEC_K= / FEC_M= / FB_MS= / CRIT_GAP_MS=.
+# 实际值). 所以这里没有 FEC= / FEC_K= / FEC_M= / FEC_TARGET= / FB_MS= / CRIT_GAP_MS=.
 
-# 采样/watch 快照周期默认 2s, 周期日志默认 10s; 判活超时默认 idle 15s (每秒 PING, 15s 没认证帧才判死).
+# 采样/watch 快照周期默认 min(STATS_MS, LOG_MS), 周期日志默认 10s; 判活超时默认 idle 15s
+# (纯探测/回显 1s PING, 整形/中继/TCP 10Hz PING, 超过 idle 没有认证帧才判死).
 # 服务端 idle 同时是 worker 等 SYN 的时长与认领槽的保留时长; 客户端据此判对端失联.
 # STATS_MS=2000
 # LOG_MS=10000

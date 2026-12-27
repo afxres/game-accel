@@ -34,7 +34,7 @@ bool Session::seal(std::span<const std::uint8_t> plain,
 bool Session::seal_as(std::uint8_t type, std::span<const std::uint8_t> plain,
                       std::vector<std::uint8_t>* out) {
   // 类型必须落在记录层的取值范围内. 放行任意字节等于让调用方去碰握手帧的
-  // 编号空间 (首字节 >= 0x10 会被当成握手帧解析), 那是一条无谓的歧义.
+  // 消息类型编号空间 (0x11..0x13), 那是一条无谓的歧义.
   if (type == 0 || type >= 16) {
     return false;
   }

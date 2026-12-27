@@ -177,8 +177,8 @@ void BlockSender::add(std::span<const std::uint8_t> plain, std::int64_t now_ns,
   pending_ += plain.size();
 
   // 两种情形走同一个动作: 关键流一直不等 (eager); 稀疏流则由实测的包间隔
-  // 把 wait 压到 0 — 60/64 tick 的游戏每 16ms 才一个包, 12ms 的死线永远落在
-  // 下一个包之前, 等下去只是把包扣在手里.
+  // 把 wait 压到 0 — 60/64 tick 的游戏每 16ms 才一个包, block_delay
+  // 的死线永远落在 下一个包之前, 等下去只是把包扣在手里.
   //
   // 这两者必须在这里合成一个分支, 而不是让 poll 去发现: poll 可能很久才被调,
   // 而"死线早于下一个包"这件事是**已知**的, 没有理由还要等一次 poll 才动.

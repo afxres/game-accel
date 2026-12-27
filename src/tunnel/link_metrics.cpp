@@ -126,7 +126,8 @@ bool PeerFrameLoss::loss(double* out) const {
 }
 
 // 心跳丢包: 周期 PING 的发送数与 PONG 回收数对账. 最近发出的一发可能还在
-// 路上, 从分母里扣掉 — 1Hz 下不扣的话, 空载链路会长期显示 1/N 的假丢包.
+// 路上, 从分母里扣掉 — 1Hz 纯探测直通下不扣的话, 空载链路会长期显示 1/N
+// 的假丢包.
 LossRatio probe_loss(std::uint64_t sent, std::uint64_t pong) {
   LossRatio r;
   if (sent == 0) {
@@ -240,8 +241,8 @@ void update_link_metrics(ga::wire::LayeredSender* tx, LinkWindow* win,
   }
   const std::uint64_t dpi = cur.ping_sent - base.ping_sent;
   const std::uint64_t dpo = cur.ping_pong - base.ping_pong;
-  // 1Hz 下默认 10 秒窗口约 10 发, 少于 5 发的窗口失去统计意义 (丢 1 发就是
-  // 20%).
+  // 1Hz 纯探测直通下默认 10 秒窗口约 10 发, 少于 5 发的窗口失去统计意义 (丢 1
+  // 发就是 20%); 整形/中继/TCP 的 10Hz PING 会攒到约 100 发.
   if (dpi >= 5) {
     const LossRatio hp = probe_loss(dpi, dpo);
     if (hp.known) {

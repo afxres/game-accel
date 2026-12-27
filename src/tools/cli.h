@@ -26,8 +26,8 @@ struct TunnelArgs {
   int count = 20;
   int interval_ms = 10;
   int timeout_ms = 10000;
-  // idle 判的是"多久没收到认证帧", 不是"没业务": 双方每秒 PING, 所以这是
-  // 对端失联的检测窗口. 15s = 连续 15 次 PING 都没回.
+  // idle 判的是"多久没收到认证帧", 不是"没业务": 纯探测/回显直通每秒 PING,
+  // 整形/FEC/中继/TCP 模式 PING 提到 10Hz; 这是对端失联的检测窗口.
   int idle_ms = 15000;
 
   // 业务闲时: 多久没有任何业务帧 (数据 / 分片; PING, PONG, 反馈, rekey 不算)
@@ -61,13 +61,14 @@ struct TunnelArgs {
   // 关键类相邻校验片的发送间隔 (毫秒). 0 = 一起发; 1 = m=3 时 3 份校验片
   // 依次晚 1/2/3ms 上线, 用少量恢复延迟换突发丢包下更高的交付率.
   int crit_gap_ms = 1;
-  // 把探测包标成关键类 (k=1 + 3 副本). 默认走连续流块编码, 好让控制环
-  // 有东西可调; 两种形状在面板上可以直接对照开销和延迟.
+  // 把探测包标成关键类 (k=1, 副本数由控制环在协商上限内自适应, 最多 4 份).
+  // 默认走连续流块编码, 好让控制环有东西可调;
+  // 两种形状在面板上可以直接对照开销和延迟.
   bool critical = false;
   // 反馈周期与采样周期. 反馈是控制环的采样, 但控制器本身 1s 才决策一次:
   // 40ms 是过采样, 空载时 25 次/秒的反馈加上 fakeTCP 纯 ACK 会把 pps 推到
-  // 45 左右. 200ms 仍能在每次 1s 决策前攒到 5 份样本. stats_ms 只负责
-  // 内部采样与 `ga watch` 快照发布; journald 周期面板由 log_ms 控制.
+  // 45 左右. 200ms 仍能在每次 1s 决策前攒到 5 份样本. 采样/watch 快照周期是
+  // min(stats_ms, log_ms); journald 周期面板由 log_ms 控制.
   int fb_ms = 200;
   int stats_ms = 2000;
   // 周期面板日志间隔 (毫秒). 日志里的平均值 (rtt/丢包/up/down) 都按这个
@@ -131,8 +132,9 @@ struct TunnelArgs {
   // 不静默挤掉活跃连接.
   int tcp_idle_ms = 1200000;
   // 每端 TCP 数据发送速率的硬上限 (kbps, 0 = 自动探测). 默认不设静态上限:
-  // 起速与退化参数和 UDP stream 的发送速率探测共用 (320 kbps 起, 128 kbps
-  // 保底, 有积压且 RTT 干净才慢慢抬速, RTT 越线/丢包抬升就退让).
+  // 与 UDP stream 共用 LinkBudget 探测速率 (4 Mbps 起, 探测地板 256 kbps,
+  // TCP 预算地板 64 kbps), 有积压且 RTT 干净才抬速, RTT 越线才退让,
+  // 丢包只做温和折扣.
   int tcp_rate_kbps = 0;
   // 路径速率探测的安全上限 (kbps, 0 = 不设上限). UDP stream 与 TCP 流代理
   // 共用同一份 LinkBudget 探测速率, 这是它的封顶; 默认 200000 (200 Mbps).

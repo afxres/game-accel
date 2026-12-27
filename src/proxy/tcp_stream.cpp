@@ -525,7 +525,8 @@ void TcpStreamManager::link_up(std::int64_t now_ns) {
     // 自持预算没有外部 peer key: 用固定 key 让同一管理器跨会话保留速率估计.
     budget_->begin_session("local", now_ns);
   }
-  // 一条 DATA 记录的线长近似: 帧头 13 + 最大载荷 + 记录层封装 47 字节.
+  // 一条 DATA 记录的线长近似: 帧头 13 + 最大载荷 + 记录层封装 36 字节
+  // (按上限保守取 kMaxChunk + 128).
   budget_->note_frame_bytes(tcp::kMaxChunk + 128);
   link_ready_ = true;
   tokens_ready_ = false;

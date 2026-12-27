@@ -64,9 +64,9 @@ BlockReceiver::Slot* BlockReceiver::slot_for(std::uint32_t id,
     // 抢一个"已结算但还在宽限期里"的槽位之前, 必须先替它结算观测.
     //
     // 少了这一步, 那一块的观测就永远丢了 — 不报错, 不计数, 只是擦除率的分母
-    // 悄悄少一块. 而它偏偏不是偶发: 宽限期 120ms, 500 块/s 就是 60 个并发块,
-    // 槽位只要小于这个数, 被抢的永远是"刚交付, 尾片还没到"的那些 — 正好是
-    // 观测层最需要的样本. 第一版这里漏了 finalize, 实测失块率算成了负数.
+    // 悄悄少一块. 而它偏偏不是偶发: 重组死线 + 宽限期各默认 60ms, 500 块/s 约
+    // 60 个并发块, 槽位只要小于这个数, 被抢的永远是"刚交付, 尾片还没到"的那些 —
+    // 正好是观测层最需要的样本. 第一版这里漏了 finalize, 实测失块率算成了负数.
     if (t != nullptr) {
       finalize(t, now_ns);
     }
@@ -427,8 +427,9 @@ Feedback BlockReceiver::feedback(std::int64_t now_ns) {
   f.run_sum = static_cast<std::uint32_t>(c.run_sum);
   f.run_count =
       static_cast<std::uint16_t>(c.run_count > 0xffffu ? 0xffffu : c.run_count);
-  // 关键流那份只用来显示, 但它的分母与上面那组完全独立 — 取错一份,
-  // 面板上就会出现"关键包丢 0%, 实际丢了四分之一"这种没人会怀疑的错.
+  // 关键流那份驱动 CriticalParityController 并用于显示,
+  // 但它的分母与上面那组完全独立 — 取错一份, 面板上就会出现"关键包丢 0%,
+  // 实际丢了四分之一"这种没人会怀疑的错.
   const ClassTally& crit = tally_[fec::kClassCritical];
   f.crit_expected = static_cast<std::uint32_t>(
       crit.shards_expected > 0xffffffffull ? 0xffffffffull

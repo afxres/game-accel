@@ -93,7 +93,7 @@ ExitRelay::Flow* relay_flow(ExitRelay* r, std::uint32_t id,
 // 代价会以"游戏卡一下"的形式出现: 静默超过 TTL 的流被删后, 下一个包重建的是
 // 一条新流 (新出口端口, 新源地址), 游戏服看到的是新连接. 所以 TTL 只能当清理,
 // 不能当安全边界 — 窗口内的包仍然可以被伪造 (见 docs/DESIGN.md 的
-// "流表用 LRU 64, 不按时间过期"一节).
+// "流表用 LRU 64, 空闲流另有 TTL"一节).
 std::size_t expire_flows(ExitRelay* r, std::int64_t now_ns,
                          std::int64_t ttl_ns) {
   std::size_t dropped = 0;

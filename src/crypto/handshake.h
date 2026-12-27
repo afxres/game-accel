@@ -214,7 +214,7 @@ class Handshake {
   // timestamp_ns 是写进 INIT 体的单调时钟读数 (纳秒): 响应方按它拒收重放
   // 的旧 INIT, 所以同一发起方每发一个不同的 INIT (重连, 新一轮 rekey) 都要
   // 比上一个更大. 相同的 INIT 重传不重新调用本函数. 默认 0 仅给单测用 —
-  // 生产调用方 (main 的首次握手与 rekey) 必须传严格递增的值.
+  // 生产调用方 (tunnel/client.cpp 的首次握手与 rekey) 必须传严格递增的值.
   bool begin(std::vector<std::uint8_t>* out, std::uint64_t timestamp_ns = 0);
 
   // 吃进一帧. reply 会在需要回包时被填入 RESP 或 FINISH.
