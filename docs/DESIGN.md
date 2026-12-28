@@ -239,6 +239,12 @@ shard_max, interleave, fb_ms, target_ppm, crit_gap_ms), RESP 回显**实际生�
 - **超硬上限** (片长超线缆单包, k+max_m 超总片数, 关键类 max_m>3, 流类 max_m>k/2)
   → 夹住, 记一行日志, 回显实际值. 这些是"请求合理但超过物理上限", 拒绝会把
   一条本来能用的隧道挡在门外.
+- **本地构造也统一校验几何与交织**: `BlockSender` 与 `BlockReceiver` 构造时都走
+  `sanitize_block_config`: k 夹到 `1..kMaxDataShards`, max_m 不超过 k+m 总片数余量,
+  m <= max_m, shard_min/max 夹到 `1..kMaxShardBody` 且 shard_max >= shard_min,
+  保证 `k * shard_max >= tag + 1` (避免块容量下溢), interleave 夹到 `1..8`,
+  `parity_gap_ns` 负数归零. 接收侧同时拒绝 `h.k > cfg.k` 或 `h.m > cfg.max_m`
+  的片头, 不再只看硬上限而放过超出本会话协商几何的片 (记为 `rx_shards_malformed`).
 
 **代价**: 服务端不能单方面给入口流量加保护, 必须等客户端升级; 版本不一致时直接
 握手失败 (例如 ga/6 与 ga/7 不互通). 这是刻意的取舍: 静默降级比不通更难查.

@@ -11,7 +11,7 @@
 namespace ga::wire {
 
 BlockReceiver::BlockReceiver(crypto::Session* session, BlockConfig cfg)
-    : session_(session), cfg_(cfg) {
+    : session_(session), cfg_(sanitize_block_config(cfg)) {
   slots_.resize(kSlots);
   ptr_.resize(fec::kMaxDataShards);
   for (Slot& s : slots_) {
@@ -203,7 +203,8 @@ bool BlockReceiver::feed(const fec::ShardHeader& h,
   }
   const auto shards = static_cast<unsigned>(h.k) + h.m;
   if (h.cls > fec::kTrafficClassMax || h.k == 0 || h.k > fec::kMaxDataShards ||
-      shards > fec::kMaxTotalShards || h.index >= shards) {
+      h.k > cfg_.k || h.m > cfg_.max_m || shards > fec::kMaxTotalShards ||
+      h.index >= shards) {
     stats_.rx_shards_malformed += 1;
     return false;
   }

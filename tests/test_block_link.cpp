@@ -172,6 +172,89 @@ TEST_SUITE("block_link") {
     CHECK(b.config().interleave == 8);
   }
 
+  TEST_CASE("几何参数在发送与接收两侧统一夹到合法范围") {
+    SessionPair f;
+    REQUIRE(f.ready);
+    BlockConfig zero = base_cfg();
+    zero.k = 0;
+    zero.m = 3;
+    zero.max_m = 3;
+    BlockSender a(f.tx.get(), zero);
+    CHECK(a.config().k == 1);
+    CHECK(a.config().max_m == 3);
+    CHECK(a.config().m == 3);
+    ga::wire::BlockReceiver ra(f.rx.get(), zero);
+    CHECK(ra.config().k == 1);
+    CHECK(ra.config().max_m == 3);
+
+    BlockConfig big = base_cfg();
+    big.k = 20;
+    big.max_m = 99;
+    big.m = 99;
+    BlockSender b(f.tx.get(), big);
+    CHECK(b.config().k == ga::fec::kMaxDataShards);
+    CHECK(b.config().max_m ==
+          static_cast<std::uint8_t>(ga::fec::kMaxTotalShards -
+                                    ga::fec::kMaxDataShards));
+    CHECK(b.config().m == b.config().max_m);
+    ga::wire::BlockReceiver rb(f.rx.get(), big);
+    CHECK(rb.config().k == ga::fec::kMaxDataShards);
+    CHECK(rb.config().max_m == b.config().max_m);
+
+    BlockConfig tiny = base_cfg();
+    tiny.k = 1;
+    tiny.shard_min = 0;
+    tiny.shard_max = 1;
+    tiny.interleave = 0;
+    tiny.parity_gap_ns = -5;
+    BlockSender c(f.tx.get(), tiny);
+    CHECK(c.config().shard_min == 1);
+    CHECK(c.config().shard_max >= ga::crypto::kTagLen + 1);
+    CHECK(c.config().interleave == 1);
+    CHECK(c.config().parity_gap_ns == 0);
+
+    BlockConfig huge = base_cfg();
+    huge.shard_min = 9999;
+    huge.shard_max = 9999;
+    BlockSender d(f.tx.get(), huge);
+    CHECK(d.config().shard_min == ga::wire::kMaxShardBody);
+    CHECK(d.config().shard_max == ga::wire::kMaxShardBody);
+    CHECK(d.stats().shard_max_clamped == 1);
+    ga::wire::BlockReceiver rd(f.rx.get(), huge);
+    CHECK(rd.config().shard_min == ga::wire::kMaxShardBody);
+    CHECK(rd.config().shard_max == ga::wire::kMaxShardBody);
+  }
+
+  TEST_CASE("接收侧拒绝超出协商几何的片头") {
+    SessionPair f;
+    REQUIRE(f.ready);
+    BlockConfig cfg = base_cfg();
+    cfg.k = 4;
+    cfg.m = 0;
+    cfg.max_m = 1;
+    ga::wire::BlockReceiver rcv(f.rx.get(), cfg);
+    ga::fec::ShardHeader h;
+    h.cls = ga::fec::kClassStream;
+    h.block_id = 1;
+    h.index = 0;
+    h.k = 5;
+    h.m = 0;
+    h.plain_len = 8;
+    std::vector<std::uint8_t> body(8, 0x5a);
+    std::vector<std::uint8_t> out;
+    std::uint32_t bid = 0;
+    CHECK_FALSE(rcv.feed(h, body, f.rx.get(), 0, &out, &bid));
+    h.k = 4;
+    h.m = 2;
+    CHECK_FALSE(rcv.feed(h, body, f.rx.get(), 0, &out, &bid));
+    CHECK(rcv.stats().rx_shards_malformed == 2);
+    CHECK(rcv.stats().rx_shards == 0);
+    h.m = 1;
+    CHECK_FALSE(rcv.feed(h, body, f.rx.get(), 0, &out, &bid));
+    CHECK(rcv.stats().rx_shards_malformed == 2);
+    CHECK(rcv.stats().rx_shards == 1);
+  }
+
   TEST_CASE("garbage datagram bumps rx_shards_malformed") {
     SessionPair f;
     REQUIRE(f.ready);

@@ -14,33 +14,20 @@ using detail::div_ceil;
 BlockSender::BlockSender(crypto::Session* session, BlockConfig cfg,
                          BlockIdSpace* shared)
     : session_(session),
-      cfg_(cfg),
+      cfg_(sanitize_block_config(cfg)),
       ids_(shared != nullptr ? shared : &own_ids_) {
-  parity_cap_ = cfg_.max_m;
-  set_parity(cfg_.m);
-  if (cfg_.shard_min == 0) {
-    cfg_.shard_min = 1;
-  }
-  if (cfg_.shard_max < cfg_.shard_min) {
-    cfg_.shard_max = cfg_.shard_min;
-  }
   // 片必须装进一个 datagram. 夹住而不是拒绝: 拒绝会让"参数错"表现为一条
   // 发不出去的数据, 而夹住只是少一点片长 — 但计数必须留下, 否则这个
   // 配置错误会一直隐形 (仿真台上永远看不见, 真线上一发就碎).
-  if (cfg_.shard_max > kMaxShardBody) {
-    cfg_.shard_max = kMaxShardBody;
+  if (cfg.shard_max > kMaxShardBody) {
     stats_.shard_max_clamped += 1;
   }
+  parity_cap_ = cfg_.max_m;
+  set_parity(cfg_.m);
   // 交织深度夹到 [1, 8]. 上界不是数学约束, 是交互约束: d 让块完成时间变成
   // d 倍, 也让人一次 poll 吐出 d 倍的片; 再大就不是"抗突发"而是"换个方式
   // 制造突发". 下界 1 = 关闭, 语义必须保留 — 它是拿来回滚和做对照的.
   // 自适应上限的夹取在 LayeredSender 初始化时完成, BlockSender 只认当前深度.
-  if (cfg_.interleave < 1) {
-    cfg_.interleave = 1;
-  }
-  if (cfg_.interleave > 8) {
-    cfg_.interleave = 8;
-  }
   interleave_hold_auto_ = cfg_.interleave_hold_ns < 0;
   if (cfg_.interleave_hold_ns < 0) {
     // 必须**大于 (d−1) 个块周期**, 所以取 d 倍.
