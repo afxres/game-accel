@@ -458,7 +458,20 @@ void LayeredSender::adaptive_add(std::uint32_t flow,
   const std::int64_t delay = stream_.config().block_delay_ns;
   const std::size_t tag = crypto::kTagLen;
   const bool had_last = f.density.have_last;
-  const bool dense_flow = f.density.observe(now_ns, delay);
+  const bool flow_dense = f.density.observe(now_ns, delay);
+  bool dense_flow = flow_dense;
+  bool forced_dense = false;
+  if (!flow_dense) {
+    // 多条各自低频的流也会合计绕过 critical 的小额优先预算; 用短窗类别
+    // 总字节速率把它们推回 stream 整形, 而不是让大包都走关键类直发.
+    critical_meter_.note(now_ns, plain.size() + tag + crypto::kOuterHdrLen);
+    const double critical_budget =
+        std::max(64'000.0, pacer_.estimated_rate_bps() * 0.10);
+    if (critical_meter_.rate_bps(now_ns) > critical_budget) {
+      dense_flow = true;
+      forced_dense = true;
+    }
+  }
   const auto flush_pending = [&]() {
     if (!f.pending.empty()) {
       adaptive_flush_flow(f, now_ns);
@@ -481,7 +494,7 @@ void LayeredSender::adaptive_add(std::uint32_t flow,
   }
 
   // 间隔 >= Y: 稀疏/冷却后的首包直接按 k=1 副本发出, 不进池.
-  if (!had_last || delay <= 0 || !dense_flow) {
+  if (!forced_dense && (!had_last || delay <= 0 || !dense_flow)) {
     flush_pending();
     if (plain.size() + tag <= critical_.config().shard_max) {
       critical_.apply_parity(adaptive_copies_for(p, now_ns));

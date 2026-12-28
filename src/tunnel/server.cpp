@@ -311,7 +311,12 @@ void ServerSession::init_tcp_manager() {
         return false;
       }
       std::string send_err;
-      return cable->send(sealed, last_from, &send_err);
+      const bool sent = cable->send(sealed, last_from, &send_err);
+      if (sent && link_budget != nullptr) {
+        link_budget->note_wire_bytes(ga::wire::LinkTrafficClass::kTcp,
+                                     sealed.size());
+      }
+      return sent;
     });
   }
 }

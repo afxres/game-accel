@@ -354,6 +354,10 @@ k=6/m=3 仍剩约 9.8% 失块, 这种链路加 m 无益, 正确动作是副本�
   必须连续 6 个短间隔才确认成密集流; 从出现起就发快包的新流保持原行为, 首个短间隔
   即按密集走. 确认后在 100ms 抖动窗内偶发一次超过 `block_delay` 的间隔仍是 stream.
   这套判定在 `FlowDensity`, 块模式的 `LayeredSender` 与直通模式的 `RecordPacer` 共用.
+- **多流合计也受关键类字节预算约束**: 单条流各自低频不等于整体稀疏; 很多条大包流
+  以 100ms+ 间隔轮流发, 合起来仍会绕过 critical 的小额优先通道. `LayeredSender` 与
+  `RecordPacer` 用 200ms 分桶的 `ByteRateMeter` 统计非密集流合计线上字节速率, 超过
+  `max(64 kbps, 10% R)` 后把这些帧强制改走 stream 整形, 合计需求回落后再恢复.
 - **起始保守, 有 stream 积压且 RTT 干净才抬速**: 线上 client/server 的 `SendPacer` 都接共享
   `LinkBudget`, 生效的是 `LinkBudget::default_config()`: 起始 4 Mbps, 下限 256 kbps, 上限
   200 Mbps (可用 `--probe-max-kbps` 封顶). 100ms tick 上每个新 PONG 样本最多抬速一次
@@ -633,6 +637,12 @@ UDP stream 活跃时沿用 0.70R 上限 (再留 20% R 的 critical/队列余量;
 1 Mbit 瓶颈下 game p95 和丢包越线); 两边都活跃时按 0.90R 平分, 各 0.45R. 空闲流不占份额: TCP 的活跃判定与窗口均分同一口径
 (有未确认段或本地待读数据), 空闲长连接只留最小窗口, 不占速率预算; UDP stream 由 `SendPacer`
 按 stream 队列非空或最近 400ms 内真的发过 stream 帧判定活跃, 空闲 UDP 流没有帧自然不占预算.
+**实际出线字节统一记账**: `SendPacer` 按实际发出的片上/记录帧字节(含外层头, tag 与 FEC 副本)
+记入 `LinkBudget` 的 critical/stream 类, TCP 转发回调按封好的记录帧实际字节记入 TCP 类;
+三类各自维护 200ms 时间常数的 EWMA (`udp_tx` 只展示 stream 类, 快照另带 critical/tcp 用量).
+**低需求份额借用**: 两边都活跃且 UDP stream 实际出线持续低于名义份额的 25% 时,
+UDP 上限收窄到名义份额的 25% 作为探针余量, 其余借给 TCP (两边上限之和仍不超过 usable);
+TCP 被 floss 折扣或 `--tcp-rate-kbps` 压低时, 未用份额反向借给 UDP stream 上限.
 TCP 预算再按 `floss` (PING/PONG 对账出的本端出方向底层数据帧丢包样本) 温和折扣
 (>=3% / >=8% / >=15% 分别 x0.90 / 0.75 / 0.50) 并守住
 64 kbps 地板 (不超过分到的份额). 显式 `--tcp-rate-kbps N` 是 TCP 生效预算的硬上限,

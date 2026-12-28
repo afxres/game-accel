@@ -77,6 +77,7 @@ class SendPacer {
   void configure(const PaceConfig& cfg, std::int64_t now_ns,
                  std::shared_ptr<LinkBudget> budget = nullptr);
   bool enabled() const { return enabled_; }
+  double estimated_rate_bps() const { return rate_bps(); }
 
   // 单帧入队. critical 帧总是收; 队列超预算时先丢最旧的 critical 帧 (它们
   // 已经过期). stream 帧走准入: 放不下就丢这一帧, 不挤占已入队的块.

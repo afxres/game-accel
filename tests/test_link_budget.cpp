@@ -50,6 +50,60 @@ TEST_CASE("LinkBudget: 默认从 4 Mbps 起步, 活跃 UDP/TCP 平分 90% 预算
   CHECK(b.next_deadline_ns() == 0);
 }
 
+TEST_CASE("LinkBudget: 实际出线字节分类记账并让闲置份额借用") {
+  LinkBudget b;
+  b.configure(LinkBudget::default_config(), 0);
+  b.set_udp_stream_active(true);
+  b.set_tcp_active(true);
+  // 实际出线字节按类别进入 EWMA.
+  b.note_wire_bytes(ga::wire::LinkTrafficClass::kStream, 1000);
+  b.note_wire_bytes(ga::wire::LinkTrafficClass::kCritical, 2000);
+  b.note_wire_bytes(ga::wire::LinkTrafficClass::kTcp, 3000);
+  b.tick(100 * kMs);
+  CHECK(b.udp_recent_bps() > 0.0);
+  CHECK(b.critical_recent_bps() > 0.0);
+  CHECK(b.tcp_recent_bps() > 0.0);
+  const auto st = b.stats(100 * kMs);
+  CHECK(st.critical_recent_bps == doctest::Approx(b.critical_recent_bps()));
+  CHECK(st.tcp_recent_bps == doctest::Approx(b.tcp_recent_bps()));
+
+  // TCP 丢包折扣 / 显式上限压低的份额借给 UDP stream.
+  LinkBudget d;
+  d.configure(LinkBudget::default_config(), 0);
+  d.set_udp_stream_active(true);
+  d.set_tcp_active(true);
+  d.set_floss(0.20);  // x0.50
+  CHECK(d.tcp_budget_bps() == doctest::Approx(900'000.0));
+  CHECK(d.udp_stream_bps() == doctest::Approx(2'700'000.0));
+
+  LinkBudgetConfig capped_cfg = LinkBudget::default_config();
+  capped_cfg.tcp_rate_cap_bps = 500'000.0;
+  LinkBudget capped;
+  capped.configure(capped_cfg, 0);
+  capped.set_udp_stream_active(true);
+  capped.set_tcp_active(true);
+  CHECK(capped.tcp_budget_bps() == doctest::Approx(500'000.0));
+  CHECK(capped.udp_stream_bps() == doctest::Approx(2'800'000.0));
+
+  // UDP 实际出线持续远低于名义份额时, TCP 借走闲置部分; UDP 用量起来后归还.
+  LinkBudget borrow;
+  borrow.configure(LinkBudget::default_config(), 0);
+  borrow.set_udp_stream_active(true);
+  borrow.set_tcp_active(true);
+  borrow.note_wire_bytes(ga::wire::LinkTrafficClass::kStream, 1000);
+  borrow.tick(100 * kMs);
+  CHECK(borrow.tcp_budget_bps() > 3'000'000.0);
+  CHECK(borrow.udp_stream_bps() > 0.0);
+  CHECK(borrow.tcp_budget_bps() + borrow.udp_stream_bps() <=
+        doctest::Approx(4'000'000.0 * 0.90));
+  borrow.note_wire_bytes(ga::wire::LinkTrafficClass::kStream, 100'000);
+  borrow.tick(200 * kMs);
+  borrow.note_wire_bytes(ga::wire::LinkTrafficClass::kStream, 100'000);
+  borrow.tick(300 * kMs);
+  CHECK(borrow.tcp_budget_bps() == doctest::Approx(1'800'000.0));
+  CHECK(borrow.udp_stream_bps() == doctest::Approx(1'800'000.0));
+}
+
 TEST_CASE("LinkBudget: 有积压 + 干净 RTT 才抬速, 空闲不涨") {
   LinkBudget b;
   b.configure(LinkBudget::default_config(), 0);

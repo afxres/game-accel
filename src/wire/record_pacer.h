@@ -57,6 +57,7 @@ class RecordPacer {
   std::uint8_t policy_cls_ = fec::kAdaptiveMode;
   std::int64_t dense_delay_ns_ = 4'000'000;
   std::unordered_map<std::uint32_t, FlowDensity> flows_;
+  ByteRateMeter critical_meter_;
 };
 
 }  // namespace ga::wire

@@ -260,6 +260,9 @@ void SendPacer::poll_impl(std::int64_t now_ns,
       crit_.pop_front();
       stats_.sent_bytes += need;
       stats_.sent_frames += 1;
+      if (budget_ != nullptr) {
+        budget_->note_wire_bytes(LinkTrafficClass::kCritical, need);
+      }
       continue;
     }
     if (!stream_.empty() && now_ns >= paused_until_ns()) {
@@ -303,11 +306,17 @@ void SendPacer::flush_impl(std::vector<std::vector<std::uint8_t>>* out,
     for (OutFrame& f : crit_) {
       stats_.sent_bytes += f.bytes.size();
       stats_.sent_frames += 1;
+      if (budget_ != nullptr) {
+        budget_->note_wire_bytes(LinkTrafficClass::kCritical, f.bytes.size());
+      }
       emit_frame(std::move(f), out, tagged);
     }
     for (OutFrame& f : stream_) {
       stats_.sent_bytes += f.bytes.size();
       stats_.sent_frames += 1;
+      if (budget_ != nullptr) {
+        budget_->note_wire_bytes(LinkTrafficClass::kStream, f.bytes.size());
+      }
       emit_frame(std::move(f), out, tagged);
     }
   }

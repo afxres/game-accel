@@ -22,6 +22,14 @@
 // 显式 TCP 速率硬上限也在这里截断, 日志/快照/面板共用同一个生效值.
 namespace ga::wire {
 
+// 实际出线字节按流量类别统一记账. 包含封装/FEC 副本/重传的实际发送字节,
+// 不再用名义载荷估算份额占用.
+enum class LinkTrafficClass : std::uint8_t {
+  kCritical = 0,
+  kStream = 1,
+  kTcp = 2,
+};
+
 // 一条路径的共享预算快照, 只给日志/面板看, 不携带可变状态. 单独抽出来是
 // 为了把 `[link]` 行的字段口径钉在一个地方, 也让阈值/剩余暂停时间这些私有
 // 状态不必在调用方重复推导.
@@ -31,6 +39,8 @@ struct LinkBudgetStats {
   // 平分时 0.45R.
   double udp_cap_bps = 0.0;
   double udp_recent_bps = 0.0;
+  double critical_recent_bps = 0.0;
+  double tcp_recent_bps = 0.0;
   // 当前 TCP 生效预算: 共享分配 * floss 折扣, 地板不超过分到的份额,
   // 再受显式 tcp_rate_cap_bps 硬上限截断.
   double tcp_budget_bps = 0.0;
@@ -75,6 +85,8 @@ struct LinkBudgetConfig {
   std::int64_t backlog_hold_ns = 300'000'000;
   // UDP 实际用量 EWMA 的时间常数.
   std::int64_t udp_rate_tau_ns = 200'000'000;
+  // UDP 实际出线低于名义份额这个比例时, 视为需求偏低, 剩余借给 TCP.
+  double low_demand_borrow_ratio = 0.25;
   // 同一条路径空闲超过这么久再连上时, 不沿用旧容量估计.
   std::int64_t session_reset_ns = 600'000'000'000;
 };
@@ -113,6 +125,8 @@ class LinkBudget {
   // 有发送积压 (UDP stream 队列非空, TCP 可读数据被令牌/窗口卡住).
   void note_backlog(std::int64_t now_ns);
   void note_udp_stream_tx(std::size_t bytes, std::int64_t now_ns);
+  // 实际出线字节统一记账入口. 按 tick 周期折算 EWMA, 供预算借用和面板使用.
+  void note_wire_bytes(LinkTrafficClass cls, std::size_t bytes);
   void note_frame_bytes(std::size_t bytes);
 
   // 主循环每轮调用; 内部按 tick_ns 节流. 处理 UDP 用量衰减与抬速.
@@ -124,12 +138,16 @@ class LinkBudget {
 
   double rate_bps() const;
   // 当前 UDP stream 速率上限: TCP 闲置时 udp_stream_share*R (0.70R), TCP
-  // 活跃时与 TCP 平分 usable (0.45R, 不超过单边上限).
+  // 活跃时与 TCP 平分 usable (各 0.45R), 再从 TCP 被丢包折扣/硬上限压低后
+  // 的未用份额里借用; UDP 实际出线低需求时保留探针余量, 其余借给 TCP.
   double udp_stream_bps() const;
   double udp_recent_bps() const;
-  // 当前 TCP 生效预算: UDP stream 闲置时 0.90R, 活跃时与 UDP 平分, 再乘
-  // 温和丢包折扣并应用地板, 最后受 tcp_rate_cap_bps 截断.
-  // 这是令牌桶/窗口/日志/快照共用的唯一值, 调用方不再自行套显式硬上限.
+  double critical_recent_bps() const;
+  double tcp_recent_bps() const;
+  // 当前 TCP 生效预算: UDP stream 闲置时 0.90R, 活跃时按共享份额, 再从
+  // 实际出线持续低需求的 UDP 名义份额借用; 再乘温和丢包折扣并应用地板,
+  // 最后受 tcp_rate_cap_bps 截断. 这是令牌桶/窗口/日志/快照共用的唯一值,
+  // 调用方不再自行套显式硬上限.
   double tcp_budget_bps() const;
   // 当前预算/探测状态快照 (now_ns 用来算暂停与拥塞保持的剩余时间).
   LinkBudgetStats stats(std::int64_t now_ns) const;
@@ -139,8 +157,14 @@ class LinkBudget {
   std::int64_t next_deadline_ns() const;
 
  private:
+  struct Allocation {
+    double udp_bps = 0.0;
+    double tcp_bps = 0.0;
+  };
   void reset_state(std::int64_t now_ns);
   void reset_transient(std::int64_t now_ns);
+  double discounted_tcp_bps(double raw_bps) const;
+  Allocation allocation() const;
 
   LinkBudgetConfig cfg_{};
   RateProbe probe_;
@@ -150,8 +174,9 @@ class LinkBudget {
   std::int64_t last_tick_ns_ = 0;
   std::int64_t next_tick_ns_ = 0;
   std::int64_t last_backlog_ns_ = 0;
-  double udp_tx_pending_bytes_ = 0.0;
-  double udp_recent_bps_ = 0.0;
+  double wire_pending_bytes_[3] = {0.0, 0.0, 0.0};
+  double wire_recent_bps_[3] = {0.0, 0.0, 0.0};
+  bool udp_usage_known_ = false;
   bool udp_stream_active_ = false;
   bool tcp_active_ = false;
   double floss_ = -1.0;

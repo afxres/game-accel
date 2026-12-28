@@ -33,6 +33,7 @@ TEST_CASE("RecordPacer: adaptive 稀疏流直发, 密集流进 stream 并记入�
   CHECK(rp.stats().queued_bytes == 0);
   budget->tick(600 * kMs);
   CHECK(budget->udp_recent_bps() == doctest::Approx(0.0));
+  CHECK(budget->critical_recent_bps() > 0.0);
   CHECK_FALSE(budget->udp_stream_active());
   CHECK(budget->tcp_budget_bps() == doctest::Approx(4'000'000.0 * 0.90));
 
@@ -48,7 +49,9 @@ TEST_CASE("RecordPacer: adaptive 稀疏流直发, 密集流进 stream 并记入�
   budget->tick(700 * kMs);
   CHECK(budget->udp_recent_bps() > 0.0);
   CHECK(budget->udp_stream_active());
-  CHECK(budget->tcp_budget_bps() == doctest::Approx(4'000'000.0 * 0.45));
+  // UDP 当前实际出线很低, TCP 借走 UDP 闲置的名义份额.
+  CHECK(budget->tcp_budget_bps() > 4'000'000.0 * 0.45);
+  CHECK(budget->tcp_budget_bps() <= 4'000'000.0 * 0.90);
 }
 
 TEST_CASE("RecordPacer: 显式 stream/critical 策略覆盖, 队列超限只丢 stream") {
@@ -75,6 +78,22 @@ TEST_CASE("RecordPacer: 显式 stream/critical 策略覆盖, 队列超限只丢 
     strm.submit(std::vector<std::uint8_t>(1400, 0x55), 2, 2 * kMs);
   }
   CHECK(strm.stats().dropped_stream > 0);
+}
+
+TEST_CASE("RecordPacer: 多路低频大包合计超过关键类预算后改走 stream 整形") {
+  auto budget = std::make_shared<LinkBudget>();
+  budget->configure(LinkBudget::default_config(), 0);
+  RecordPacer rp;
+  rp.configure(PaceConfig{}, kMs, budget, ga::fec::kAdaptiveMode);
+  std::vector<std::vector<std::uint8_t>> out;
+  // 12 条各自只发一包的大包流: 单看每条都是稀疏流, 合计 16.8KB 在
+  // 200ms 窗口约 672kbps, 超过 4Mbps 探测下 10% 的关键类优先预算.
+  for (std::uint32_t flow = 1; flow <= 12; ++flow) {
+    rp.submit(std::vector<std::uint8_t>(1400, 0x55), flow, kMs);
+  }
+  rp.poll(kMs, &out);
+  CHECK(out.size() < 12);
+  CHECK(rp.stats().queued_bytes > 0);
 }
 
 TEST_CASE("RecordPacer: 流表有界, FlowDensity 只在确认后把稀疏流改判密集") {

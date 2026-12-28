@@ -663,7 +663,12 @@ void TunnelClient::init_session_state() {
         return false;
       }
       std::string send_err;
-      return cable->send(sealed, dst, &send_err);
+      const bool sent = cable->send(sealed, dst, &send_err);
+      if (sent && link_budget != nullptr) {
+        link_budget->note_wire_bytes(ga::wire::LinkTrafficClass::kTcp,
+                                     sealed.size());
+      }
+      return sent;
     });
   }
 

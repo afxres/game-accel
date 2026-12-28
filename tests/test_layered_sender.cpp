@@ -979,6 +979,28 @@ TEST_SUITE("adaptive relay sender") {
     CHECK(snd->stream_fec_cap_changes() == 2);
   }
 
+  TEST_CASE("多路低频大包合计超关键类预算时改走 stream 整形") {
+    SessionPair f;
+    REQUIRE(f.ready);
+    BlockConfig sc = adaptive_cfg();
+    auto snd = std::make_unique<LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    auto budget = std::make_shared<ga::wire::LinkBudget>();
+    const std::int64_t t0 = 2'500'000'000;
+    budget->configure(ga::wire::LinkBudget::default_config(), t0);
+    snd->enable_pacing(ga::wire::PaceConfig{}, t0, budget);
+    const std::vector<std::uint8_t> big(1300, 0x7c);
+    std::vector<ga::wire::OutFrame> frames;
+    std::vector<std::vector<std::uint8_t>> out;
+    for (std::uint32_t flow = 1; flow <= 12; ++flow) {
+      snd->add(ga::fec::kAdaptiveMode, big, t0, flow);
+    }
+    snd->poll(t0, &out);
+    // 超出关键类短窗预算的帧被推入 stream 队列; 此时令牌桶为空.
+    CHECK(snd->pace_stats().queued_bytes > 0);
+    CHECK(snd->pace_stats().sent_frames < 12);
+  }
+
   TEST_CASE("pacer 开启时 flush 走 tagged 出口并吐出排队帧") {
     SessionPair f;
     REQUIRE(f.ready);

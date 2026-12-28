@@ -64,8 +64,11 @@ void LinkBudget::configure(const LinkBudgetConfig& cfg, std::int64_t now_ns) {
 void LinkBudget::reset_transient(std::int64_t now_ns) {
   floss_ = -1.0;
   last_backlog_ns_ = 0;
-  udp_tx_pending_bytes_ = 0.0;
-  udp_recent_bps_ = 0.0;
+  for (int i = 0; i < 3; ++i) {
+    wire_pending_bytes_[i] = 0.0;
+    wire_recent_bps_[i] = 0.0;
+  }
+  udp_usage_known_ = false;
   udp_stream_active_ = false;
   tcp_active_ = false;
   last_input_rtt_ns_ = -1;
@@ -137,8 +140,15 @@ void LinkBudget::note_backlog(std::int64_t now_ns) {
 }
 
 void LinkBudget::note_udp_stream_tx(std::size_t bytes, std::int64_t now_ns) {
-  udp_tx_pending_bytes_ += static_cast<double>(bytes);
+  note_wire_bytes(LinkTrafficClass::kStream, bytes);
   last_seen_ns_ = now_ns;
+}
+
+void LinkBudget::note_wire_bytes(LinkTrafficClass cls, std::size_t bytes) {
+  const auto idx = static_cast<std::size_t>(cls);
+  if (idx < 3) {
+    wire_pending_bytes_[idx] += static_cast<double>(bytes);
+  }
 }
 
 void LinkBudget::note_frame_bytes(std::size_t bytes) {
@@ -156,13 +166,19 @@ void LinkBudget::tick(std::int64_t now_ns) {
   next_tick_ns_ = now_ns + cfg_.tick_ns;
   const double dt_s = static_cast<double>(dt_ns) / 1e9;
   if (dt_s > 0.0) {
-    const double inst_bps = udp_tx_pending_bytes_ * 8.0 / dt_s;
-    udp_tx_pending_bytes_ = 0.0;
     const double tau_s = static_cast<double>(cfg_.udp_rate_tau_ns) / 1e9;
     const double alpha = 1.0 - std::exp(-dt_s / std::max(tau_s, 1e-3));
-    udp_recent_bps_ += alpha * (inst_bps - udp_recent_bps_);
-    if (udp_recent_bps_ < 1.0) {
-      udp_recent_bps_ = 0.0;
+    for (int i = 0; i < 3; ++i) {
+      const double pending = wire_pending_bytes_[i];
+      wire_pending_bytes_[i] = 0.0;
+      if (i == static_cast<int>(LinkTrafficClass::kStream) && pending > 0.0) {
+        udp_usage_known_ = true;
+      }
+      const double inst_bps = pending * 8.0 / dt_s;
+      wire_recent_bps_[i] += alpha * (inst_bps - wire_recent_bps_[i]);
+      if (wire_recent_bps_[i] < 1.0) {
+        wire_recent_bps_[i] = 0.0;
+      }
     }
   }
   const bool active = last_backlog_ns_ != 0 &&
@@ -189,20 +205,78 @@ double LinkBudget::rate_bps() const {
   return configured_ ? probe_.rate_bps() : 0.0;
 }
 
-double LinkBudget::udp_stream_bps() const {
-  if (!configured_) {
-    return 0.0;
-  }
-  const double alone = rate_bps() * cfg_.udp_stream_share;
-  if (!tcp_active_) {
-    return alone;
-  }
-  const double shared =
-      rate_bps() * cfg_.usable_share * cfg_.active_split_share;
-  return std::min(alone, shared);
+double LinkBudget::discounted_tcp_bps(double raw_bps) const {
+  const double floor = std::min(cfg_.tcp_min_bps, raw_bps);
+  const double shared = std::max(floor, raw_bps * floss_scale());
+  return cfg_.tcp_rate_cap_bps > 0.0 ? std::min(shared, cfg_.tcp_rate_cap_bps)
+                                     : shared;
 }
 
-double LinkBudget::udp_recent_bps() const { return udp_recent_bps_; }
+LinkBudget::Allocation LinkBudget::allocation() const {
+  Allocation out;
+  if (!configured_) {
+    return out;
+  }
+  const double rate = rate_bps();
+  const double usable = rate * cfg_.usable_share;
+  const double alone = rate * cfg_.udp_stream_share;
+  const double nominal = usable * cfg_.active_split_share;
+  const bool udp_low_demand =
+      udp_usage_known_ &&
+      udp_recent_bps() < nominal * cfg_.low_demand_borrow_ratio;
+  if (tcp_active_) {
+    if (udp_stream_active_) {
+      double udp_share = nominal;
+      double tcp_nominal = nominal;
+      if (udp_low_demand) {
+        // UDP 实际出线持续低于名义份额: 保留一个探针余量, 其余借给 TCP;
+        // 同时把 UDP 上限压到余量, 两边上限之和始终不超过 usable.
+        udp_share = nominal * cfg_.low_demand_borrow_ratio;
+        tcp_nominal = std::max(nominal, usable - udp_share);
+      }
+      const double tcp_eff = discounted_tcp_bps(tcp_nominal);
+      const double leftover = std::max(0.0, tcp_nominal - tcp_eff);
+      out.tcp_bps = tcp_eff;
+      out.udp_bps = std::min(alone, udp_share + leftover);
+      return out;
+    }
+    // TCP 活跃, UDP stream 闲置: UDP 的上限快照仍按共享份额收窄,
+    // TCP 用满 usable.
+    out.udp_bps = std::min(alone, nominal);
+    out.tcp_bps = discounted_tcp_bps(usable);
+    return out;
+  }
+  if (udp_stream_active_) {
+    // UDP stream 活跃但 TCP 当前无流量: UDP 保留单边 0.70R 上限,
+    // TCP 的快照预算仍按共享份额给, 低需求时一样借用闲置份额.
+    double tcp_raw = nominal;
+    if (udp_low_demand) {
+      tcp_raw =
+          std::max(nominal, usable - nominal * cfg_.low_demand_borrow_ratio);
+    }
+    out.udp_bps = alone;
+    out.tcp_bps = discounted_tcp_bps(tcp_raw);
+    return out;
+  }
+  out.udp_bps = alone;
+  out.tcp_bps = discounted_tcp_bps(usable);
+  return out;
+}
+
+double LinkBudget::udp_stream_bps() const { return allocation().udp_bps; }
+
+double LinkBudget::udp_recent_bps() const {
+  return wire_recent_bps_[static_cast<std::size_t>(LinkTrafficClass::kStream)];
+}
+
+double LinkBudget::critical_recent_bps() const {
+  return wire_recent_bps_[static_cast<std::size_t>(
+      LinkTrafficClass::kCritical)];
+}
+
+double LinkBudget::tcp_recent_bps() const {
+  return wire_recent_bps_[static_cast<std::size_t>(LinkTrafficClass::kTcp)];
+}
 
 LinkBudgetStats LinkBudget::stats(std::int64_t now_ns) const {
   LinkBudgetStats s;
@@ -211,7 +285,9 @@ LinkBudgetStats LinkBudget::stats(std::int64_t now_ns) const {
   }
   s.rate_bps = rate_bps();
   s.udp_cap_bps = udp_stream_bps();
-  s.udp_recent_bps = udp_recent_bps_;
+  s.udp_recent_bps = udp_recent_bps();
+  s.critical_recent_bps = critical_recent_bps();
+  s.tcp_recent_bps = tcp_recent_bps();
   s.tcp_budget_bps = tcp_budget_bps();
   s.floss = floss_;
   s.floss_scale = floss_scale();
@@ -245,18 +321,7 @@ LinkBudgetStats LinkBudget::stats(std::int64_t now_ns) const {
   return s;
 }
 
-double LinkBudget::tcp_budget_bps() const {
-  if (!configured_) {
-    return 0.0;
-  }
-  const double usable = rate_bps() * cfg_.usable_share;
-  const double raw =
-      usable * (udp_stream_active_ ? cfg_.active_split_share : 1.0);
-  const double floor = std::min(cfg_.tcp_min_bps, raw);
-  const double shared = std::max(floor, raw * floss_scale());
-  return cfg_.tcp_rate_cap_bps > 0.0 ? std::min(shared, cfg_.tcp_rate_cap_bps)
-                                     : shared;
-}
+double LinkBudget::tcp_budget_bps() const { return allocation().tcp_bps; }
 
 std::int64_t LinkBudget::next_deadline_ns() const {
   return configured_ ? next_tick_ns_ : std::numeric_limits<std::int64_t>::max();

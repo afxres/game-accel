@@ -152,14 +152,14 @@ fakeTCP 的 CABLE 行不打印 `trunc`; `retx`/`retxB`/`dup` 仅非零时出现.
 |---|---|---|---|
 | `rate` | 本端出方向探测速率 R (自动 Kbps/Mbps) | `bo` | 探测环乘性退让次数 |
 | `rtt_base` | RTT 低基线 (60s 长期窗口 P5, ms; `-` 为尚无样本) | `thr` | 当前 RTT 越线阈值 (P95 高包络 + 固定余量与串行化项, ms) |
-| `jit` | 探测抖动 (相邻合格样本差绝对值的 EWMA, ms; 样本不足时 `-`, `0.00ms` 是合法零抖动; 只作诊断) | `udp_cap` | 当前 UDP stream 上限 (TCP 无活跃流 0.70R, 有活跃流 0.45R) |
-| `udp_tx` | 最近 UDP stream 发送速率 EWMA (自动) | `tcp` | 当前 TCP 生效预算 (UDP stream 空闲 0.90R, 活跃 0.45R, 含丢包折扣与 `--tcp-rate-kbps` 硬上限) |
+| `jit` | 探测抖动 (相邻合格样本差绝对值的 EWMA, ms; 样本不足时 `-`, `0.00ms` 是合法零抖动; 只作诊断) | `udp_cap` | 当前 UDP stream 上限 (TCP 无活跃流 0.70R; 有活跃流 0.45R, 低需求时收窄留探针余量, TCP 被折扣/限速压低时反向借用其未用份额) |
+| `udp_tx` | 最近 UDP stream 实际出线字节速率 EWMA (自动; 含 FEC 副本与外层封装) | `tcp` | 当前 TCP 生效预算 (UDP stream 空闲 0.90R; 活跃时 0.45R 再加 UDP 低需求时借出的份额, 含丢包折扣与 `--tcp-rate-kbps` 硬上限) |
 | `floss` | 最近有效的出方向底层数据帧丢包样本 (仅启用 `--tcp` 时显示, 无样本写 `-`) | `paused` | 距解除暂停剩余 (ms) |
 | `cong` | 距拥塞保持结束剩余 (ms) | `drop` | 直通中继整形队列丢弃 stream/critical (仅直通中继行) |
 
 `[tcp]` 的 `g` 与这里 `rate` 是同一份探测速率, `[FEC]` 的 `pace` 是同一值 (同样自动选单位).
 `[tcp]` 的 `rate` 与 `[link]` 的 `tcp` 同源, 都是经过共享分配, `floss` 折扣和显式 `--tcp-rate-kbps` 硬上限后的 TCP 生效预算; `udp_cap` 随 TCP 是否活跃按
-0.70R / 0.45R 变化, `tcp` 随 UDP stream 是否活跃按 0.90R / 0.45R 变化, 再加上 `udp_tx` 就能看出预算怎么分. RTT 原始样本只在 `[CABLE]` 的 `rtt` (日志窗口平均) 展示;
+0.70R / 0.45R 变化, `tcp` 随 UDP stream 是否活跃按 0.90R / 0.45R 变化, 双方都活跃且 UDP 实际出线长期低于名义份额 25% 时 TCP 借用闲置部分 (UDP 保留 25% 名义份额作探针余量; TCP 被折扣/硬上限压低时反向借给 UDP), 再加上按实际出线字节统计的 `udp_tx` 就能看出预算怎么分. RTT 原始样本只在 `[CABLE]` 的 `rtt` (日志窗口平均) 展示;
 `[link]` 只保留阈值计算用的长期低基线 `rtt_base` 与探测抖动 `jit`, 不再重复最新样本.
 `rtt_base` 取 60s 长期窗口 (只收空载的非越线样本, 启动与长空窗再捕获阶段全收) 的 P5,
 `thr` 取同窗口 P95 正常高包络加固定余量 `rtt_slack` 与帧串行化项

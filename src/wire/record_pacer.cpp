@@ -1,5 +1,6 @@
 #include "wire/record_pacer.h"
 
+#include <algorithm>
 #include <utility>
 
 #include "wire/block_link.h"
@@ -12,6 +13,7 @@ void RecordPacer::configure(const PaceConfig& cfg, std::int64_t now_ns,
   policy_cls_ = policy_cls;
   dense_delay_ns_ = BlockConfig{}.block_delay_ns;
   flows_.clear();
+  critical_meter_.clear();
   pacer_.configure(cfg, now_ns, std::move(budget));
 }
 
@@ -47,9 +49,17 @@ void RecordPacer::submit(std::vector<std::uint8_t>&& frame,
   if (!pacer_.enabled() || frame.empty()) {
     return;
   }
+  bool dense = is_dense(flow_hint, now_ns);
+  if (!dense) {
+    critical_meter_.note(now_ns, frame.size());
+    const double critical_budget =
+        std::max(64'000.0, pacer_.estimated_rate_bps() * 0.10);
+    if (critical_meter_.rate_bps(now_ns) > critical_budget) {
+      dense = true;
+    }
+  }
   OutFrame out;
-  out.cls =
-      is_dense(flow_hint, now_ns) ? SendClass::kStream : SendClass::kCritical;
+  out.cls = dense ? SendClass::kStream : SendClass::kCritical;
   out.bytes = std::move(frame);
   pacer_.enqueue(std::move(out), now_ns);
 }

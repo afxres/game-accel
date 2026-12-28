@@ -586,6 +586,7 @@ class LayeredSender {
   CriticalParityController ctl_;
   bool adaptive_ = false;
   std::unordered_map<std::uint32_t, AdaptiveFlow> aflows_;
+  ByteRateMeter critical_meter_;
   std::uint64_t adaptive_evicted_ = 0;
   // 反馈样本更新时间, 供 adaptive 在两个控制口径之间选较新的一个.
   double stream_obs_fail_ = 0.0;
