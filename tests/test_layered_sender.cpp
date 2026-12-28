@@ -750,6 +750,128 @@ TEST_SUITE("adaptive relay sender") {
     CHECK(snd->poll(t0 + 1'000'000'000, &out) > 0);
   }
 
+  TEST_CASE("自适应交织按成簇证据升档, 驻留后在干净区间回退并联动关键间隔") {
+    SessionPair f;
+    REQUIRE(f.ready);
+    BlockConfig sc;
+    sc.k = 16;
+    sc.m = 0;
+    sc.max_m = 0;
+    sc.shard_max = 1401;
+    sc.block_delay_ns = 0;
+    sc.interleave = 3;
+    sc.adaptive_interleave = true;
+    sc.cls = ga::fec::kClassStream;
+    BlockConfig cc = ga::wire::make_adaptive_critical_config(sc, 1'000'000);
+    cc.max_m = 3;  // 关键类副本上限保留, 便于检查间隔联动
+    auto snd = std::make_unique<LayeredSender>(f.tx.get(), sc, cc);
+    CHECK(snd->interleave_max() == 3);
+    CHECK(snd->desired_interleave() == 1);
+    CHECK(snd->active_interleave() == 1);
+    CHECK(snd->critical().config().parity_gap_ns == 1'000'000);
+
+    const std::vector<std::uint8_t> pkt(16 * 1401 - 16, 0x6a);
+    std::vector<ga::wire::OutFrame> frames;
+    std::uint64_t sent_blocks = 0;
+    std::uint64_t sent_shards = 0;
+    auto send_block = [&](std::int64_t now) {
+      frames.clear();
+      snd->add(ga::fec::kClassStream, pkt, now);
+      snd->flush_tagged(now, &frames);
+      REQUIRE(frames.size() == 16);
+      for (auto& fr : frames) {
+        snd->note_shard_sent(fr);
+      }
+      ++sent_blocks;
+      sent_shards += frames.size();
+    };
+    auto make_fb = [&](std::int64_t now, std::uint32_t erased,
+                       std::uint64_t run_sum, std::uint64_t run_count) {
+      Feedback fb;
+      fb.settled_through = static_cast<std::uint32_t>(sent_blocks);
+      fb.blocks = static_cast<std::uint32_t>(sent_blocks);
+      fb.delivered = fb.blocks;
+      fb.blocks_lost = 0;
+      fb.shards_expected = sent_shards;
+      fb.shards_erased = erased;
+      fb.run_sum = run_sum;
+      fb.run_count = run_count;
+      snd->on_feedback(fb, now);
+    };
+
+    const std::int64_t t0 = 1'000'000'000;
+    send_block(t0);
+    // p=4/16, 单块内 4 个连续缺片 -> mean_run=4 / expect~1.33 = 3.0.
+    make_fb(t0, 4, 4, 1);
+    CHECK(snd->desired_interleave() == 3);
+    CHECK(snd->active_interleave() == 3);
+    CHECK(snd->stream().interleave() == 3);
+    CHECK(snd->interleave_changes() == 1);
+    CHECK(snd->critical().config().parity_gap_ns == 2'000'000);
+    CHECK(snd->critical_gap_changes() == 1);
+
+    const std::int64_t t1 = t0 + 1'000'000'000;
+    send_block(t1);
+    CHECK(snd->active_interleave() == 3);
+    const std::int64_t t2 = t0 + 16'000'000'000;
+    // 无新缺片/新游程; 超过 5s 证据新鲜期和 10s 驻留期后回退.
+    make_fb(t2, 4, 4, 1);
+    CHECK(snd->desired_interleave() == 1);
+    CHECK(snd->active_interleave() == 1);
+    CHECK(snd->stream().interleave() == 1);
+    CHECK(snd->interleave_changes() == 2);
+    CHECK(snd->critical().config().parity_gap_ns == 1'000'000);
+    CHECK(snd->critical_gap_changes() == 2);
+  }
+
+  TEST_CASE("自适应交织按当前速率与队列收缩有效深度") {
+    SessionPair f;
+    REQUIRE(f.ready);
+    BlockConfig sc;
+    sc.k = 16;
+    sc.m = 0;
+    sc.max_m = 0;
+    sc.shard_max = 1401;
+    sc.block_delay_ns = 0;
+    sc.interleave = 3;
+    sc.adaptive_interleave = true;
+    sc.paced_reassembly_ns = ga::wire::kPacedReassemblyNs;
+    sc.cls = ga::fec::kClassStream;
+    auto snd = std::make_unique<LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    auto budget = std::make_shared<ga::wire::LinkBudget>();
+    auto options = ga::wire::LinkBudget::default_config();
+    options.probe.initial_bps = 12'000'000.0;
+    options.probe.max_bps = 12'000'000.0;
+    options.probe.min_bps = 1'000'000.0;
+    const std::int64_t t0 = 2'000'000'000;
+    budget->configure(options, t0);
+    budget->set_tcp_active(true);  // UDP 份额 0.45R = 5.4Mbps -> 队列 54KiB
+    snd->enable_pacing(ga::wire::PaceConfig{}, t0, budget);
+
+    const std::vector<std::uint8_t> pkt(16 * 1401 - 16, 0x7b);
+    std::vector<ga::wire::OutFrame> frames;
+    snd->add(ga::fec::kClassStream, pkt, t0);
+    snd->flush_tagged(t0, &frames);
+    REQUIRE(frames.size() == 16);
+    for (auto& fr : frames) {
+      snd->note_shard_sent(fr);
+    }
+    Feedback fb;
+    fb.settled_through = static_cast<std::uint32_t>(snd->sent_through());
+    fb.blocks = 1;
+    fb.delivered = 1;
+    fb.shards_expected = 16;
+    fb.shards_erased = 4;
+    fb.run_sum = 4;
+    fb.run_count = 1;
+    snd->on_feedback(fb, t0);
+    // 策略期望 d=3, 但一个块 22.7KB, 3 块 68.2KB 超过 54KiB 队列上限 -> 2.
+    CHECK(snd->desired_interleave() == 3);
+    CHECK(snd->active_interleave() == 2);
+    CHECK(snd->stream().interleave() == 2);
+  }
+
   TEST_CASE("pacer 开启时 flush 走 tagged 出口并吐出排队帧") {
     SessionPair f;
     REQUIRE(f.ready);

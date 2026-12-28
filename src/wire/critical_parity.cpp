@@ -232,6 +232,7 @@ BlockConfig make_critical_config(const BlockConfig& stream_cfg) {
   // 交织关掉. 4 片本来就是 4 份独立可用的副本, 交织只会把它们在线上摊得更开,
   // 让"最早到达的那一份"来得更晚 — 正好与这一档的目标相反.
   c.interleave = 1;
+  c.adaptive_interleave = false;
   // 校验片之间默认隔 1ms (由协商的 crit-gap 覆盖). 一起发时它们会整组落进
   // 同一次突发丢包; 错开 1ms 把突发拆开, 代价是首片丢了最晚多等 m*1ms.
   c.parity_gap_ns = kCriticalParityGapNs;

@@ -266,6 +266,39 @@ TEST_CASE("SendPacer 有 stream 在跑时 RTT 越线仍会退让") {
   CHECK(p.stats().rate_bps < 4'000'000.0);
 }
 
+TEST_CASE("SendPacer 交织深度受 stream 份额, 队列上限和服务时限约束") {
+  SendPacer p;
+  PaceConfig c = cfg_for(400'000.0);
+  c.stream_share = 0.5;  // 200 kbps
+  c.min_bps = 400'000.0;
+  c.max_bps = 400'000.0;
+  c.max_queue_ns = 80'000'000;
+  c.min_queue_bytes = 16 * 1024;
+  c.max_queue_bytes = 64 * 1024;
+  c.block_service_ns = 940'000'000;
+  p.configure(c, 0);
+  // 200kbps -> 队列上限 16KiB; 6000B 块最多整块准入 2 块 (16.8K > 16K).
+  CHECK(p.interleave_depth_cap(3, 6000, 0) == 2);
+  CHECK(p.interleave_depth_cap(2, 6000, 0) == 2);
+  CHECK(p.interleave_depth_cap(1, 6000, 0) == 1);
+  // 14.4kbps 时的服务预算连一块 6000B 都放不下: 返回 1 让 enqueue 照常计丢.
+  PaceConfig slow = c;
+  slow.initial_bps = 28'800.0;
+  slow.min_bps = 28'800.0;
+  slow.max_bps = 28'800.0;
+  slow.stream_share = 0.5;  // 14.4kbps -> 服务预算 ~1.7KiB
+  SendPacer s;
+  s.configure(slow, 0);
+  CHECK(s.interleave_depth_cap(3, 6000, 0) == 1);
+  // 队列已有积压会减少还能整块准入的批次数.
+  SendPacer q;
+  q.configure(c, 0);
+  q.enqueue(frame(1000, 0x44, SendClass::kCritical), 0);
+  CHECK(q.queue_bytes() == 1000);
+  CHECK(q.interleave_depth_cap(3, 5000, 0) == 3);  // 1K + 3*5K = 16K
+  CHECK(q.interleave_depth_cap(3, 6000, 0) == 2);  // 1K + 3*6K = 19K > 16K
+}
+
 TEST_CASE("SendPacer 未启用与空帧/零批量入队保护") {
   SendPacer p;
   p.enqueue(frame(10, 0x11, SendClass::kStream), 0);

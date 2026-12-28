@@ -62,6 +62,18 @@ inline constexpr std::uint8_t kCriticalMaxParity = 3;
 inline constexpr std::int64_t kCriticalParityGapNs = 1'000'000;
 inline constexpr std::int64_t kPacedReassemblyNs = 1'000'000'000;
 
+// 自适应交织与关键副本间隔联动. 默认不交织 / 1ms 间隔; 只有接收侧
+// 观测到成簇丢包 (块内缺片游程明显高于独立假设) 才升档, 并保持足够长的
+// 驻留期, 因为交织本身会把同一块的缺片拆散, 立刻看瞬时 ratio 会误降档.
+inline constexpr std::uint8_t kAdaptiveInterleaveCap = 3;
+inline constexpr double kAdaptiveInterleaveOnRatio = 1.8;
+inline constexpr double kAdaptiveInterleaveOffRatio = 1.25;
+inline constexpr std::int64_t kAdaptiveInterleaveDwellNs = 10'000'000'000;
+inline constexpr std::int64_t kBurstEvidenceFreshNs = 5'000'000'000;
+// 模拟里 burst 1~4ms 时 1ms→2ms 用约 +3ms P99 恢复延迟换 3 倍左右的关键包
+// 残损下降; 3ms 收益更小但恢复更晚, 所以默认联动目标停在 2ms.
+inline constexpr std::int64_t kCriticalAdaptiveGapNs = 2'000'000;
+
 struct BlockConfig {
   // 目标数据片数. 它是"块延迟"的唯一旋钮: k 越大, 一块要攒越久.
   std::uint8_t k = 6;
@@ -108,10 +120,13 @@ struct BlockConfig {
   // 拿一次 block_delay 的等待去换那几字节, 是这笔交易里最亏的一种.
   bool eager = false;
 
-  // 交织深度: 相邻 d 块的片交替发到线上. 1 = 关闭 (默认).
-  // 代价是块完成时间变成 d 倍 (最多多等 (d-1) x 块周期); 实测与选值依据见
+  // 交织深度/上限: 相邻 d 块的片交替发到线上. 1 = 关闭 (默认).
+  // adaptive_interleave=false 时它是固定深度; 为 true 时它是握手协商的
+  // 上限, 实际深度在 1..min(上限, kAdaptiveInterleaveCap) 之间按成簇观测
+  // 与队列/速率准入自适应选择. 代价是块完成时间变成 d 倍, 实测依据见
   // docs/DESIGN.md 的"交织: 一次突发不该只砸一个块"一节.
   std::uint8_t interleave = 1;
+  bool adaptive_interleave = false;
 
   // 同块相邻校验片的发送间隔 (纳秒). 0 = 一起发. 只有关键类设置它:
   // k=1 的数据片在 sealed_ns 立即上线, 第 i 份校验片顺延 i*间隔.
@@ -247,6 +262,11 @@ class BlockSender {
   // 写死的字节, 不是密钥引用.
   void set_session(crypto::Session* s) { session_ = s; }
   void set_parity(std::uint8_t m) { cfg_.m = std::min(m, cfg_.max_m); }
+  // 运行期自适应交织改当前深度. 默认 hold 上限随 d 重算; 显式配置的
+  // interleave_hold_ns 保持调用方给定的值.
+  void set_interleave(std::uint8_t depth);
+  // 关键类副本间隔运行期联动. 只影响之后封出的块.
+  void set_parity_gap(std::int64_t gap_ns);
   // 自适应策略改档用: 与 on_feedback 改档一样计入 parity_changes, 面板可见.
   void apply_parity(std::uint8_t m) {
     m = std::min(m, cfg_.max_m);
@@ -287,6 +307,8 @@ class BlockSender {
   const metrics::LossMonitor& monitor() const { return mon_; }
 
   const BlockStats& stats() const { return stats_; }
+  // 当前平均每块上线字节; 未封过块时退回配置估算. 给交织准入用.
+  std::size_t average_wire_block_bytes() const;
 
  private:
   void flush_internal(std::int64_t now_ns);
@@ -302,6 +324,7 @@ class BlockSender {
 
   crypto::Session* session_;
   BlockConfig cfg_;
+  bool interleave_hold_auto_ = true;
 
   std::vector<std::uint8_t> buf_;     // 待加密明文
   std::vector<std::uint8_t> sealed_;  // k*s 字节: 密文 + tag
@@ -472,6 +495,11 @@ class LayeredSender {
   const BlockSender& stream() const { return stream_; }
   const BlockSender& critical() const { return critical_; }
   const CriticalParityController& critical_ctl() const { return ctl_; }
+  std::uint8_t interleave_max() const { return max_interleave_; }
+  std::uint8_t desired_interleave() const { return desired_interleave_; }
+  std::uint8_t active_interleave() const { return active_interleave_; }
+  std::uint64_t interleave_changes() const { return interleave_changes_; }
+  std::uint64_t critical_gap_changes() const { return crit_gap_changes_; }
 
   // rekey 提升后两条流一起换代. 只换一条会让关键包继续用旧密钥发, 而旧代
   // 已经进入"只收不发"状态 — 对端照样能解, 但两边的代际从此错开.
@@ -526,6 +554,8 @@ class LayeredSender {
   void adaptive_flush_all(std::int64_t now_ns);
   double adaptive_loss_est(std::int64_t now_ns);
   bool critical_bursty(std::int64_t now_ns) const;
+  void update_adaptive_controls(std::int64_t now_ns);
+  void apply_effective_interleave(std::int64_t now_ns);
   bool congested(std::int64_t now_ns) const {
     return pacer_.enabled() &&
            (pacer_.congested(now_ns) || pacer_.paused(now_ns) ||
@@ -562,6 +592,19 @@ class LayeredSender {
   std::uint64_t demoted_ = 0;
   LayeredObservation obs_{};
   SendPacer pacer_;
+  // 自适应交织 / 关键副本间隔联动状态.
+  bool adaptive_interleave_enabled_ = false;
+  std::uint8_t max_interleave_ = 1;
+  std::uint8_t desired_interleave_ = 1;
+  std::uint8_t active_interleave_ = 1;
+  std::uint64_t interleave_changes_ = 0;
+  std::int64_t interleave_since_ns_ = 0;
+  std::int64_t last_run_evidence_ns_ = -1;
+  std::int64_t crit_gap_base_ns_ = 0;
+  std::int64_t crit_gap_high_ns_ = 0;
+  bool crit_gap_high_ = false;
+  std::int64_t crit_gap_since_ns_ = 0;
+  std::uint64_t crit_gap_changes_ = 0;
   std::int64_t rate_prev_fb_ns_ = -1;
 };
 

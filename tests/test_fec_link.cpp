@@ -373,7 +373,9 @@ TEST_CASE("超过硬顶的交织组仍能准入完整块, 本地丢弃不算链�
   params.max_m = 0;
   params.interleave = 3;
   params.shard_max = 1401;
-  Link link(tunnel_config(params), 8'000'000.0);
+  auto cfg = tunnel_config(params);
+  cfg.adaptive_interleave = false;  // 固定深度测试准入与顺序
+  Link link(cfg, 8'000'000.0);
   const Datagram pkt(16 * 1401 - ga::crypto::kTagLen, 0x44);
   for (int i = 0; i < 3; ++i) {
     link.a.tx.add(kClassStream, pkt, kStart);

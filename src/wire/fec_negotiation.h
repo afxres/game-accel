@@ -46,6 +46,8 @@ struct FecParams {
   // m=0 就是直通, 丢包升高才逐级加副本.
   std::uint8_t max_m = kCriticalMaxParity;
   std::size_t shard_max = 1200;
+  // 交织上限 1..8. >1 表示允许自适应交织 (实际深度 1..min(上限,3));
+  // 1 = 关闭.
   std::uint8_t interleave = 1;
   std::uint16_t fb_ms = 200;
   // 目标残损失效率, 单位百万分之一. 1000 = 0.1%.

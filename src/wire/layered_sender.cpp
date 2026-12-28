@@ -46,6 +46,23 @@ LayeredSender::LayeredSender(crypto::Session* session,
   // 观测到丢包再加副本"; 仿真/单测若传满档, 就从满档开始降.
   ctl_.configure(critical_.config().max_m, critical_cfg.target_ppm,
                  critical_.parity());
+  adaptive_interleave_enabled_ =
+      stream_cfg.adaptive_interleave && stream_.config().interleave > 1;
+  if (adaptive_interleave_enabled_) {
+    max_interleave_ = std::min<std::uint8_t>(stream_.config().interleave,
+                                             kAdaptiveInterleaveCap);
+    desired_interleave_ = 1;
+    active_interleave_ = 1;
+    stream_.set_interleave(1);
+  } else {
+    max_interleave_ = stream_.config().interleave;
+    desired_interleave_ = max_interleave_;
+    active_interleave_ = max_interleave_;
+  }
+  crit_gap_base_ns_ = critical_.config().parity_gap_ns;
+  crit_gap_high_ns_ = crit_gap_base_ns_ > 0
+                          ? std::max(crit_gap_base_ns_, kCriticalAdaptiveGapNs)
+                          : 0;
 }
 
 void LayeredSender::add(std::uint8_t cls, std::span<const std::uint8_t> plain,
@@ -131,6 +148,68 @@ double LayeredSender::adaptive_loss_est(std::int64_t now_ns) {
 
 bool LayeredSender::critical_bursty(std::int64_t now_ns) const {
   return fresh_sample(last_crit_sample_ns_, now_ns) && ctl_.bursty();
+}
+
+void LayeredSender::update_adaptive_controls(std::int64_t now_ns) {
+  const bool run_fresh =
+      last_run_evidence_ns_ >= 0 && now_ns >= last_run_evidence_ns_ &&
+      now_ns - last_run_evidence_ns_ <= kBurstEvidenceFreshNs;
+  const double ratio = run_fresh ? stream_.snapshot(now_ns).burst_ratio : 0.0;
+  const bool burst_now = run_fresh && ratio >= kAdaptiveInterleaveOnRatio;
+  const bool crit_burst = critical_bursty(now_ns);
+  const bool continuing =
+      (run_fresh && ratio > kAdaptiveInterleaveOffRatio) || crit_burst;
+
+  if (adaptive_interleave_enabled_ && max_interleave_ > 1) {
+    if (desired_interleave_ == 1) {
+      if (burst_now) {
+        desired_interleave_ = max_interleave_;
+        interleave_since_ns_ = now_ns;
+        ++interleave_changes_;
+      }
+    } else if (now_ns - interleave_since_ns_ >= kAdaptiveInterleaveDwellNs &&
+               !continuing) {
+      desired_interleave_ = 1;
+      interleave_since_ns_ = now_ns;
+      ++interleave_changes_;
+    }
+  }
+
+  if (crit_gap_base_ns_ > 0 && crit_gap_high_ns_ > crit_gap_base_ns_) {
+    if (!crit_gap_high_) {
+      if (burst_now || crit_burst) {
+        crit_gap_high_ = true;
+        crit_gap_since_ns_ = now_ns;
+        critical_.set_parity_gap(crit_gap_high_ns_);
+        ++crit_gap_changes_;
+      }
+    } else if (now_ns - crit_gap_since_ns_ >= kAdaptiveInterleaveDwellNs &&
+               !continuing) {
+      crit_gap_high_ = false;
+      crit_gap_since_ns_ = now_ns;
+      critical_.set_parity_gap(crit_gap_base_ns_);
+      ++crit_gap_changes_;
+    }
+  }
+}
+
+void LayeredSender::apply_effective_interleave(std::int64_t now_ns) {
+  update_adaptive_controls(now_ns);
+  std::uint8_t want = desired_interleave_;
+  if (want > max_interleave_) {
+    want = max_interleave_;
+  }
+  if (want > 1) {
+    want = pacer_.interleave_depth_cap(want, stream_.average_wire_block_bytes(),
+                                       now_ns);
+  }
+  if (want < 1) {
+    want = 1;
+  }
+  if (want != active_interleave_) {
+    active_interleave_ = want;
+    stream_.set_interleave(want);
+  }
 }
 
 std::uint8_t LayeredSender::adaptive_copies_for(double p,
@@ -456,6 +535,7 @@ int LayeredSender::poll_tagged(std::int64_t now_ns,
   if (out == nullptr) {
     return 0;
   }
+  apply_effective_interleave(now_ns);
   if (adaptive_) {
     adaptive_flush_due(now_ns);
   }
@@ -498,6 +578,7 @@ int LayeredSender::flush_tagged(std::int64_t now_ns,
   if (out == nullptr) {
     return 0;
   }
+  apply_effective_interleave(now_ns);
   if (adaptive_) {
     adaptive_flush_all(now_ns);
   }
@@ -662,6 +743,10 @@ void LayeredSender::on_feedback(const Feedback& fb, std::int64_t now_ns) {
   loss_sample_.crit_erased += crit_lost;
   loss_sample_.crit_delivered += crit_ok;
   stream_.on_feedback(loss_sample_, now_ns);
+  if (!stream.partial && fb.run_count > before.run_count &&
+      fb.run_sum > before.run_sum) {
+    last_run_evidence_ns_ = now_ns;
+  }
   obs_.critical_settled += critical.blocks;
   if (ctl_.update(obs_.critical_settled, loss_sample_, now_ns)) {
     critical_.set_parity(ctl_.parity());
@@ -696,6 +781,7 @@ void LayeredSender::on_feedback(const Feedback& fb, std::int64_t now_ns) {
   obs_.stream_erased += stream_erased;
   obs_.sent_shards += stream.shards + critical.shards;
   obs_.lost_shards += stream_lost + crit_lost;
+  apply_effective_interleave(now_ns);
 }
 
 }  // namespace ga::wire

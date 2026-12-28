@@ -33,12 +33,14 @@ BlockSender::BlockSender(crypto::Session* session, BlockConfig cfg,
   // 交织深度夹到 [1, 8]. 上界不是数学约束, 是交互约束: d 让块完成时间变成
   // d 倍, 也让人一次 poll 吐出 d 倍的片; 再大就不是"抗突发"而是"换个方式
   // 制造突发". 下界 1 = 关闭, 语义必须保留 — 它是拿来回滚和做对照的.
+  // 自适应上限的夹取在 LayeredSender 初始化时完成, BlockSender 只认当前深度.
   if (cfg_.interleave < 1) {
     cfg_.interleave = 1;
   }
   if (cfg_.interleave > 8) {
     cfg_.interleave = 8;
   }
+  interleave_hold_auto_ = cfg_.interleave_hold_ns < 0;
   if (cfg_.interleave_hold_ns < 0) {
     // 必须**大于 (d−1) 个块周期**, 所以取 d 倍.
     //
@@ -60,6 +62,33 @@ BlockSender::BlockSender(crypto::Session* session, BlockConfig cfg,
   mc.k = cfg_.k;
   mc.target_fail = static_cast<double>(cfg_.target_ppm) / 1e6;
   mon_ = metrics::LossMonitor(mc);
+}
+
+void BlockSender::set_interleave(std::uint8_t depth) {
+  depth = std::clamp<std::uint8_t>(depth, 1, 8);
+  if (depth == cfg_.interleave) {
+    return;
+  }
+  cfg_.interleave = depth;
+  if (interleave_hold_auto_) {
+    cfg_.interleave_hold_ns =
+        cfg_.block_delay_ns * static_cast<std::int64_t>(depth);
+  }
+}
+
+void BlockSender::set_parity_gap(std::int64_t gap_ns) {
+  cfg_.parity_gap_ns = std::max<std::int64_t>(0, gap_ns);
+}
+
+std::size_t BlockSender::average_wire_block_bytes() const {
+  if (stats_.blocks > 0) {
+    return static_cast<std::size_t>((stats_.wire + stats_.blocks - 1) /
+                                    stats_.blocks);
+  }
+  const std::size_t shards =
+      static_cast<std::size_t>(cfg_.k) + static_cast<std::size_t>(cfg_.m);
+  return std::max<std::size_t>(
+      1, shards * (crypto::kOuterHdrLen + cfg_.shard_max));
 }
 
 void BlockSender::on_feedback(const Feedback& fb, std::int64_t now_ns) {

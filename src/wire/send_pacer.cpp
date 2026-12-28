@@ -328,6 +328,31 @@ std::uint32_t SendPacer::sent_through(std::uint32_t upper) const {
   return upper;
 }
 
+std::uint8_t SendPacer::interleave_depth_cap(std::uint8_t desired,
+                                             std::size_t block_bytes,
+                                             std::int64_t now_ns) const {
+  if (desired <= 1) {
+    return 1;
+  }
+  if (!enabled_ || block_bytes == 0) {
+    return desired;
+  }
+  const std::size_t cap = queue_cap_bytes();
+  const std::size_t service = service_cap_bytes(now_ns);
+  std::size_t queued = queued_bytes_;
+  std::uint8_t admitted = 0;
+  for (std::uint8_t d = 1; d <= desired; ++d) {
+    const std::size_t limit =
+        std::min(queued == 0 ? std::max(cap, block_bytes) : cap, service);
+    if (queued + block_bytes > limit) {
+      break;
+    }
+    queued += block_bytes;
+    admitted = d;
+  }
+  return admitted > 0 ? admitted : 1;
+}
+
 std::int64_t SendPacer::next_deadline_ns(std::int64_t now_ns) const {
   if (!enabled_ || idle() || rate_bps() <= 0.0) {
     return std::numeric_limits<std::int64_t>::max();

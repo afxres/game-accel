@@ -161,6 +161,7 @@ TEST_SUITE("tunnel_runtime") {
     CHECK(cfg.cls == ga::fec::kAdaptiveMode);
     CHECK(cfg.shard_max == 1427);
     CHECK(cfg.interleave == 2);
+    CHECK(cfg.adaptive_interleave);
   }
 
   TEST_CASE("apply_relay_defaults 只给未显式设 shard-max 的 FEC 中继抬到 1427") {

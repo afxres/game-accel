@@ -96,6 +96,12 @@ class SendPacer {
   void flush_tagged(std::vector<OutFrame>* out);
 
   std::uint32_t sent_through(std::uint32_t upper) const;
+  // 交织组准入预估: 按当前 stream 份额, 队列水位和块服务时限, 返回
+  // 1..desired 中仍能整块准入的最大深度. 装不下任何一块时返回 1, 让
+  // 后续 enqueue 路径照常计 dropped_stream.
+  std::uint8_t interleave_depth_cap(std::uint8_t desired,
+                                    std::size_t block_bytes,
+                                    std::int64_t now_ns) const;
 
   std::int64_t next_deadline_ns(std::int64_t now_ns) const;
   bool idle() const { return crit_.empty() && stream_.empty(); }

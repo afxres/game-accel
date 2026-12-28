@@ -258,7 +258,7 @@ journalctl -u ga-client@lab -f
   `ga` 时, 后启动的会先 `nft delete table ip ga` / `iptables -F ga`, 把前一个的 RST 抑制规则
   一起删掉 — 症状是"另一个 profile 突然不通", 两边日志都干净.
 - **FEC 是客户端的策略, 服务端跟随握手**: 服务端没有 FEC 参数 (配置里留着 `FEC`/`FEC_K`/
-  `FEC_M`/`FEC_TARGET`/`FB_MS`/`CRIT_GAP_MS`/`RELAY_CLASS` 会直接拒启), 块层是否建立, k 与 m 的上限,
+  `FEC_M`/`FEC_TARGET`/`INTERLEAVE`/`FB_MS`/`CRIT_GAP_MS`/`RELAY_CLASS` 会直接拒启), 块层是否建立, k 与 m 的上限,
   片长与校验片间隔全部来自客户端 (理由见 `docs/DESIGN.md` 的"块参数由客户端在握手里定, 服务端只跟随"一节).
   所以同一台服务端可以同时服务开与关 FEC 的客户端. 但**二进制版本仍要两端一致**: 握手是
   ga/6, 旧端连不上新端.

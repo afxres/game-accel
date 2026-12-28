@@ -288,7 +288,7 @@ return idle_no_peer ? 0 : -1;
 ## 7. 客户端驱动的 FEC: 五个只看日志会读错的地方
 
 1. **服务端报 `--fec is a client-side option`**. 不是二进制坏了, 是配置里还给服务端留了
-   `FEC=1` / `FEC_K` / `FEC_M` / `FEC_TARGET` / `FB_MS` / `CRIT_GAP_MS` / `RELAY_CLASS`. 块参数是每会话的, 由客户端在握手里
+   `FEC=1` / `FEC_K` / `FEC_M` / `FEC_TARGET` / `INTERLEAVE` / `FB_MS` / `CRIT_GAP_MS` / `RELAY_CLASS`. 块参数是每会话的, 由客户端在握手里
    给, 服务端没有自己的 FEC 配置. `deploy/run.sh` 在服务端配置里发现这些键时也会直接拒启,
    所以两个入口报的是同一件事.
 2. **握手一直不完成, 两端都没有认证失败**. 先在两端运行 `ga version`, 核对 `protocol` 行.

@@ -70,6 +70,8 @@ ga::wire::BlockConfig make_tunnel_block_config(const ga::wire::FecParams& p) {
   cfg.cls = p.cls;
   cfg.shard_max = p.shard_max;
   cfg.interleave = p.interleave;
+  // 协商值 >1 时作为自适应交织上限: 干净链路保持 d=1, 观测到成簇后才升档.
+  cfg.adaptive_interleave = p.interleave > 1;
   cfg.paced_reassembly_ns = ga::wire::kPacedReassemblyNs;
   return cfg;
 }

@@ -69,8 +69,9 @@ fi
 if [[ "$ROLE" == server ]] &&
   { on FEC || [[ -n "$(get FEC_K)" ]] || [[ -n "$(get FEC_M)" ]] ||
     [[ -n "$(get FEC_TARGET)" ]] || [[ -n "$(get FB_MS)" ]] ||
-    [[ -n "$(get RELAY_CLASS)" ]] || [[ -n "$(get CRIT_GAP_MS)" ]]; }; then
-  die "FEC* / FB_MS / RELAY_CLASS / CRIT_GAP_MS are client-side only (the server follows the handshake); remove them from $CONF"
+    [[ -n "$(get RELAY_CLASS)" ]] || [[ -n "$(get CRIT_GAP_MS)" ]] ||
+    [[ -n "$(get INTERLEAVE)" ]]; }; then
+  die "FEC* / FB_MS / RELAY_CLASS / CRIT_GAP_MS / INTERLEAVE are client-side only (the server follows the handshake); remove them from $CONF"
 fi
 
 ARGS=()
@@ -114,6 +115,7 @@ else
   if [[ -n "$(get FEC_K)" ]]; then ARGS+=(--fec-k "$(get FEC_K)"); fi
   if [[ -n "$(get FEC_M)" ]]; then ARGS+=(--fec-m "$(get FEC_M)"); fi
   if [[ -n "$(get FEC_TARGET)" ]]; then ARGS+=(--fec-target "$(get FEC_TARGET)"); fi
+  if [[ -n "$(get INTERLEAVE)" ]]; then ARGS+=(--interleave "$(get INTERLEAVE)"); fi
   if [[ -n "$(get CRIT_GAP_MS)" ]]; then ARGS+=(--crit-gap-ms "$(get CRIT_GAP_MS)"); fi
   if [[ -n "$(get FB_MS)" ]]; then ARGS+=(--fb-ms "$(get FB_MS)"); fi
   if [[ -n "$(get RELAY_CLASS)" ]]; then ARGS+=(--relay-class "$(get RELAY_CLASS)"); fi
