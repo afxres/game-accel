@@ -274,11 +274,13 @@ TEST_SUITE("tunnel_runtime") {
     to.ss_family = AF_INET;
     std::string err;
     const std::vector<std::uint8_t> too_big(2000, 0x5a);
-    const std::vector<std::vector<std::uint8_t>> shards{too_big};
-    ga::tunnel::send_shards(*cable, to, shards, nullptr, &err);
+    const std::vector<ga::wire::OutFrame> shards{{too_big}};
+    ga::wire::LayeredSender tx(nullptr, {});
+    ga::wire::BlockReceiver rx(nullptr, {});
+    ga::tunnel::send_shards(*cable, to, shards, tx, nullptr, &err);
     CHECK(err.find("exceeds cable payload cap") != std::string::npos);
     CHECK(err.find("2000") != std::string::npos);
 
-    CHECK_FALSE(ga::tunnel::consume_feedback({}, nullptr, 0));
+    CHECK_FALSE(ga::tunnel::consume_feedback({}, tx, rx, 0));
   }
 }

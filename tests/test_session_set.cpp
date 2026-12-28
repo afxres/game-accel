@@ -177,24 +177,27 @@ TEST_SUITE("session_set") {
     Session* old_cur = set.current();
     set.stage(std::move(g2.tx));
 
-    OuterHeader oh;
-    std::span<const std::uint8_t> body;
-    Session* hit = nullptr;
     const std::int64_t t = 1'000'000'000;
-    const auto new_dg = seal_text(g2.rx.get(), "new");
-    REQUIRE(set.unwrap(new_dg, &oh, &body, t, &hit));
-    REQUIRE(set.promote_if_staged(hit, t));
+    const auto expires = t + SessionSet::kRetireNs;
+    REQUIRE(set.promote_if_staged(set.staged(), t));
+    set.expire(expires - 1, nullptr);
 
-    // 仍被块槽位引用: 过期也不释放.
-    const auto busy = [old_cur](const Session* s) { return s == old_cur; };
-    set.expire(t + SessionSet::kRetireNs + 1, busy);
-    REQUIRE(set.unwrap(seal_text(g1.rx.get(), "held"), &oh, &body, t + 2, &hit));
-    CHECK(hit == old_cur);
-
-    // 没人引用之后到点回收.
-    set.expire(t + SessionSet::kRetireNs + 1, nullptr);
-    const auto stale = seal_text(g1.rx.get(), "gone");
-    CHECK_FALSE(set.unwrap(stale, &oh, &body, t + 3, &hit, false));
+    // 用块槽位的引用检查观察保留状态, 外层头解析不代表一代仍可收帧.
+    int visited = 0;
+    const auto busy = [&](const Session* s) {
+      CHECK(s == old_cur);
+      ++visited;
+      return true;
+    };
+    set.expire(expires, busy);
+    CHECK(visited == 1);
+    set.expire(expires + 1, busy);
+    CHECK(visited == 2);
+    set.expire(expires + 2, nullptr);
+    set.expire(expires + 3, [&](const Session*) {
+      FAIL_CHECK("old session should have expired");
+      return false;
+    });
   }
 
   TEST_CASE("只有全部代都失败才记一次外层头错误") {

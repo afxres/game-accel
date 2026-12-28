@@ -81,6 +81,7 @@ SimResult run_once(double p_loss, double burst, std::uint8_t k, std::uint8_t m,
   wire::BlockConfig cfg;
   cfg.k = k;
   cfg.m = m;
+  cfg.max_m = m;
   cfg.shard_max = shard_max;
   cfg.shard_min = shard_min;
   cfg.block_delay_ns = 12'000'000;
@@ -215,6 +216,7 @@ LayeredResult run_layered(double p_loss, double burst, std::uint8_t k,
   wire::BlockConfig cfg;
   cfg.k = k;
   cfg.m = m;
+  cfg.max_m = m;
   cfg.shard_max = shard_max;
   cfg.shard_min = shard_min;
   cfg.block_delay_ns = 12'000'000;
@@ -394,6 +396,7 @@ LoopResult run_closed_loop(double p_loss, double burst, std::uint8_t k,
   wire::BlockConfig cfg;
   cfg.k = k;
   cfg.m = m0;
+  cfg.max_m = std::max(m0, static_cast<std::uint8_t>(k / 2));
   cfg.shard_max = shard_max;
   cfg.shard_min = shard_min;
   cfg.block_delay_ns = 12'000'000;
@@ -539,8 +542,8 @@ LoopResult run_closed_loop(double p_loss, double burst, std::uint8_t k,
       const auto& ts = tx.snapshot(now);
       const auto& rs = rx.snapshot(now);
       const auto& bs = rx.stats();
-      const double ok = static_cast<double>(bs.rx_blocks_ok);
-      const double blk = static_cast<double>(bs.rx_blocks);
+      const double settled = static_cast<double>(bs.rx_settled);
+      const double lost = static_cast<double>(bs.rx_blocks_lost);
       const std::uint8_t m_now = tx.parity();
       if (m_now < out.parity_min) {
         out.parity_min = m_now;
@@ -556,8 +559,8 @@ LoopResult run_closed_loop(double p_loss, double burst, std::uint8_t k,
           static_cast<long long>(now / kOneSecNs), 100.0 * p_loss,
           100.0 * ts.pre_fec_loss, static_cast<unsigned>(m_now),
           100.0 * static_cast<double>(m_now) / static_cast<double>(k),
-          blk > 0.0 ? 100.0 * (1.0 - ok / blk) : 0.0, 100.0 * rs.post_fec_loss,
-          rs.fill_p50_ms,
+          settled > 0.0 ? 100.0 * lost / settled : 0.0,
+          100.0 * rs.post_fec_loss, rs.fill_p50_ms,
           tx.stats().payload > 0 ? static_cast<double>(tx.stats().wire) /
                                        static_cast<double>(tx.stats().payload)
                                  : 0.0);
@@ -703,8 +706,7 @@ int cmd_sim(int argc, char** argv) {
     std::printf(
         "closed: k=%u  loss %.1f%%  mean burst %.1f shd  app %s  line %s  "
         "pkt %zuB  ilv %u\n"
-        "        owd %.0fms  fb %.0fms  m0=%u (starts at 0, controller "
-        "finds it)\n\n",
+        "        owd %.0fms  fb %.0fms  m0=%u\n\n",
         static_cast<unsigned>(k), p_loss * 100.0, burst, app_rate_buf,
         line_rate_buf, pkt_size, static_cast<unsigned>(interleave), owd, fb_ms,
         static_cast<unsigned>(m0));
@@ -735,10 +737,10 @@ int cmd_sim(int argc, char** argv) {
         "  the control loop steady-state error. It always lags (feedback "
         "takes a trip\n"
         "  and blocks must fill); watch the first seconds to see it catch up.\n"
-        "  m starts at 0 because the controller has no preset assumption, "
-        "it measures.\n"
-        "  blkmiss_sum starts high and drops: that is the learning phase, "
-        "not steady state.\n");
+        "  m starts at m0 and follows feedback.\n"
+        "  blkmiss_sum covers blocks seen and settled by the receiver. "
+        "The final\n"
+        "  blkmiss also counts blocks that never reached the receiver.\n");
     return 0;
   }
 

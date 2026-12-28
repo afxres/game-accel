@@ -31,7 +31,7 @@ struct LinkBudgetStats {
   // 平分时 0.45R.
   double udp_cap_bps = 0.0;
   double udp_recent_bps = 0.0;
-  // 当前 TCP 生效预算: 共享分配 * floss 折扣, 不低于 tcp_min_bps,
+  // 当前 TCP 生效预算: 共享分配 * floss 折扣, 地板不超过分到的份额,
   // 再受显式 tcp_rate_cap_bps 硬上限截断.
   double tcp_budget_bps = 0.0;
   // 最近一次出方向底层数据帧丢包样本 (<0 = 未知).
@@ -64,7 +64,7 @@ struct LinkBudgetConfig {
   // 活跃 UDP stream 与活跃 TCP 平分 usable 预算时各占的比例; 默认 0.5.
   // 夹在 (0, 0.5]: 超过 0.5 会让两边加起来超卖总预算.
   double active_split_share = 0.50;
-  // TCP 预算的下限 (bps). 极小速率/极端丢包下仍保留一个可工作的底.
+  // TCP 折扣后的地板 (bps), 至多为折扣前的份额.
   double tcp_min_bps = 64'000.0;
   // 显式 TCP 发送速率硬上限 (bps). 0 = 不限制; 在共享分配, floss 折扣与
   // tcp_min_bps 地板之后应用, 所以低于地板的显式上限仍然生效.
@@ -128,7 +128,7 @@ class LinkBudget {
   double udp_stream_bps() const;
   double udp_recent_bps() const;
   // 当前 TCP 生效预算: UDP stream 闲置时 0.90R, 活跃时与 UDP 平分, 再乘
-  // 温和丢包折扣, 不低于 tcp_min_bps, 最后受 tcp_rate_cap_bps 截断.
+  // 温和丢包折扣并应用地板, 最后受 tcp_rate_cap_bps 截断.
   // 这是令牌桶/窗口/日志/快照共用的唯一值, 调用方不再自行套显式硬上限.
   double tcp_budget_bps() const;
   // 当前预算/探测状态快照 (now_ns 用来算暂停与拥塞保持的剩余时间).
@@ -140,6 +140,7 @@ class LinkBudget {
 
  private:
   void reset_state(std::int64_t now_ns);
+  void reset_transient(std::int64_t now_ns);
 
   LinkBudgetConfig cfg_{};
   RateProbe probe_;

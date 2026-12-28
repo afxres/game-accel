@@ -68,7 +68,6 @@ using ga::tunnel::PeerFrameLoss;
 using ga::tunnel::probe_loss;
 using ga::tunnel::relay_target;
 using ga::tunnel::rtt_is_fresh;
-using ga::tunnel::strict_packet_loss;
 
 // Pure-function checks for the fakeTCP header layer.
 //
@@ -908,21 +907,22 @@ int cmd_selftest() {
 
   PeerFrameLoss fl;
   double fl_p = -1.0;
-  check("frame loss needs reports", !fl.loss(&fl_p));
+  check("frame loss needs reports", !fl.loss(0, &fl_p));
   fl.report(0, 100, 100);
   fl.report(1'000'000'000, 150, 150);
-  check("frame loss span too short", !fl.loss(&fl_p));
+  check("frame loss span too short", !fl.loss(1'000'000'000, &fl_p));
   fl.report(2'000'000'000, 190, 200);
-  check("frame loss known", fl.loss(&fl_p));
+  check("frame loss known", fl.loss(2'000'000'000, &fl_p));
   check("frame loss 10 percent", fl_p > 0.099 && fl_p < 0.101);
-  PeerFrameLoss fl_clamp;
-  fl_clamp.report(0, 100, 100);
-  fl_clamp.report(2'000'000'000, 101, 300);
-  check("frame loss clamp", fl_clamp.loss(&fl_p) && fl_p == 0.50);
+  PeerFrameLoss fl_all_lost;
+  fl_all_lost.report(0, 100, 100);
+  fl_all_lost.report(2'000'000'000, 100, 130);
+  check("frame loss includes zero delivery",
+        fl_all_lost.loss(2'000'000'000, &fl_p) && fl_p == 1.0);
   PeerFrameLoss fl_reorder;
   fl_reorder.report(0, 200, 200);
   fl_reorder.report(2'000'000'000, 190, 300);
-  check("frame loss reorder unknown", !fl_reorder.loss(&fl_p));
+  check("frame loss reorder unknown", !fl_reorder.loss(2'000'000'000, &fl_p));
   // 10Hz 心跳: 30 个 100ms 间隔的回报横跨 3 秒, 必须能算出比例; 旧版
   // 只留 10 个回报会把窗口压成 1 秒, 永远判未知.
   PeerFrameLoss fl_10hz;
@@ -932,7 +932,7 @@ int cmd_selftest() {
                    100 + idx * 10);
   }
   check("frame loss at 10Hz heartbeat",
-        fl_10hz.loss(&fl_p) && fl_p > 0.099 && fl_p < 0.101);
+        fl_10hz.loss(3'000'000'000, &fl_p) && fl_p > 0.099 && fl_p < 0.101);
   check("scale clamped at 14", scaled_window(1, 20) == (1u << 14));
 
   // ISN: stable within a time bucket, different across tuples and secrets.
@@ -1363,23 +1363,6 @@ int cmd_selftest() {
       check("seq advances across the 32-bit wrap", all_ok);
       check("snd_nxt wrapped correctly", w.snd_nxt() == expect);
     }
-  }
-
-  // 严格全量外层包丢失率: 接收侧看不见"一片都没到"的块, 必须由发送侧补回 n 片.
-  {
-    const auto none = strict_packet_loss(10, 10, 40, 0, 4);
-    check("ploss: no loss = 0%", none.known && none.value == 0.0);
-    const auto shards = strict_packet_loss(10, 10, 40, 5, 4);
-    check("ploss: shard loss only 5/40 = 12.5%",
-          shards.known && std::fabs(shards.value - 0.125) < 1e-9);
-    const auto whole = strict_packet_loss(10, 9, 36, 2, 4);
-    check("ploss: whole-block loss adds 4 shards = 15%",
-          whole.known && std::fabs(whole.value - 0.15) < 1e-9);
-    const auto clamped = strict_packet_loss(5, 7, 20, 1, 4);
-    check("ploss: delivered > sealed clamps = 5%",
-          clamped.known && std::fabs(clamped.value - 0.05) < 1e-9);
-    const auto empty = strict_packet_loss(0, 0, 0, 0, 4);
-    check("ploss: no samples = unknown", !empty.known);
   }
 
   // 心跳丢包: 最近一发可能还在路上, 不能算丢; 全丢要能算到 100%.

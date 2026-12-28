@@ -25,6 +25,11 @@ BlockConfig force_cls(BlockConfig c, std::uint8_t cls) {
   return c;
 }
 
+bool fresh_sample(std::int64_t sample_ns, std::int64_t now_ns) {
+  return sample_ns >= 0 && sample_ns <= now_ns &&
+         now_ns - sample_ns <= 10'000'000'000LL;
+}
+
 }  // namespace
 
 LayeredSender::LayeredSender(crypto::Session* session,
@@ -61,8 +66,13 @@ void LayeredSender::add(std::uint8_t cls, std::span<const std::uint8_t> plain,
     stream_.add(plain, now_ns, SendClass::kStream);
     return;
   }
+  // 拥塞期只封数据片. 保留控制环档位, 链路恢复时不必从 0 重新学习.
+  const auto parity = critical_.parity();
+  if (congested(now_ns)) {
+    critical_.set_parity(0);
+  }
   critical_.add(plain, now_ns, SendClass::kCritical);
-  sync_critical_ids();
+  critical_.set_parity(parity);
 }
 
 namespace {
@@ -94,11 +104,8 @@ double binom_block_fail(std::uint8_t k, std::uint8_t m, double p) {
 }  // namespace
 
 double LayeredSender::adaptive_loss_est(std::int64_t now_ns) {
-  constexpr std::int64_t kFreshNs = 10'000'000'000LL;
-  const bool fresh_s = last_stream_sample_ns_ >= 0 &&
-                       now_ns - last_stream_sample_ns_ <= kFreshNs;
-  const bool fresh_c =
-      last_crit_sample_ns_ >= 0 && now_ns - last_crit_sample_ns_ <= kFreshNs;
+  const bool fresh_s = fresh_sample(last_stream_sample_ns_, now_ns);
+  const bool fresh_c = fresh_sample(last_crit_sample_ns_, now_ns);
   double ps = 0.0;
   if (stream_.stats().blocks > 0) {
     ps = stream_.snapshot(now_ns).pre_fec_loss_slow;
@@ -119,7 +126,11 @@ double LayeredSender::adaptive_loss_est(std::int64_t now_ns) {
   if (fresh_c) {
     return std::clamp(pc, 0.0, 1.0);
   }
-  return std::clamp(stream_.stats().blocks > 0 ? ps : pc, 0.0, 1.0);
+  return 0.0;
+}
+
+bool LayeredSender::critical_bursty(std::int64_t now_ns) const {
+  return fresh_sample(last_crit_sample_ns_, now_ns) && ctl_.bursty();
 }
 
 std::uint8_t LayeredSender::adaptive_copies_for(double p,
@@ -133,7 +144,7 @@ std::uint8_t LayeredSender::adaptive_copies_for(double p,
   const std::uint8_t max_m =
       std::min<std::uint8_t>(critical_.config().max_m, kCriticalMaxParity);
   // 突发口径沿用关键控制环的判断: 阈值减半, 提前加档.
-  const double scale = ctl_.bursty() ? 0.5 : 1.0;
+  const double scale = critical_bursty(now_ns) ? 0.5 : 1.0;
   std::uint8_t m = 0;
   while (m < max_m &&
          p > std::pow(q, 1.0 / (static_cast<double>(m) + 1.0)) * scale) {
@@ -218,9 +229,9 @@ void LayeredSender::adaptive_flush_encoding(
 
   // 流块是在极短时间内连发的, 成簇丢包时 RS 的 k-of-n 往往整块一起丢;
   // 实测残损高于目标时及时退回副本, 不能继续相信独立擦除模型.
-  const bool stream_failing =
-      stream_obs_have_ && stream_obs_fail_ > std::max(q * 2.0, 0.003);
-  const bool stream_blocked = stream_failing || ctl_.bursty();
+  const bool stream_failing = fresh_sample(last_stream_sample_ns_, now_ns) &&
+                              stream_obs_fail_ > std::max(q * 2.0, 0.003);
+  const bool stream_blocked = stream_failing || critical_bursty(now_ns);
   bool use_stream = false;
   if (!copies_ok) {
     use_stream = stream_ok;
@@ -265,7 +276,6 @@ void LayeredSender::adaptive_flush_encoding(
       // 稀疏关键包前面 — 优先级跟流的需求走, 不跟线上 cls 走.
       critical_.add(fr, now_ns, SendClass::kStream);
     }
-    sync_critical_ids();
     return;
   }
   // 两侧都装不下(极端参数): 走 stream 自己的降级路径, 至少不静默丢.
@@ -343,7 +353,6 @@ void LayeredSender::adaptive_add(std::uint32_t flow,
       critical_.apply_parity(0);
       critical_.add(plain, now_ns,
                     dense_flow ? SendClass::kStream : SendClass::kCritical);
-      sync_critical_ids();
     } else {
       demoted_ += 1;
       stream_.add(plain, now_ns, SendClass::kStream);
@@ -357,7 +366,6 @@ void LayeredSender::adaptive_add(std::uint32_t flow,
     if (plain.size() + tag <= critical_.config().shard_max) {
       critical_.apply_parity(adaptive_copies_for(p, now_ns));
       critical_.add(plain, now_ns, SendClass::kCritical);
-      sync_critical_ids();
     } else {
       demoted_ += 1;
       stream_.add(plain, now_ns, SendClass::kStream);
@@ -429,24 +437,22 @@ bool LayeredSender::idle() const {
   return true;
 }
 
-void LayeredSender::sync_critical_ids() {
-  const std::uint64_t total = critical_.stats().blocks;
-  while (crit_seen_ < total) {
-    std::uint32_t id = 0;
-    if (!critical_.sealed_id(crit_seen_, &id)) {
-      // 块号记录被挤出去了 (极高速率 + 长时间没有反馈). 这一窗口的口径已经
-      // 不完整, 直接从头开始, 而不是拿半截数据去猜.
-      crit_seen_ = total;
-      crit_ids_.clear();
-      break;
-    }
-    crit_ids_.push_back(id);
-    ++crit_seen_;
-  }
-}
-
 int LayeredSender::poll(std::int64_t now_ns,
                         std::vector<std::vector<std::uint8_t>>* out) {
+  if (out == nullptr) {
+    return 0;
+  }
+  std::vector<OutFrame> frames;
+  const int count = poll_tagged(now_ns, &frames);
+  for (OutFrame& frame : frames) {
+    note_shard_sent(frame);
+    out->push_back(std::move(frame.bytes));
+  }
+  return count;
+}
+
+int LayeredSender::poll_tagged(std::int64_t now_ns,
+                               std::vector<OutFrame>* out) {
   if (out == nullptr) {
     return 0;
   }
@@ -456,22 +462,20 @@ int LayeredSender::poll(std::int64_t now_ns,
   if (!pacer_.enabled()) {
     // 关键流先出. 同一个事件循环里两批都有东西时, 把低延迟的那批排在前面 —
     // 排在后面不会改变它自己的延迟, 但会在一瞬间把 socket 缓冲让给大块流量.
-    const int c = critical_.poll(now_ns, out);
-    const int s = stream_.poll(now_ns, out);
-    sync_critical_ids();
+    const int c = critical_.poll_tagged(now_ns, out);
+    const int s = stream_.poll_tagged(now_ns, out);
     return c + s;
   }
   std::vector<OutFrame> crit;
   std::vector<OutFrame> strm;
   critical_.poll_tagged(now_ns, &crit);
   stream_.poll_tagged(now_ns, &strm);
-  sync_critical_ids();
   for (OutFrame& f : crit) {
     pacer_.enqueue(std::move(f), now_ns);
   }
   pacer_.enqueue_stream_batch(std::move(strm), now_ns);
   const std::size_t before = out->size();
-  pacer_.poll(now_ns, out);
+  pacer_.poll_tagged(now_ns, out);
   return static_cast<int>(out->size() - before);
 }
 
@@ -480,27 +484,64 @@ int LayeredSender::flush(std::int64_t now_ns,
   if (out == nullptr) {
     return 0;
   }
+  std::vector<OutFrame> frames;
+  const int count = flush_tagged(now_ns, &frames);
+  for (OutFrame& frame : frames) {
+    note_shard_sent(frame);
+    out->push_back(std::move(frame.bytes));
+  }
+  return count;
+}
+
+int LayeredSender::flush_tagged(std::int64_t now_ns,
+                                std::vector<OutFrame>* out) {
+  if (out == nullptr) {
+    return 0;
+  }
   if (adaptive_) {
     adaptive_flush_all(now_ns);
   }
   if (!pacer_.enabled()) {
-    const int c = critical_.flush(now_ns, out);
-    const int s = stream_.flush(now_ns, out);
-    sync_critical_ids();
+    const int c = critical_.flush_tagged(now_ns, out);
+    const int s = stream_.flush_tagged(now_ns, out);
     return c + s;
   }
   std::vector<OutFrame> crit;
   std::vector<OutFrame> strm;
   critical_.flush_tagged(now_ns, &crit);
   stream_.flush_tagged(now_ns, &strm);
-  sync_critical_ids();
   for (OutFrame& f : crit) {
     pacer_.enqueue(std::move(f), now_ns);
   }
   pacer_.enqueue_stream_batch(std::move(strm), now_ns);
   const std::size_t before = out->size();
-  pacer_.flush(out);
+  pacer_.flush_tagged(out);
   return static_cast<int>(out->size() - before);
+}
+
+std::uint32_t LayeredSender::sent_through() const {
+  return pacer_.sent_through(
+      std::min(stream_.sent_through(), critical_.sent_through()));
+}
+
+void LayeredSender::note_shard_sent(const OutFrame& frame) {
+  if (frame.data_shards == 0) {
+    return;
+  }
+  sent_wire_bytes_ += frame.bytes.size();
+  if (frame.block_id < sent_history_floor_) {
+    return;
+  }
+  SentBlock& block = sent_blocks_[frame.block_id];
+  block.cls = frame.fec_class;
+  block.data_shards = frame.data_shards;
+  block.total_shards = frame.total_shards;
+  ++block.sent;
+  block.bytes += static_cast<std::uint32_t>(frame.bytes.size());
+  if (sent_blocks_.size() > kFeedbackHistoryBlocks) {
+    sent_history_floor_ = sent_blocks_.begin()->first + 1;
+    sent_blocks_.erase(sent_blocks_.begin());
+  }
 }
 
 std::int64_t LayeredSender::next_deadline_ns(std::int64_t now_ns) const {
@@ -523,114 +564,138 @@ std::int64_t LayeredSender::next_deadline_ns(std::int64_t now_ns) const {
 }
 
 void LayeredSender::on_feedback(const Feedback& fb, std::int64_t now_ns) {
-  // 发送整形器的交付速率样本: 两条流各自用累计平均块长换算成字节/秒.
-  // 只作面板与温和的拥塞参考, 真正的退让判据是 RTT 相对基线的抬升.
-  if (pacer_.enabled()) {
-    bool have_sample = false;
-    double sample_bps = 0.0;
-    if (rate_prev_fb_ns_ >= 0 && now_ns > rate_prev_fb_ns_) {
-      const std::uint32_t d_stream = fb.delivered >= rate_prev_delivered_
-                                         ? fb.delivered - rate_prev_delivered_
-                                         : 0;
-      const std::uint32_t d_crit =
-          fb.crit_delivered >= rate_prev_crit_delivered_
-              ? fb.crit_delivered - rate_prev_crit_delivered_
-              : 0;
-      const auto& sst = stream_.stats();
-      const auto& cst = critical_.stats();
-      const double avg_stream =
-          sst.blocks > 0
-              ? static_cast<double>(sst.wire) / static_cast<double>(sst.blocks)
-              : 0.0;
-      const double avg_crit =
-          cst.blocks > 0
-              ? static_cast<double>(cst.wire) / static_cast<double>(cst.blocks)
-              : 0.0;
-      const double bytes = static_cast<double>(d_stream) * avg_stream +
-                           static_cast<double>(d_crit) * avg_crit;
-      const double dt = static_cast<double>(now_ns - rate_prev_fb_ns_) / 1e9;
-      if (dt > 0.01) {
-        have_sample = true;
-        sample_bps = bytes * 8.0 / dt;
-      }
-    }
-    pacer_.on_feedback(have_sample, sample_bps, now_ns);
+  ++obs_.feedback_received;
+  if (rate_prev_fb_ns_ < 0) {
+    stream_.on_feedback(loss_sample_, now_ns);
+    ctl_.update(0, loss_sample_, now_ns);
     rate_prev_fb_ns_ = now_ns;
-    rate_prev_delivered_ = fb.delivered;
-    rate_prev_crit_delivered_ = fb.crit_delivered;
   }
-  if (fb.shards_expected != prev_stream_exp_) {
-    prev_stream_exp_ = fb.shards_expected;
+  const Feedback before = last_receipt_;
+  if (fb.settled_through <= before.settled_through ||
+      fb.settled_through > sent_through()) {
+    return;
+  }
+  last_receipt_ = fb;
+  const double dt = static_cast<double>(now_ns - rate_prev_fb_ns_) / 1e9;
+  rate_prev_fb_ns_ = now_ns;
+  const auto skip_interval = [&] {
+    // 保留档位, 但不把空洞两边的干净块当作连续证据.
+    ++obs_.feedback_skipped;
+    ctl_.skip_interval(obs_.critical_settled, loss_sample_, now_ns);
+    pacer_.on_feedback(false, 0.0, now_ns);
+  };
+
+  struct SentInterval {
+    std::uint32_t blocks = 0;
+    std::uint64_t shards = 0;
+    std::uint64_t bytes = 0;
+    bool partial = false;
+  };
+  std::array<SentInterval, 2> sent{};
+  auto it = sent_blocks_.begin();
+  while (it != sent_blocks_.end() && it->first < fb.settled_through) {
+    const SentBlock& block = it->second;
+    SentInterval& tally = sent[block.cls];
+    tally.shards += block.sent;
+    tally.bytes += block.bytes;
+    tally.partial |= block.sent < block.total_shards;
+    // 少于 k 片在本机就已无法交付, 不把它归咎于链路.
+    tally.blocks += block.sent >= block.data_shards ? 1u : 0u;
+    it = sent_blocks_.erase(it);
+  }
+  if (before.settled_through <
+          std::max(fb.history_floor, sent_history_floor_) ||
+      fb.delivered < before.delivered ||
+      fb.crit_delivered < before.crit_delivered ||
+      fb.shards_expected < before.shards_expected ||
+      fb.shards_erased < before.shards_erased ||
+      fb.crit_expected < before.crit_expected ||
+      fb.crit_erased < before.crit_erased || fb.run_sum < before.run_sum ||
+      fb.run_count < before.run_count) {
+    skip_interval();
+    return;
+  }
+  const auto& stream = sent[fec::kClassStream];
+  const auto& critical = sent[fec::kClassCritical];
+  const auto stream_expected = fb.shards_expected - before.shards_expected;
+  const auto stream_erased = fb.shards_erased - before.shards_erased;
+  const auto crit_expected = fb.crit_expected - before.crit_expected;
+  const auto crit_erased = fb.crit_erased - before.crit_erased;
+  const auto stream_ok = fb.delivered - before.delivered;
+  const auto crit_ok = fb.crit_delivered - before.crit_delivered;
+  if (stream_erased > stream_expected || crit_erased > crit_expected ||
+      stream_expected - stream_erased > stream.shards ||
+      crit_expected - crit_erased > critical.shards ||
+      stream_ok > stream.blocks || crit_ok > critical.blocks) {
+    skip_interval();
+    return;
+  }
+  const auto stream_got = stream_expected - stream_erased;
+  const auto crit_got = crit_expected - crit_erased;
+  const auto stream_lost = stream.shards - stream_got;
+  const auto crit_lost = critical.shards - crit_got;
+
+  if (stream.blocks != 0) {
+    const double residual = 1.0 - static_cast<double>(stream_ok) /
+                                      static_cast<double>(stream.blocks);
+    const double alpha =
+        fresh_sample(last_stream_sample_ns_, now_ns)
+            ? 1.0 - std::exp(-static_cast<double>(stream.blocks) / 64.0)
+            : 1.0;
+    stream_obs_fail_ += alpha * (residual - stream_obs_fail_);
     last_stream_sample_ns_ = now_ns;
   }
-  if (fb.crit_expected != prev_crit_exp_ ||
-      fb.crit_delivered != prev_crit_delivered_) {
-    prev_crit_exp_ = fb.crit_expected;
-    prev_crit_delivered_ = fb.crit_delivered;
+  if (critical.shards != 0) {
     last_crit_sample_ns_ = now_ns;
   }
-  if (fb.blocks >= prev_fb_blocks_ && fb.blocks_lost >= prev_fb_blocks_lost_) {
-    const std::uint32_t d_blocks = fb.blocks - prev_fb_blocks_;
-    const std::uint32_t d_lost = fb.blocks_lost - prev_fb_blocks_lost_;
-    if (d_blocks > 0) {
-      const double q_obs =
-          static_cast<double>(d_lost) / static_cast<double>(d_blocks);
-      const double alpha =
-          1.0 - std::exp(-static_cast<double>(d_blocks) / 64.0);
-      if (!stream_obs_have_) {
-        stream_obs_fail_ = q_obs;
-        stream_obs_have_ = true;
-      } else {
-        stream_obs_fail_ += alpha * (q_obs - stream_obs_fail_);
-      }
-    }
-    prev_fb_blocks_ = fb.blocks;
-    prev_fb_blocks_lost_ = fb.blocks_lost;
-  }
-  // 连续流: 解二项式方程, 目标块失效率.
-  stream_.on_feedback(fb, now_ns);
 
-  // 交付前沿: 对端报回的最高交付块号. 块号不超过它的关键块已经定论 —
-  // k=1 的块首片到达即交付, 所以"号更小却没交"就是整块全丢, 不需要等死线,
-  // 也没有时间滞后 (这是最早那版"拿现在封了多少减现在交了多少"最大的坑:
-  // 在途的块会被算成丢块, 干净链路上也会一路升档).
-  if (fb.highest_ok > 0) {
-    while (!crit_ids_.empty() && crit_ids_.front() <= fb.highest_ok) {
-      crit_ids_.pop_front();
-      ++crit_settled_;
-    }
+  loss_sample_.blocks += stream.blocks;
+  loss_sample_.blocks_lost += stream.blocks - stream_ok;
+  loss_sample_.shards_expected += stream.shards;
+  loss_sample_.shards_erased += stream_lost;
+  // 对端的游程无法分辨链路擦除与本地未发片, 有半块时弃用这段游程样本.
+  if (!stream.partial) {
+    loss_sample_.run_sum += fb.run_sum - before.run_sum;
+    loss_sample_.run_count += fb.run_count - before.run_count;
   }
-
-  // 关键流: k=1, 只看"要不要多发一份", 按目标残损率定档. 两个控制环算法
-  // 不同, 口径不同, 但入口同一个 — 它们看到的是同一份对端观测.
-  if (ctl_.update(crit_settled_, fb, now_ns)) {
+  loss_sample_.crit_expected += critical.shards;
+  loss_sample_.crit_erased += crit_lost;
+  loss_sample_.crit_delivered += crit_ok;
+  stream_.on_feedback(loss_sample_, now_ns);
+  obs_.critical_settled += critical.blocks;
+  if (ctl_.update(obs_.critical_settled, loss_sample_, now_ns)) {
     critical_.set_parity(ctl_.parity());
   }
 
-  // 对账. 累计量相减, 所以对"反馈自己丢了"免疫, 也天然包含整块全丢的块 —
-  // 那些块在片级计数器里连痕迹都没有, 只在这里留下"封了却没交"的差额.
-  //
-  // 瞬时会偏高 (对端还在路上, 宽限期还没过), 但它是累计比值, 滞后自己会收敛.
-  // 要看瞬时值就该看片级擦除率, 这两个数回答的是不同的问题.
-  const std::uint64_t st_sealed = stream_.stats().blocks;
-  if (st_sealed > 0) {
-    const std::uint64_t ok =
-        fb.delivered < st_sealed ? fb.delivered : st_sealed;
-    obs_.stream_loss =
-        1.0 - static_cast<double>(ok) / static_cast<double>(st_sealed);
+  if (pacer_.enabled()) {
+    const auto received_bytes = [](const SentInterval& tx, std::uint64_t rx) {
+      return tx.shards == 0
+                 ? 0.0
+                 : static_cast<double>(tx.bytes) * static_cast<double>(rx) /
+                       static_cast<double>(tx.shards);
+    };
+    const double bytes =
+        received_bytes(stream, stream_got) + received_bytes(critical, crit_got);
+    pacer_.on_feedback(dt > 0.01, dt > 0.01 ? bytes * 8.0 / dt : 0.0, now_ns);
   }
-  if (crit_settled_ > 0) {
-    const std::uint64_t ok =
-        fb.crit_delivered < crit_settled_ ? fb.crit_delivered : crit_settled_;
-    obs_.crit_lost = crit_settled_ - ok;
+  obs_.stream_settled = loss_sample_.blocks;
+  obs_.stream_delivered += stream_ok;
+  if (obs_.stream_settled != 0) {
+    obs_.stream_loss = static_cast<double>(loss_sample_.blocks_lost) /
+                       static_cast<double>(obs_.stream_settled);
+  }
+  obs_.crit_delivered = loss_sample_.crit_delivered;
+  obs_.crit_lost = obs_.critical_settled - obs_.crit_delivered;
+  if (obs_.critical_settled != 0) {
     obs_.critical_loss = static_cast<double>(obs_.crit_lost) /
-                         static_cast<double>(crit_settled_);
+                         static_cast<double>(obs_.critical_settled);
   }
-  obs_.crit_expected = fb.crit_expected;
-  obs_.crit_erased = fb.crit_erased;
-  obs_.crit_delivered = fb.crit_delivered;
-  obs_.stream_expected = fb.shards_expected;
-  obs_.stream_erased = fb.shards_erased;
+  obs_.crit_expected += crit_expected;
+  obs_.crit_erased += crit_erased;
+  obs_.stream_expected += stream_expected;
+  obs_.stream_erased += stream_erased;
+  obs_.sent_shards += stream.shards + critical.shards;
+  obs_.lost_shards += stream_lost + crit_lost;
 }
 
 }  // namespace ga::wire

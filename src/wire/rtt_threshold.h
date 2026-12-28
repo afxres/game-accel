@@ -91,7 +91,8 @@ class RttThresholdModel {
   std::int64_t slack_and_serial_ns(double rate_bps,
                                    std::size_t frame_bytes) const;
   void update_mdev();
-  void update_long_stats(std::int64_t now_ns);
+  // 样本过期时返回 false, 保留最后一个可用的空载包络.
+  bool update_long_stats(std::int64_t now_ns);
   void rebase_from_shift_window(std::int64_t now_ns);
 
   RttThresholdConfig cfg_{};

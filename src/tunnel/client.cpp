@@ -234,7 +234,8 @@ class TunnelClient {
   std::vector<uint8_t> ping_scratch;
   std::vector<uint8_t> framed;
   std::vector<uint8_t> whole;
-  std::vector<std::vector<uint8_t>> shards;
+  std::vector<ga::wire::OutFrame> shards;
+  std::vector<std::vector<uint8_t>> records;
   std::vector<pollfd> poll_fds;
   std::array<uint8_t, kMaxDatagram> buf{};
   double t0 = 0.0;
@@ -259,7 +260,6 @@ class TunnelClient {
   RttMdev rtt_mdev;
   PeerFrameLoss frame_loss;
   PeerObservation peer_obs;
-  double last_floss = -1.0;
   int sample_ms = 0;
   LinkMetrics link_metrics;
   std::int64_t t0_ns = 0;
@@ -572,6 +572,7 @@ void TunnelClient::init_session_state() {
   framed.clear();
   whole.clear();
   shards.clear();
+  records.clear();
   // 每轮重建的 poll 集合 (线缆, 本地入口, SOCKS5 控制连接).
   poll_fds.clear();
   // 同上: 片 (块模式) 或记录 (直通模式), 都装得进 1500.
@@ -609,7 +610,6 @@ void TunnelClient::init_session_state() {
   rtt_mdev.configure(args.log_ms);
   frame_loss = PeerFrameLoss{};
   peer_obs = PeerObservation{};
-  last_floss = -1.0;
   // 采样周期取 stats_ms 与 log_ms 的较小值 (理由见服务端同名注释).
   sample_ms = std::min(args.stats_ms, args.log_ms);
   link_win.configure(sample_ms, args.log_ms);
@@ -667,7 +667,8 @@ void TunnelClient::init_session_state() {
     });
   }
 
-  std::printf("tunnel client: %s  proto ga/5  %s\n", cable->describe().c_str(),
+  std::printf("tunnel client: %s  proto ga/%u  %s\n", cable->describe().c_str(),
+              static_cast<unsigned>(ga::crypto::kHandshakeVersion),
               args.fec ? "fec requested" : "passthrough");
   if (args.fec) {
     std::printf(
@@ -1222,30 +1223,26 @@ void TunnelClient::poll_tx(std::int64_t tns, bool fb_due) {
   // 打面板, 再进阻塞 recv.
   if (tx != nullptr) {
     shards.clear();
-    tx->poll(tns, &shards);
+    tx->poll_tagged(tns, &shards);
     if (!shards.empty()) {
-      send_shards(*cable, dst, shards, &sim, &err);
+      send_shards(*cable, dst, shards, *tx, &sim, &err);
     }
     if (fb_due && rx != nullptr) {
-      send_feedback(*cable, dst, session, rx.get(), tns, &fb_scratch, &err);
+      send_feedback(*cable, dst, session, rx.get(), tx->sent_through(), tns,
+                    &fb_scratch, &err);
     }
   }
   if (record_pacer != nullptr) {
-    shards.clear();
-    record_pacer->poll(tns, &shards);
-    if (!shards.empty()) {
-      send_shards(*cable, dst, shards, &sim, &err);
-    }
+    records.clear();
+    record_pacer->poll(tns, &records);
+    send_frames(*cable, dst, records, &sim, &err);
   }
 }
 
 void TunnelClient::poll_tcp_and_budget(std::int64_t tns) {
   if (tcp_mgr != nullptr) {
     double floss = 0.0;
-    if (frame_loss.loss(&floss)) {
-      last_floss = floss;
-    }
-    tcp_mgr->set_floss(last_floss);
+    tcp_mgr->set_floss(frame_loss.loss(tns, &floss) ? floss : -1.0);
     tcp_mgr->poll(tns);
   }
   if (link_budget != nullptr) {
@@ -1308,8 +1305,8 @@ void TunnelClient::sample_stats(std::int64_t tns) {
   double outbound_loss = 0.0;
   if (args.retx_sim) {
     double p = 0.0;
-    if (frame_loss.loss(&p)) {
-      outbound_loss = p * kRetxScale;
+    if (frame_loss.loss(tns, &p)) {
+      outbound_loss = std::min(p, 0.50) * kRetxScale;
     }
   }
   cable->set_outbound_loss(outbound_loss);
@@ -1820,8 +1817,8 @@ void TunnelClient::on_record(const ga::crypto::OuterHeader& oh,
     }
     return;
   }
-  if (type == ga::crypto::kRecordFeedback && tx != nullptr) {
-    consume_feedback(plain, tx.get(), tns);
+  if (type == ga::crypto::kRecordFeedback && tx != nullptr && rx != nullptr) {
+    consume_feedback(plain, *tx, *rx, tns);
     return;
   }
   // 走到这里的都是业务帧
@@ -1851,19 +1848,17 @@ void TunnelClient::cleanup_and_report() {
   if (tx != nullptr) {
     const std::int64_t tns = steady_ns();
     shards.clear();
-    tx->flush(tns, &shards);
+    tx->flush_tagged(tns, &shards);
     if (!shards.empty()) {
-      send_shards(*cable, dst, shards, &sim, &err);
+      send_shards(*cable, dst, shards, *tx, &sim, &err);
     }
     print_block_panel("client", static_cast<double>(tns - t0_ns) / 1e9,
                       tx.get(), rx.get(), sim, tns);
   }
   if (record_pacer != nullptr) {
-    shards.clear();
-    record_pacer->flush(&shards);
-    if (!shards.empty()) {
-      send_shards(*cable, dst, shards, &sim, &err);
-    }
+    records.clear();
+    record_pacer->flush(&records);
+    send_frames(*cable, dst, records, &sim, &err);
   }
 
   char rtt_buf[32];

@@ -70,6 +70,7 @@ ga::wire::BlockConfig make_tunnel_block_config(const ga::wire::FecParams& p) {
   cfg.cls = p.cls;
   cfg.shard_max = p.shard_max;
   cfg.interleave = p.interleave;
+  cfg.paced_reassembly_ns = ga::wire::kPacedReassemblyNs;
   return cfg;
 }
 
@@ -218,37 +219,48 @@ void wait_events(std::vector<pollfd>* fds, std::int64_t deadline_ns,
   ::poll(fds->data(), fds->size(), wait_ms_until(deadline_ns, now));
 }
 
+namespace {
+
+bool send_data_frame(ga::net::Cable& cable, const sockaddr_storage& to,
+                     std::span<const std::uint8_t> frame, LinkSim* sim,
+                     std::string* err) {
+  if (frame.size() > cable.max_payload()) {
+    *err = "shard " + std::to_string(frame.size()) +
+           " bytes exceeds cable payload cap " +
+           std::to_string(cable.max_payload()) + " (lower --shard-max)";
+    return false;
+  }
+  // 模拟丢片发生在链路上: 仍算一片已发, 本地 socket 失败则不算.
+  return (sim != nullptr && sim->drop()) || cable.send(frame, to, err);
+}
+
+}  // namespace
+
+void send_frames(ga::net::Cable& cable, const sockaddr_storage& to,
+                 const std::vector<std::vector<std::uint8_t>>& frames,
+                 LinkSim* sim, std::string* err) {
+  for (const auto& frame : frames) {
+    send_data_frame(cable, to, frame, sim, err);
+  }
+}
+
 void send_shards(ga::net::Cable& cable, const sockaddr_storage& to,
-                 const std::vector<std::vector<uint8_t>>& shards, LinkSim* sim,
-                 std::string* err) {
-  for (const auto& s : shards) {
-    if (sim != nullptr && sim->drop()) {
-      continue;
+                 const std::vector<ga::wire::OutFrame>& shards,
+                 ga::wire::LayeredSender& tx, LinkSim* sim, std::string* err) {
+  for (const auto& shard : shards) {
+    if (send_data_frame(cable, to, shard.bytes, sim, err)) {
+      tx.note_shard_sent(shard);
     }
-    // 超长片在 fakeTCP 下会被 emit_data 拒掉. 提前换算成一条能看懂的报错,
-    // 而不是让它静默消失 — 那是"片发了但对面永远收不到"这类最难查的故障.
-    //
-    // 这里用 string 赋值而不是 snprintf(err->data(), err->size(), ...): 后者的
-    // size() 是**当前长度不是容量**, 空串时一个字节都写不进去 (报错永远到不了
-    // 调用方), 非空时又会写坏"长度 == 内容"的不变量.
-    if (s.size() > cable.max_payload()) {
-      *err = "shard " + std::to_string(s.size()) +
-             " bytes exceeds cable payload cap " +
-             std::to_string(cable.max_payload()) + " (lower --shard-max)";
-      return;
-    }
-    cable.send(s, to, err);
   }
 }
 
 // 反馈走记录层而不是块层: 它的价值全在"及时", 让它先攒一个块的死线等于把
-// 控制环的采样周期和块延迟绑在一起, 而这两者本该无关. 这是 FEEDBACK 第一次
-// 真的上线缆 — 仿真台里它是内存里直接递过去的一个结构体.
+// 控制环的采样周期和块延迟绑在一起.
 void send_feedback(ga::net::Cable& cable, const sockaddr_storage& to,
                    ga::crypto::Session* session, ga::wire::BlockReceiver* rx,
-                   std::int64_t tns, std::vector<uint8_t>* scratch,
-                   std::string* err) {
-  const ga::wire::Feedback fb = rx->feedback(tns);
+                   std::uint32_t sent_through, std::int64_t tns,
+                   std::vector<uint8_t>* scratch, std::string* err) {
+  const ga::wire::Feedback fb = rx->wire_feedback(tns, sent_through);
   std::array<uint8_t, ga::wire::kFeedbackLen> raw{};
   ga::wire::write_feedback(raw.data(), fb);
   const std::span<const uint8_t> body(raw.data(), raw.size());
@@ -260,12 +272,14 @@ void send_feedback(ga::net::Cable& cable, const sockaddr_storage& to,
 // 返回 false = 这份反馈不是合法的控制帧. 调用方据此把它当畸形帧静默丢掉,
 // 不拖垮隧道 — 和认证失败同一个处置.
 bool consume_feedback(std::span<const uint8_t> plain,
-                      ga::wire::LayeredSender* tx, std::int64_t tns) {
+                      ga::wire::LayeredSender& tx, ga::wire::BlockReceiver& rx,
+                      std::int64_t tns) {
   ga::wire::Feedback fb;
   if (!ga::wire::parse_feedback(plain, &fb)) {
     return false;
   }
-  tx->on_feedback(fb, tns);
+  rx.note_peer_sent_through(fb.sent_through, tns);
+  tx.on_feedback(fb, tns);
   return true;
 }
 

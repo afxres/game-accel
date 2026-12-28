@@ -50,7 +50,7 @@ enum class FecAction : std::uint8_t { kOff = 0, kAdaptive = 1 };
 struct RemoteSample {
   double erasure = 0.0;      // pre-FEC 擦除率 (区间内的真实比例)
   double mean_run = 0.0;     // 平均丢失游程 (片)
-  std::uint32_t shards = 0;  // 这份样本覆盖的片数 = 证据量
+  std::uint64_t shards = 0;  // 这份样本覆盖的片数 = 证据量
   std::uint32_t blocks = 0;  // 其中覆盖的块数 (停码护栏用)
 };
 
@@ -157,7 +157,6 @@ class LossMonitor {
     std::uint8_t k = 0;
     std::uint8_t n = 0;
     std::uint8_t arrived = 0;
-    std::int16_t last_idx = -1;
     bool used = false;
     bool complete = false;
     std::int64_t open_ns = 0;

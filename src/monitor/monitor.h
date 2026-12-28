@@ -174,7 +174,7 @@ struct SlotSnapshot {
   std::uint32_t fec_crit_m = 0;      // 关键类当前副本数
   std::uint32_t fec_crit_m_max = 0;  // 关键类协商上限
   std::uint64_t fec_dlv_ok = 0;      // 连续流交付块数
-  std::uint64_t fec_dlv_blocks = 0;  // 连续流封块数
+  std::uint64_t fec_dlv_blocks = 0;  // 连续流已结算的可交付块数
   double fec_blkmiss_pct = 0.0;      // 连续流对账失块率
   std::uint64_t fec_crit_ok = 0;     // 关键类已交付块数
   std::uint64_t fec_crit_total = 0;  // 关键类已定论块数

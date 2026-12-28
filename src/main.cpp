@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <string>
 
+#include "crypto/handshake.h"
 #include "monitor/monitor.h"
 #include "tools/cli.h"
 #include "tools/fec_sim.h"
@@ -30,7 +31,8 @@ int cmd_version() {
   std::printf("commit   %s\n", GA_GIT_REV);
   std::printf("built    %s\n", GA_BUILD_TIME);
   std::printf("openssl  %s\n", OpenSSL_version(OPENSSL_VERSION));
-  std::printf("protocol ga/5 (psk + ephemeral x25519, chacha20-poly1305)\n");
+  std::printf("protocol ga/%u (psk + ephemeral x25519, chacha20-poly1305)\n",
+              static_cast<unsigned>(ga::crypto::kHandshakeVersion));
   std::printf(
       "carriers udp, raw-faketcp (handshake + seq/ack, no retransmit)\n");
   return 0;

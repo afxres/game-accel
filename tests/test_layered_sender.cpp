@@ -30,24 +30,19 @@ BlockConfig adaptive_cfg(std::uint16_t target_ppm = 8000,
   return cfg;
 }
 
-// 先发 50 个直包把关键类计数立起来, 再用两份反馈把关键控制环的 p 定到 p.
-// 第一份只建基线, 第二份刚好满足主证据门槛 (≥50 块定论 + ≥4n 片样本).
+// 注入一个有实际发送分母的关键类反馈, 供编码决策单测使用.
 void setup_adaptive_loss(LayeredSender& snd, double p, std::int64_t now_ns) {
   const std::vector<std::uint8_t> probe(8, 0x5a);
   std::vector<std::vector<std::uint8_t>> out;
   for (int i = 0; i < 50; ++i) {
-    snd.add(ga::fec::kAdaptiveMode, probe, now_ns, 0xffffu);
+    snd.add(ga::fec::kClassCritical, probe, now_ns);
     snd.poll(now_ns, &out);
   }
-  Feedback base;
-  base.blocks = 100;
-  snd.on_feedback(base, now_ns);
+  REQUIRE(out.size() == 50);
   Feedback lossy;
-  lossy.blocks = 200;
-  lossy.highest_ok = 49;
-  lossy.crit_delivered = 50;
-  lossy.crit_expected = 400;
-  lossy.crit_erased = static_cast<std::uint32_t>(p * 400.0 + 0.5);
+  lossy.settled_through = snd.sent_through();
+  lossy.crit_delivered = 50 - static_cast<std::uint32_t>(p * 50.0 + 0.5);
+  lossy.crit_expected = lossy.crit_delivered;
   snd.on_feedback(lossy, now_ns);
 }
 
@@ -56,10 +51,9 @@ namespace {
 struct CritRig {
   SessionPair f;
   std::unique_ptr<ga::wire::LayeredSender> snd;
+  std::unique_ptr<ga::wire::BlockReceiver> rx;
   std::vector<std::vector<std::uint8_t>> out;
   std::array<std::uint8_t, 8> pkt{};
-  std::uint64_t sealed = 0;
-  std::uint64_t lost = 0;
   std::int64_t now = 0;
 
   CritRig() {
@@ -70,27 +64,25 @@ struct CritRig {
     sc.target_ppm = 1000;
     snd = std::make_unique<ga::wire::LayeredSender>(
         f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    rx = std::make_unique<ga::wire::BlockReceiver>(f.rx.get(), sc);
   }
 
   // 封一块; drop 表示这一块的所有副本都丢了.
   void seal(bool drop) {
     snd->add(ga::fec::kClassCritical, pkt, now);
+    const auto first = out.size();
     snd->flush(now, &out);
-    sealed = snd->critical().stats().blocks;
-    if (drop) {
-      ++lost;
+    if (!drop) {
+      std::vector<std::uint8_t> plain;
+      for (std::size_t i = first; i < out.size(); ++i) {
+        rx->feed(out[i], now, &plain, nullptr);
+      }
     }
+    rx->note_peer_sent_through(snd->sent_through(), now);
   }
 
-  // 交一份反馈: 前沿取最新块号 (最新一块总是交到了), 交付数扣掉丢块.
   void feedback() {
-    Feedback fb;
-    fb.highest_ok = static_cast<std::uint32_t>(sealed - 1);
-    fb.crit_delivered = static_cast<std::uint32_t>(sealed - lost);
-    // m=0 时全丢块不建槽位, 片级分母里没有它.
-    fb.crit_expected = fb.crit_delivered;
-    fb.crit_erased = 0;
-    snd->on_feedback(fb, now);
+    snd->on_feedback(rx->wire_feedback(now, 0), now);
   }
 };
 
@@ -102,7 +94,6 @@ TEST_SUITE("critical adaptive parity") {
   TEST_CASE("干净链路: m 停在 0, 一次都不换档") {
     CritRig r;
     REQUIRE(r.f.ready);
-    // 丢块落在窗口中间, 保证窗口最后一块总是交到的 (前沿才推得动).
     for (int i = 0; i < 300; ++i) {
       r.seal(false);
       if (i % 20 == 19) {
@@ -123,7 +114,7 @@ TEST_SUITE("critical adaptive parity") {
     CritRig r;
     REQUIRE(r.f.ready);
     // 10 pps 的业务攒 100 块要 10 秒; 这 10 秒里每个包都没有副本.
-    // 第一份反馈只立基准, 所以喂两份; 第二份窗口里丢 3 块 (共 5 块).
+    // 两份反馈合起来只有十块, 第三次丢块后就可以快升.
     for (int i = 0; i < 10; ++i) {
       r.seal(i == 2 || i == 5 || i == 6 || i == 8);
       if (i == 4 || i == 9) {
@@ -182,7 +173,6 @@ TEST_SUITE("critical adaptive parity") {
       r.seal(false);
     }
     Feedback fb;
-    fb.highest_ok = 0;  // 一块都还没定的样子 (id 0 也可能真没到)
     fb.crit_delivered = 0;
     fb.crit_expected = 0;
     r.snd->on_feedback(fb, 1'000'000'000);
@@ -247,21 +237,19 @@ TEST_SUITE("adaptive relay sender") {
       send_sparse();
     }
     Feedback fb;
-    fb.highest_ok = static_cast<std::uint32_t>(
-        snd->critical().stats().crit_blocks - 1);
-    fb.crit_delivered = fb.highest_ok + 1;
+    fb.settled_through = snd->sent_through();
+    fb.crit_delivered = fb.settled_through;
     fb.crit_expected = fb.crit_delivered;
     snd->on_feedback(fb, now);
     for (int i = 0; i < 4; ++i) {
       send_sparse();
     }
-    const std::uint64_t sealed = snd->critical().stats().crit_blocks;
-    fb.highest_ok = static_cast<std::uint32_t>(sealed - 1);
-    fb.crit_delivered = static_cast<std::uint32_t>(sealed - 3);
+    fb.settled_through = snd->sent_through();
+    fb.crit_delivered = fb.settled_through - 3;
     fb.crit_expected = fb.crit_delivered;
     snd->on_feedback(fb, now);
 
-    // 5ms 间隔: 密集到可以攒批, p 已被反馈抬到 75%, 必须加冗余而不是 m=0.
+    // 5ms 间隔: 密集到可以攒批, 反馈已确认丢失, 必须加冗余.
     for (int i = 0; i < 20; ++i) {
       snd->add(ga::fec::kAdaptiveMode, pkt, now, 2);
       snd->poll(now, &out);
@@ -424,36 +412,6 @@ TEST_SUITE("adaptive relay sender") {
     CHECK(crit_payloads == 2);
     CHECK(saw_a);
     CHECK(saw_b);
-  }
-
-  TEST_CASE("stream 实测残损超目标时退回 k=1 副本") {
-    SessionPair f;
-    REQUIRE(f.ready);
-    BlockConfig sc = adaptive_cfg();
-    auto snd = std::make_unique<LayeredSender>(
-        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
-    const std::int64_t t0 = 5'000'000'000;
-    setup_adaptive_loss(*snd, 0.02, t0);
-    const std::uint64_t base_blocks = snd->critical().stats().crit_blocks;
-    const std::uint64_t base_shards = snd->critical().stats().crit_shards;
-    Feedback fail;
-    fail.blocks = 300;
-    fail.blocks_lost = 5;
-    snd->on_feedback(fail, t0);
-    const std::vector<std::uint8_t> pkt(120, 0x42);
-    std::vector<std::vector<std::uint8_t>> out;
-    for (int i = 0; i < 5; ++i) {
-      const std::int64_t now = t0 + static_cast<std::int64_t>(i) * 1'000'000;
-      snd->add(ga::fec::kAdaptiveMode, pkt, now, 9);
-      snd->poll(now, &out);
-    }
-    out.clear();
-    snd->poll(t0 + 5'000'000, &out);
-    snd->poll(t0 + 6'000'000, &out);
-    CHECK(snd->stream().stats().blocks == 0);
-    CHECK(snd->critical().stats().crit_blocks == base_blocks + 5);
-    CHECK(snd->critical().stats().crit_shards == base_shards + 10);
-    CHECK(snd->idle());
   }
 
   TEST_CASE("高丢包密集池直接选 k=1 副本而非块编码") {
@@ -698,22 +656,25 @@ TEST_SUITE("adaptive relay sender") {
     auto snd = std::make_unique<LayeredSender>(
         f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
     const std::int64_t t0 = 11'000'000'000;
-    snd->enable_pacing(ga::wire::PaceConfig{}, t0);
+    auto budget = std::make_shared<ga::wire::LinkBudget>();
+    budget->configure(ga::wire::LinkBudget::default_config(), t0);
+    snd->enable_pacing(ga::wire::PaceConfig{}, t0, budget);
     setup_adaptive_loss(*snd, 0.02, t0);
     const std::uint64_t base_crit = snd->critical().stats().crit_blocks;
     const std::uint64_t base_shards = snd->critical().stats().crit_shards;
     snd->on_rtt_sample(100'000'000, t0);
+    budget->note_backlog(t0);
     snd->on_rtt_sample(400'000'000, t0 + 1'000'000);
-    REQUIRE(snd->pace_stats().backed_off == 1);
+    REQUIRE(budget->congested(t0 + 1'000'000));
 
     const std::vector<std::uint8_t> dense(120, 0x42);
     std::vector<std::vector<std::uint8_t>> out;
     for (int i = 0; i < 5; ++i) {
-      const std::int64_t now = t0 + static_cast<std::int64_t>(i) * 1'000'000;
+      const std::int64_t now = t0 + static_cast<std::int64_t>(i + 1) * 1'000'000;
       snd->add(ga::fec::kAdaptiveMode, dense, now, 1);
       snd->poll(now, &out);
     }
-    snd->poll(t0 + 5'000'000, &out);
+    snd->poll(t0 + 6'000'000, &out);
     CHECK(snd->stream().stats().blocks == 1);
     CHECK(snd->stream().parity() == 0);
     // 首包走 sparse 分支: 拥塞下副本数为 0, 关键块只增加 1 块 1 片.

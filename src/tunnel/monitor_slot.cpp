@@ -121,23 +121,21 @@ ga::monitor::SlotSnapshot make_monitor_slot(
 
     s.fec_blocks = st.blocks + cr.blocks;
     s.fec_shards = st.shards + cr.shards;
-    s.fec_fb = st.fb_received;
+    s.fec_fb = obs.feedback_received;
     s.fec_mchg_a = st.parity_changes;
     s.fec_mchg_b = cr.parity_changes + ctl.changes();
     s.fec_m = tx->stream().parity();
     s.fec_k = tx->stream().target_k();
     s.fec_crit_m = tx->critical().parity();
     s.fec_crit_m_max = ctl.max_parity();
-    s.fec_dlv_ok = delivered_of(st.blocks, obs.stream_loss);
-    s.fec_dlv_blocks = st.blocks;
+    s.fec_dlv_ok = obs.stream_delivered;
+    s.fec_dlv_blocks = obs.stream_settled;
     s.fec_blkmiss_pct = obs.stream_loss * 100.0;
-    const std::uint64_t crit_total = tx->critical_settled();
-    s.fec_crit_total = crit_total;
-    s.fec_crit_ok =
-        obs.crit_delivered < crit_total ? obs.crit_delivered : crit_total;
+    s.fec_crit_total = obs.critical_settled;
+    s.fec_crit_ok = obs.crit_delivered;
     s.fec_hold_ms = static_cast<double>(tx->stream().hold_limit_ns()) / 1e6;
     s.fec_gap_ms = static_cast<double>(st.gap_ns) / 1e6;
-    if (st.blocks > 0) {
+    if (obs.stream_expected > 0 || obs.stream_settled > 0) {
       s.fec_loss_pct = snap.pre_fec_loss_slow * 100.0;
     } else if (tx->adaptive() && ctl.have_sample()) {
       s.fec_loss_pct = ctl.loss_estimate() * 100.0;
@@ -145,7 +143,7 @@ ga::monitor::SlotSnapshot make_monitor_slot(
       s.fec_loss_pct = -1.0;
     }
     const std::uint64_t payload = st.payload + cr.payload;
-    const std::uint64_t wire = st.wire + cr.wire;
+    const std::uint64_t wire = tx->sent_wire_bytes();
     s.fec_amp = payload > 0
                     ? static_cast<double>(wire) / static_cast<double>(payload)
                     : 0.0;

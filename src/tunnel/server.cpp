@@ -185,7 +185,8 @@ class ServerSession {
   std::vector<uint8_t> sealed;
   std::vector<uint8_t> fb_scratch;
   std::vector<uint8_t> ping_scratch;
-  std::vector<std::vector<uint8_t>> shards;
+  std::vector<ga::wire::OutFrame> shards;
+  std::vector<std::vector<uint8_t>> records;
   std::vector<pollfd> poll_fds;
   std::array<uint8_t, kMaxDatagram> relay_buf{};
   std::vector<uint8_t> env;
@@ -200,7 +201,6 @@ class ServerSession {
   RttMdev rtt_mdev;
   PeerFrameLoss frame_loss;
   PeerObservation peer_obs;
-  double last_floss = -1.0;
   int sample_ms = 0;
   LinkMetrics link_metrics;
   std::int64_t t0_ns = 0;
@@ -272,8 +272,10 @@ ga::net::OpenStatus ServerSession::open_cable() {
   if (opened != ga::net::OpenStatus::kOk) {
     return opened;
   }
-  std::printf("[srv%d] tunnel server: %s  proto ga/5  %s\n", wid,
-              cable->describe().c_str(), "FEC per session (client-negotiated)");
+  std::printf("[srv%d] tunnel server: %s  proto ga/%u  %s\n", wid,
+              cable->describe().c_str(),
+              static_cast<unsigned>(ga::crypto::kHandshakeVersion),
+              "FEC per session (client-negotiated)");
   std::printf("  stats %dms  log %dms  sim-loss %.1f%%\n", args.stats_ms,
               args.log_ms, args.sim_loss * 100.0);
   std::fflush(stdout);
@@ -323,7 +325,6 @@ void ServerSession::init_metrics() {
   rtt_mdev.configure(args.log_ms);
   frame_loss = PeerFrameLoss{};
   peer_obs = PeerObservation{};
-  last_floss = -1.0;
   // 采样周期取 stats_ms 与 log_ms 的较小值: 日志周期比采样周期短时, 每次
   // 打日志前也必须已有足够新的采样; 默认 2s 采样 / 10s 日志.
   sample_ms = std::min(args.stats_ms, args.log_ms);
@@ -646,10 +647,10 @@ void ServerSession::poll_tx(std::int64_t tns, bool fb_due) {
   // "每块至少多等一个 recv 周期".
   if (tx != nullptr) {
     shards.clear();
-    tx->poll(tns, &shards);
+    tx->poll_tagged(tns, &shards);
     if (!shards.empty()) {
       if (have_from) {
-        send_shards(*cable, last_from, shards, &sim, &err);
+        send_shards(*cable, last_from, shards, *tx, &sim, &err);
       } else {
         // 握手完成但数据还没来过. 丢掉必须说出来 — 静默丢数据是这一层
         // 最坏的失败方式.
@@ -660,19 +661,19 @@ void ServerSession::poll_tx(std::int64_t tns, bool fb_due) {
     }
     // 反馈是控制环的采样, 与块死线无关, 所以按自己的时钟发.
     if (fb_due && rx != nullptr && have_from) {
-      send_feedback(*cable, last_from, session, rx.get(), tns, &fb_scratch,
-                    &err);
+      send_feedback(*cable, last_from, session, rx.get(), tx->sent_through(),
+                    tns, &fb_scratch, &err);
     }
   }
   if (record_pacer != nullptr) {
-    shards.clear();
-    record_pacer->poll(tns, &shards);
-    if (!shards.empty()) {
+    records.clear();
+    record_pacer->poll(tns, &records);
+    if (!records.empty()) {
       if (have_from) {
-        send_shards(*cable, last_from, shards, &sim, &err);
+        send_frames(*cable, last_from, records, &sim, &err);
       } else {
         std::printf("[%s] record: %zu frames dropped (peer address unknown)\n",
-                    tag.c_str(), shards.size());
+                    tag.c_str(), records.size());
         std::fflush(stdout);
       }
     }
@@ -681,13 +682,8 @@ void ServerSession::poll_tx(std::int64_t tns, bool fb_due) {
 
 void ServerSession::poll_tcp_and_budget(std::int64_t tns) {
   if (tcp_mgr != nullptr && tcp_session) {
-    // 最近一次出方向底层数据帧丢包样本持续沿用: 高丢包时心跳本身也可能丢,
-    // 样本暂时失效时把限速恢复成 100% 正好会在最需要限速的时候放行全部 TCP.
     double floss = 0.0;
-    if (frame_loss.loss(&floss)) {
-      last_floss = floss;
-    }
-    tcp_mgr->set_floss(last_floss);
+    tcp_mgr->set_floss(frame_loss.loss(tns, &floss) ? floss : -1.0);
     tcp_mgr->poll(tns);
   }
   if (link_budget != nullptr) {
@@ -763,8 +759,8 @@ void ServerSession::sample_stats(std::int64_t tns) {
     double outbound_loss = 0.0;
     if (args.retx_sim) {
       double p = 0.0;
-      if (frame_loss.loss(&p)) {
-        outbound_loss = p * kRetxScale;
+      if (frame_loss.loss(tns, &p)) {
+        outbound_loss = std::min(p, 0.50) * kRetxScale;
       }
     }
     cable->set_outbound_loss(outbound_loss);
@@ -1114,8 +1110,8 @@ bool ServerSession::on_shard(const ga::crypto::OuterHeader& oh,
     // 关键包的往返算进流量的统计里 — 两侧的口径一起失真.
     tx->add(h.cls, whole, tns);
     shards.clear();
-    tx->poll(tns, &shards);
-    send_shards(*cable, from, shards, &sim, &err);
+    tx->poll_tagged(tns, &shards);
+    send_shards(*cable, from, shards, *tx, &sim, &err);
   }
   return true;
 }
@@ -1192,11 +1188,11 @@ bool ServerSession::on_record(const ga::crypto::OuterHeader& oh,
     have_from = true;
     return true;
   }
-  if (type == ga::crypto::kRecordFeedback && tx != nullptr) {
+  if (type == ga::crypto::kRecordFeedback && tx != nullptr && rx != nullptr) {
     // 控制帧. 类型字节进了 AAD, 所以"把数据帧冒充成反馈"在线上不可能;
     // 累计计数器又让它天然对丢反馈免疫. 这是发送侧唯一能知道"对端到底
     // 收到了多少"的入口 — 没有它, 倍率只能靠猜.
-    consume_feedback(plain, tx.get(), tns);
+    consume_feedback(plain, *tx, *rx, tns);
     last_from = from;
     have_from = true;
     return true;
@@ -1511,8 +1507,9 @@ int cmd_tunnel_server(int argc, char** argv, const char* build_rev) {
   std::vector<std::thread> workers;
   workers.reserve(static_cast<std::size_t>(args.workers));
   std::printf(
-      "tunnel server: %d workers on %s:%u  proto ga/5  per-session fec\n",
-      args.workers, args.bind.c_str(), args.listen_port);
+      "tunnel server: %d workers on %s:%u  proto ga/%u  per-session fec\n",
+      args.workers, args.bind.c_str(), args.listen_port,
+      static_cast<unsigned>(ga::crypto::kHandshakeVersion));
   if (args.relay) {
     std::printf("  exit relay: %s  per-flow sockets  class=negotiated\n",
                 args.relay_bind.c_str());

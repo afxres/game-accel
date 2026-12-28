@@ -26,6 +26,7 @@ void RateProbe::configure(const RateProbeConfig& cfg, std::int64_t now_ns) {
   rtt_.configure(cfg_.threshold, now_ns);
   rtt_lost_backoff_done_ = false;
   last_fb_ns_ = now_ns;
+  last_growth_sample_ns_ = -1;
   last_fb_sent_bytes_ = 0;
   last_fb_dropped_ = 0;
   loss_streak_ = 0;
@@ -44,6 +45,7 @@ void RateProbe::reset_transient(std::int64_t now_ns) {
   rtt_.reset_transient(now_ns);
   rtt_lost_backoff_done_ = false;
   last_fb_ns_ = now_ns;
+  last_growth_sample_ns_ = -1;
   last_fb_sent_bytes_ = 0;
   last_fb_dropped_ = 0;
   loss_streak_ = 0;
@@ -193,9 +195,10 @@ void RateProbe::on_feedback(std::int64_t now_ns, bool active, bool allow_growth,
   const bool cooled =
       last_high_rtt_ns_ == std::numeric_limits<std::int64_t>::min() ||
       now_ns - last_high_rtt_ns_ >= cfg_.grow_cooldown_ns;
-  if (rtt_fresh && rtt_clean && cooled && !congested(now_ns) && active &&
-      allow_growth && now_ns >= stream_paused_until_ns_ &&
-      !rtt_.reacquiring()) {
+  if (rtt_fresh && rtt_.last_sample_ns() > last_growth_sample_ns_ &&
+      rtt_clean && cooled && !congested(now_ns) && active && allow_growth &&
+      now_ns >= stream_paused_until_ns_ && !rtt_.reacquiring()) {
+    last_growth_sample_ns_ = rtt_.last_sample_ns();
     rate_bps_ = std::clamp(rate_bps_ * cfg_.growth + cfg_.growth_add_bps,
                            floor_bps(), ceil_bps());
   }

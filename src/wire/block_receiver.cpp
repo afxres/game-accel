@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <utility>
@@ -132,12 +133,7 @@ void BlockReceiver::finalize(Slot* s, std::int64_t now_ns) {
     const std::uint8_t n = static_cast<std::uint8_t>(s->k + s->m);
     const bool stream = s->cls == fec::kClassStream;
     if (stream) {
-      if (s->arrived == 0) {
-        // 整块一片都没到: 靠块号缺口发现, 与"到了几片但不够"是两种不同的事实.
-        mon_.resolve_missing(s->id, s->k, n, now_ns);
-      } else {
-        mon_.resolve(s->id, s->delivered, s->delivered, now_ns);
-      }
+      mon_.resolve(s->id, s->delivered, s->delivered, now_ns);
     }
     // 分类累计在**这里**做, 而不是在片到达时累加: 一个块只结算一次, 所以
     // 重复片, 迟到片都不会把分母撑大. 按片累加迟早会被"同一片来了两次"骗到.
@@ -157,6 +153,7 @@ void BlockReceiver::finalize(Slot* s, std::int64_t now_ns) {
     } else if (!stream) {
       stats_.rx_crit_ok += 1;
     }
+    record_receipt(*s);
   }
   s->used = false;
   s->seen = 0;
@@ -204,9 +201,9 @@ bool BlockReceiver::feed(const fec::ShardHeader& h,
     stats_.rx_shards_malformed += 1;
     return false;
   }
-  if (h.k > fec::kMaxDataShards ||
-      static_cast<unsigned>(h.k) + static_cast<unsigned>(h.m) >
-          fec::kMaxTotalShards) {
+  const auto shards = static_cast<unsigned>(h.k) + h.m;
+  if (h.cls > fec::kTrafficClassMax || h.k == 0 || h.k > fec::kMaxDataShards ||
+      shards > fec::kMaxTotalShards || h.index >= shards) {
     stats_.rx_shards_malformed += 1;
     return false;
   }
@@ -216,8 +213,30 @@ bool BlockReceiver::feed(const fec::ShardHeader& h,
     return false;
   }
 
+  const std::uint64_t bit = std::uint64_t{1} << h.index;
   Slot* slot = find_slot(h.block_id);
   if (slot == nullptr) {
+    if (h.block_id < peer_ready_through_) {
+      ++stats_.rx_shards_late;
+      return false;
+    }
+    // 交付后释放大块缓冲; 结算边界到达前, 仍能在轻量记录里补记迟到的校验片.
+    const auto it = received_blocks_.find(h.block_id);
+    if (it != received_blocks_.end()) {
+      ReceivedBlock& block = it->second;
+      if (block.cls == h.cls && block.k == h.k && block.shards == shards &&
+          block.shard_size == s && block.plain_len == h.plain_len) {
+        ++stats_.rx_shards;
+        if ((block.seen & bit) != 0) {
+          ++stats_.rx_shards_dup;
+        }
+        block.seen |= bit;
+        ++stats_.rx_shards_late;
+      } else {
+        ++stats_.rx_shards_malformed;
+      }
+      return false;
+    }
     // 只有新建槽位前才查重放窗口: 宽限期内已结算的槽位仍要吸收迟到的尾片,
     // 但已交付且离开宽限期 (或掉出窗口) 的历史 block_id 绝不能再建槽, 否则
     // 重放单片会打满槽位驱逐活跃块, 并在认证前污染 LossMonitor 与 Feedback.
@@ -259,7 +278,6 @@ bool BlockReceiver::feed(const fec::ShardHeader& h,
     return false;
   }
 
-  const std::uint64_t bit = std::uint64_t{1} << h.index;
   if ((slot->seen & bit) != 0) {
     stats_.rx_shards_dup += 1;
     return false;
@@ -355,10 +373,6 @@ bool BlockReceiver::feed(const fec::ShardHeader& h,
   }
   stats_.rx_blocks += 1;
   stats_.rx_blocks_ok += 1;
-  if (!have_ok_ || slot->id > highest_ok_) {
-    highest_ok_ = slot->id;
-    have_ok_ = true;
-  }
   settle(slot, true, now_ns);
   return true;
 }
@@ -376,28 +390,39 @@ bool BlockReceiver::holds_session(const crypto::Session* s) const {
 }
 
 void BlockReceiver::poll(std::int64_t now_ns) {
+  while (!peer_fences_.empty() && peer_fences_.front().ready_ns <= now_ns) {
+    peer_ready_through_ = peer_fences_.front().through;
+    peer_fences_.pop_front();
+  }
   for (Slot& s : slots_) {
     if (!s.used) {
       continue;
     }
+    const bool sender_done = s.id < peer_ready_through_;
     if (!s.done) {
-      if (now_ns - s.last_ns >= cfg_.reassembly_ns) {
+      if (sender_done || now_ns >= incomplete_deadline(s)) {
         stats_.rx_timeouts += 1;
         settle(&s, false, now_ns);
       }
-      continue;
     }
-    // 宽限期结束: 尾片该到的早到了. 此后同号的片只可能是重放或撞号,
-    // 所以这时候才结算观测, 释放槽位.
-    if (now_ns - s.settled_ns >= cfg_.reassembly_ns) {
+    if (s.done &&
+        (sender_done || now_ns - s.settled_ns >= cfg_.reassembly_ns)) {
       finalize(&s, now_ns);
     }
   }
 }
 
+std::int64_t BlockReceiver::incomplete_deadline(const Slot& s) const {
+  if (s.cls == fec::kClassStream && cfg_.paced_reassembly_ns > 0) {
+    return s.open_ns + cfg_.paced_reassembly_ns;
+  }
+  return s.last_ns + cfg_.reassembly_ns;
+}
+
 std::int64_t BlockReceiver::next_deadline_ns(std::int64_t now_ns) const {
   (void)now_ns;
-  std::int64_t at = kNoDeadlineNs;
+  std::int64_t at =
+      peer_fences_.empty() ? kNoDeadlineNs : peer_fences_.front().ready_ns;
   for (const Slot& s : slots_) {
     if (!s.used) {
       continue;
@@ -405,7 +430,7 @@ std::int64_t BlockReceiver::next_deadline_ns(std::int64_t now_ns) const {
     // 半块等重组死线 (从最近一片到达起算), 已结算的等宽限期结束 — 与
     // poll() 的两个分支一一对应.
     const std::int64_t t =
-        (s.done ? s.settled_ns : s.last_ns) + cfg_.reassembly_ns;
+        s.done ? s.settled_ns + cfg_.reassembly_ns : incomplete_deadline(s);
     if (t < at) {
       at = t;
     }
@@ -414,49 +439,80 @@ std::int64_t BlockReceiver::next_deadline_ns(std::int64_t now_ns) const {
 }
 
 Feedback BlockReceiver::feedback(std::int64_t now_ns) {
-  const metrics::Snapshot& s = mon_.snapshot(now_ns);
-  const metrics::Counters& c = s.counters;
+  const auto& counters = mon_.snapshot(now_ns).counters;
+  const auto& stream = tally_[fec::kClassStream];
+  const auto& critical = tally_[fec::kClassCritical];
   Feedback f;
-  // 全部取自**累计计数器**, 一个瞬时值都不带. 发送侧要的是差值, 而只有
-  // 累计量相减才能得到"这段区间里实际发生了什么", 并且天然对丢失的反馈免疫.
-  f.blocks = static_cast<std::uint32_t>(c.blocks);
-  f.blocks_lost = static_cast<std::uint32_t>(c.blocks_lost);
-  f.highest_ok = highest_ok_;
-  f.shards_expected = static_cast<std::uint32_t>(c.shards_expected);
-  f.shards_erased = static_cast<std::uint32_t>(c.shards_erased);
-  f.run_sum = static_cast<std::uint32_t>(c.run_sum);
-  f.run_count =
-      static_cast<std::uint16_t>(c.run_count > 0xffffu ? 0xffffu : c.run_count);
-  // 关键流那份驱动 CriticalParityController 并用于显示,
-  // 但它的分母与上面那组完全独立 — 取错一份, 面板上就会出现"关键包丢 0%,
-  // 实际丢了四分之一"这种没人会怀疑的错.
-  const ClassTally& crit = tally_[fec::kClassCritical];
-  f.crit_expected = static_cast<std::uint32_t>(
-      crit.shards_expected > 0xffffffffull ? 0xffffffffull
-                                           : crit.shards_expected);
-  f.crit_erased = static_cast<std::uint32_t>(
-      crit.shards_erased > 0xffffffffull ? 0xffffffffull : crit.shards_erased);
-  // 交付数必须与 blocks 同为\"已结算\"口径, 且按类分开报.
-  //
-  // 这里踩过一个只有上真线才会暴露的坑: settle() 是**即时**交付,
-  // finalize() 才在宽限期结束时结算. 若 delivered 取 rx_blocks_ok (即时)
-  // 而 blocks 取 mon_ 的结算数, 交付数会永远领先约一个宽限期;
-  // parse_feedback 里\"交付数不能超过结算数\"的校验就把每一份反馈都判成
-  // 非法, 症状是两端都在发反馈, 面板却一份都收不到. 仿真台里反馈是内存里
-  // 直接递过去的结构体, 绕过了 write/parse, 所以这个口径错配一直看不见.
-  //
-  // 连续流交付 = 总结算 − 总丢失 − 关键流交付 (三者都在 finalize 里记).
-  // 关键流单独报 rx_crit_ok, 不再和即时口径的 rx_blocks_ok 相减.
-  const std::uint64_t settled = stats_.rx_settled;
-  const std::uint64_t lost = stats_.rx_blocks_lost;
-  const std::uint64_t crit_ok = stats_.rx_crit_ok;
-  const std::uint64_t st_ok =
-      settled > lost + crit_ok ? settled - lost - crit_ok : 0;
-  f.delivered =
-      static_cast<std::uint32_t>(st_ok > 0xffffffffull ? 0xffffffffull : st_ok);
-  f.crit_delivered = static_cast<std::uint32_t>(
-      crit_ok > 0xffffffffull ? 0xffffffffull : crit_ok);
+  f.blocks = stream.blocks;
+  f.blocks_lost = stream.blocks_lost;
+  f.delivered = stream.blocks - stream.blocks_lost;
+  f.shards_expected = stream.shards_expected;
+  f.shards_erased = stream.shards_erased;
+  f.crit_delivered = critical.blocks - critical.blocks_lost;
+  f.crit_expected = critical.shards_expected;
+  f.crit_erased = critical.shards_erased;
+  f.run_sum = counters.run_sum;
+  f.run_count = counters.run_count;
   return f;
+}
+
+void BlockReceiver::record_receipt(const Slot& s) {
+  if (s.id < std::max(receipt_.settled_through, receipt_.history_floor)) {
+    return;
+  }
+  const auto shards = static_cast<std::uint8_t>(s.k + s.m);
+  received_blocks_.emplace(s.id, ReceivedBlock{s.seen, s.s, s.plain_len, shards,
+                                               s.k, s.cls, s.delivered});
+  if (received_blocks_.size() > kFeedbackHistoryBlocks) {
+    receipt_.history_floor = received_blocks_.begin()->first + 1;
+    received_blocks_.erase(received_blocks_.begin());
+  }
+}
+
+void BlockReceiver::note_peer_sent_through(std::uint32_t through,
+                                           std::int64_t now_ns) {
+  const auto latest =
+      peer_fences_.empty() ? peer_ready_through_ : peer_fences_.back().through;
+  if (through <= latest) {
+    return;
+  }
+  const auto ready = now_ns + cfg_.reassembly_ns;
+  if (!peer_fences_.empty() &&
+      (peer_fences_.back().ready_ns == ready || peer_fences_.size() == 64)) {
+    peer_fences_.back() = {through, ready};
+  } else {
+    peer_fences_.push_back({through, ready});
+  }
+}
+
+Feedback BlockReceiver::wire_feedback(std::int64_t now_ns,
+                                      std::uint32_t sent_through) {
+  poll(now_ns);
+  auto it = received_blocks_.begin();
+  while (it != received_blocks_.end() && it->first < peer_ready_through_) {
+    const ReceivedBlock& block = it->second;
+    const std::uint64_t missing =
+        ((std::uint64_t{1} << block.shards) - 1) & ~block.seen;
+    const auto erased = static_cast<std::uint64_t>(std::popcount(missing));
+    if (block.cls == fec::kClassStream) {
+      receipt_.blocks += 1;
+      receipt_.delivered += block.delivered ? 1u : 0u;
+      receipt_.blocks_lost += block.delivered ? 0u : 1u;
+      receipt_.shards_expected += block.shards;
+      receipt_.shards_erased += erased;
+      receipt_.run_sum += erased;
+      receipt_.run_count +=
+          static_cast<std::uint64_t>(std::popcount(missing & ~(missing << 1)));
+    } else {
+      receipt_.crit_delivered += block.delivered ? 1u : 0u;
+      receipt_.crit_expected += block.shards;
+      receipt_.crit_erased += erased;
+    }
+    it = received_blocks_.erase(it);
+  }
+  receipt_.sent_through = sent_through;
+  receipt_.settled_through = peer_ready_through_;
+  return receipt_;
 }
 
 }  // namespace ga::wire

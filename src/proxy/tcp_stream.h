@@ -97,7 +97,7 @@ class TcpStreamManager {
   TcpStreamManager& operator=(const TcpStreamManager&) = delete;
 
   void set_sender(FrameSender sender);
-  // floss < 0 = 未知; 平时 0..0.5. 仅调整后续令牌桶速率.
+  // floss < 0 = 未知; 有样本时为 0..1. 仅调整后续令牌桶速率.
   void set_floss(double floss);
   // PONG 的往返样本 (与 UDP stream 的 SendPacer 同源): 驱动速率探测/退让.
   void on_rtt_sample(std::int64_t rtt_ns, std::int64_t now_ns);

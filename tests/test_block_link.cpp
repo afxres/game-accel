@@ -536,7 +536,7 @@ TEST_SUITE("critical parity gap") {
 
 // ── 空输入, 畸形片头, 退化配置 ─────────────────────────────────────────────
 TEST_SUITE("block link malformed") {
-  TEST_CASE("空载荷 / 空出口 / 不存在的块号都是无害的") {
+  TEST_CASE("空载荷和空出口不会推进发送边界") {
     SessionPair f;
     REQUIRE(f.ready);
     BlockConfig cfg = base_cfg();
@@ -544,22 +544,21 @@ TEST_SUITE("block link malformed") {
     BlockSender snd(f.tx.get(), cfg);
     const std::int64_t t0 = 1'000'000'000;
     snd.add({}, t0);
-    CHECK(snd.sealed_total() == 0);
+    CHECK(snd.stats().blocks == 0);
     CHECK(snd.poll(t0, nullptr) == 0);
-    std::uint32_t id = 0;
-    CHECK_FALSE(snd.sealed_id(0, &id));
+    CHECK(snd.sent_through() == 0);
 
     // 关掉攒批后, 正常包在 add() 里立刻封块, 计数留下痕迹.
     const std::uint8_t p[4] = {1, 2, 3, 4};
     snd.add(p, t0);
     CHECK(snd.stats().hold_disabled == 1);
-    CHECK(snd.sealed_total() == 1);
-    CHECK_FALSE(snd.sealed_id(1, &id));
-    CHECK(snd.sealed_id(0, &id));
-    CHECK(id == 0);
-    std::vector<std::vector<std::uint8_t>> out;
-    CHECK(snd.poll(t0, &out) == 1);
-    CHECK(out.size() == 1);
+    CHECK(snd.stats().blocks == 1);
+    CHECK(snd.sent_through() == 0);
+    std::vector<ga::wire::OutFrame> out;
+    CHECK(snd.poll_tagged(t0, &out) == 1);
+    REQUIRE(out.size() == 1);
+    CHECK(out.front().block_id == 0);
+    CHECK(snd.sent_through() == 1);
   }
 
   TEST_CASE("参数自相矛盾装不下时丢包并计入 dropped_oversize") {
@@ -574,7 +573,7 @@ TEST_SUITE("block link malformed") {
     const std::vector<std::uint8_t> big(200, 0xaa);
     snd.add(big, 0);
     CHECK(snd.stats().dropped_oversize == 1);
-    CHECK(snd.sealed_total() == 0);
+    CHECK(snd.stats().blocks == 0);
     std::vector<std::vector<std::uint8_t>> out;
     CHECK(snd.poll(0, &out) == 0);
     CHECK(out.empty());

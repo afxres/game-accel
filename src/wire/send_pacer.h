@@ -29,6 +29,11 @@ enum class SendClass : std::uint8_t {
 struct OutFrame {
   std::vector<std::uint8_t> bytes;
   SendClass cls = SendClass::kStream;
+  std::uint32_t block_id = 0;
+  std::uint8_t data_shards = 0;  // 0 表示直通记录, 没有块号
+  std::uint8_t total_shards = 0;
+  std::uint8_t fec_class = 0;
+  std::int64_t queued_ns = 0;
 };
 
 struct PaceConfig : RateProbeConfig {
@@ -43,6 +48,8 @@ struct PaceConfig : RateProbeConfig {
   // critical 队列预算: 只装关键包, 溢出时丢最旧的. 关键流本身很小, 这里只是
   // 防误标/失控的关键流把延迟堆到秒级.
   std::size_t max_crit_queue_bytes = 8 * 1024;
+  // 块模式的排队与发送时限; 0 表示直通模式, 无需检查块完成时间.
+  std::int64_t block_service_ns = 0;
   // 令牌桶突发: 至少装得下一个最大片 (片长硬上限 1428 + 外层头 20).
   double burst_ms = 2.0;
   std::size_t min_burst_bytes = 1536;
@@ -75,16 +82,20 @@ class SendPacer {
   // 已经过期). stream 帧走准入: 放不下就丢这一帧, 不挤占已入队的块.
   void enqueue(OutFrame&& frame, std::int64_t now_ns);
 
-  // stream 块整批准入: 这一批 (通常是一个块的 k 片) 要么全收, 要么全丢.
+  // stream 块整批准入: 多个交织块可同时到达, 每个块的片一起收或一起丢.
   void enqueue_stream_batch(std::vector<OutFrame>&& frames,
                             std::int64_t now_ns);
 
   // 按优先级出队: critical 立即发 (不受估算速率限制, 避免空载退让后反而把
   // 关键包压住); stream 按令牌桶限速, 发不出去的留在队列里等 next_deadline_ns.
   void poll(std::int64_t now_ns, std::vector<std::vector<std::uint8_t>>* out);
+  void poll_tagged(std::int64_t now_ns, std::vector<OutFrame>* out);
 
   // 收尾时无视令牌桶把队列排空.
   void flush(std::vector<std::vector<std::uint8_t>>* out);
+  void flush_tagged(std::vector<OutFrame>* out);
+
+  std::uint32_t sent_through(std::uint32_t upper) const;
 
   std::int64_t next_deadline_ns(std::int64_t now_ns) const;
   bool idle() const { return crit_.empty() && stream_.empty(); }
@@ -98,15 +109,29 @@ class SendPacer {
   // 收到 PONG 时把 RTT 样本喂进来. 相对 base 的抬升就是排队延迟.
   void on_rtt_sample(std::int64_t rtt_ns, std::int64_t now_ns);
 
-  bool congested(std::int64_t now_ns) const { return probe_.congested(now_ns); }
+  bool congested(std::int64_t now_ns) const {
+    return budget_ != nullptr ? budget_->congested(now_ns)
+                              : probe_.congested(now_ns);
+  }
+  bool paused(std::int64_t now_ns) const { return now_ns < paused_until_ns(); }
 
   const PaceStats& stats() const { return stats_; }
   std::uint64_t queue_bytes() const { return queued_bytes_; }
+  bool stream_delayed(std::int64_t now_ns) const {
+    return !stream_.empty() &&
+           now_ns - stream_.front().queued_ns >= cfg_.max_queue_ns / 2;
+  }
 
  private:
+  void poll_impl(std::int64_t now_ns,
+                 std::vector<std::vector<std::uint8_t>>* out,
+                 std::vector<OutFrame>* tagged);
+  void flush_impl(std::vector<std::vector<std::uint8_t>>* out,
+                  std::vector<OutFrame>* tagged);
   void refill(std::int64_t now_ns);
   double burst_bytes() const;
   std::size_t queue_cap_bytes() const;
+  std::size_t service_cap_bytes(std::int64_t now_ns) const;
   void trim_crit();
   void sync_stats(std::int64_t now_ns);
   double rate_bps() const;

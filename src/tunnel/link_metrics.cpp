@@ -8,16 +8,6 @@
 
 namespace ga::tunnel {
 
-// 对账比例反推交付块数. 反馈里带的是累计交付数, LayeredSender 只把比例留在
-// observed() 里, 所以这里乘回去取整 — 仅用于显示, 不参与任何决策.
-std::uint64_t delivered_of(std::uint64_t total, double loss) {
-  if (total == 0) {
-    return 0;
-  }
-  return static_cast<std::uint64_t>(static_cast<double>(total) * (1.0 - loss) +
-                                    0.5);
-}
-
 void RttMdev::configure(int window_ms) {
   window_ns_ =
       static_cast<std::int64_t>(window_ms > 0 ? window_ms : 10000) * 1'000'000;
@@ -69,59 +59,46 @@ bool RttMdev::mdev_ms(std::int64_t now_ns, double* out_ms) const {
   return true;
 }
 
-LossRatio strict_packet_loss(std::uint64_t sealed, std::uint64_t delivered,
-                             std::uint64_t expected, std::uint64_t erased,
-                             std::uint64_t n) {
-  // 交付数超过封块数只可能是对端重启后的旧反馈, 夹住即可.
-  const std::uint64_t whole = sealed > delivered ? sealed - delivered : 0;
-  const std::uint64_t lost = erased + n * whole;
-  const std::uint64_t total = expected + n * whole;
-  LossRatio r;
-  r.known = total > 0;
-  if (r.known) {
-    r.value = static_cast<double>(lost) / static_cast<double>(total);
-  }
-  return r;
-}
-
 // 方向性底层数据帧丢包. 对端在 PING/PONG 里带回它累计收到的数据帧数,
 // 本端拿自己的 tx_frames 对账: p = 1 - Δpeer_rx / Δown_tx.
 void PeerFrameLoss::report(std::int64_t ns, std::uint64_t peer_rx,
                            std::uint64_t own_tx) {
+  if (count_ != 0) {
+    const Report& prev = ring_[(head_ + kMax - 1) % kMax];
+    if (ns < prev.ns || peer_rx < prev.peer_rx || own_tx < prev.own_tx) {
+      return;
+    }
+  }
   ring_[head_] = Report{ns, peer_rx, own_tx};
   head_ = (head_ + 1) % kMax;
   if (count_ < kMax) {
     ++count_;
   }
+  if (last_sample_.ns >= 0 && peer_rx == last_sample_.peer_rx &&
+      own_tx == last_sample_.own_tx) {
+    return;
+  }
+  for (int i = 1; i < count_; ++i) {
+    const Report& old = ring_[(head_ + kMax - 1 - i) % kMax];
+    if (ns - old.ns > kMaxSampleAgeNs) {
+      break;
+    }
+    if (ns - old.ns >= 2'000'000'000LL && own_tx - old.own_tx >= 16) {
+      const auto got = static_cast<double>(peer_rx - old.peer_rx);
+      const auto sent = static_cast<double>(own_tx - old.own_tx);
+      sample_loss_ = std::max(0.0, 1.0 - got / sent);
+      last_sample_ = {ns, peer_rx, own_tx};
+      break;
+    }
+  }
 }
 
-bool PeerFrameLoss::loss(double* out) const {
-  if (count_ < 2) {
+bool PeerFrameLoss::loss(std::int64_t now_ns, double* out) const {
+  if (out == nullptr || last_sample_.ns < 0 || now_ns < last_sample_.ns ||
+      now_ns - last_sample_.ns > kMaxSampleAgeNs) {
     return false;
   }
-  const Report& cur = ring_[(head_ + kMax - 1) % kMax];
-  const Report& old = ring_[count_ == kMax ? head_ : 0];
-  if (cur.ns - old.ns < 2'000'000'000LL) {
-    return false;  // 至少 2 秒, 避免 1 秒窗口的量化误差
-  }
-  if (cur.peer_rx <= old.peer_rx || cur.own_tx <= old.own_tx) {
-    return false;  // 乱序回报或没有新帧
-  }
-  const std::uint64_t got = cur.peer_rx - old.peer_rx;
-  const std::uint64_t sent = cur.own_tx - old.own_tx;
-  if (sent < 16) {
-    return false;
-  }
-  double p = 1.0 - static_cast<double>(got) / static_cast<double>(sent);
-  if (p < 0.0) {
-    p = 0.0;
-  }
-  if (p > 0.50) {
-    // 实测丢失率封顶 50%: 极端丢包/测量异常时不能让 p 顶到 100%. 真正
-    // 贴标签的比例还要再乘 kRetxScale.
-    p = 0.50;
-  }
-  *out = p;
+  *out = sample_loss_;
   return true;
 }
 
@@ -161,39 +138,28 @@ void update_link_metrics(ga::wire::LayeredSender* tx, LinkWindow* win,
                          double rtt_ms, std::uint64_t tx_ip_bytes,
                          std::uint64_t rx_ip_bytes, std::int64_t now_ns,
                          LinkMetrics* m) {
-  std::uint64_t sealed = 0;
-  std::uint64_t delivered = 0;
-  std::uint64_t crit_exp = 0;
-  std::uint64_t crit_era = 0;
-  std::uint64_t n = 0;
+  m->closs_10s_known = false;
+  m->rloss_10s_known = false;
+  m->ploss_10s_known = false;
+  m->hbloss_10s_known = false;
+  LinkWindow::Sample sample;
   if (tx != nullptr) {
-    const auto& cr = tx->critical().stats();
     const auto& obs = tx->observed();
-    if (tx->adaptive()) {
-      const auto& st = tx->stream().stats();
-      sealed = cr.blocks + st.blocks;
-      delivered = obs.crit_delivered + delivered_of(st.blocks, obs.stream_loss);
-      crit_exp = static_cast<std::uint64_t>(obs.crit_expected) +
-                 static_cast<std::uint64_t>(obs.stream_expected);
-      crit_era = static_cast<std::uint64_t>(obs.crit_erased) +
-                 static_cast<std::uint64_t>(obs.stream_erased);
-      // adaptive 的块 n 随批次变化; 用平均片数近似"整块全丢"补回口径.
-      const std::uint64_t shards = cr.crit_shards + st.shards;
-      n = sealed > 0
-              ? std::max<std::uint64_t>((shards + sealed / 2) / sealed, 1)
-              : 1;
-    } else {
-      sealed = cr.blocks;
-      delivered = obs.crit_delivered;
-      crit_exp = obs.crit_expected;
-      crit_era = obs.crit_erased;
-      const auto& ccfg = tx->critical().config();
-      n = static_cast<std::uint64_t>(ccfg.k) +
-          static_cast<std::uint64_t>(ccfg.m);
-    }
+    sample.settled = obs.critical_settled + obs.stream_settled;
+    sample.delivered = obs.crit_delivered + obs.stream_delivered;
+    sample.raw_exp = obs.crit_expected + obs.stream_expected;
+    sample.raw_era = obs.crit_erased + obs.stream_erased;
+    sample.sent_shards = obs.sent_shards;
+    sample.lost_shards = obs.lost_shards;
+    sample.feedback_skipped = obs.feedback_skipped;
   }
-  win->sample(sealed, delivered, crit_exp, crit_era, pings_sent, pongs_seen,
-              rtt_ms, tx_ip_bytes, rx_ip_bytes, now_ns);
+  sample.ping_sent = pings_sent;
+  sample.ping_pong = pongs_seen;
+  sample.rtt_ms = rtt_ms;
+  sample.tx_bytes = tx_ip_bytes;
+  sample.rx_bytes = rx_ip_bytes;
+  sample.t_ns = now_ns;
+  win->sample(sample);
   m->rtt_10s_ms = win->rtt_avg();
 
   // 瞬时线速用最近两个采样点算, 供 watch 快照; 日志的 up/down 用下面
@@ -218,26 +184,26 @@ void update_link_metrics(ga::wire::LayeredSender* tx, LinkWindow* win,
     m->tx_avg_mbps = ip_mbps(cur.tx_bytes - base.tx_bytes, dt_win_ns);
     m->rx_avg_mbps = ip_mbps(cur.rx_bytes - base.rx_bytes, dt_win_ns);
   }
-  const std::uint64_t ds = cur.sealed - base.sealed;
-  std::uint64_t dd = cur.delivered - base.delivered;
+  const std::uint64_t ds = cur.settled - base.settled;
+  const std::uint64_t dd = cur.delivered - base.delivered;
   const std::uint64_t de = cur.raw_exp - base.raw_exp;
   const std::uint64_t dr = cur.raw_era - base.raw_era;
-  if (dd > ds) {
-    dd = ds;
-  }
-  if (ds >= 5) {
+  const bool aligned = cur.feedback_skipped == base.feedback_skipped;
+  if (aligned && ds >= 5) {
     m->closs_10s_known = true;
     m->closs_10s =
         100.0 * static_cast<double>(ds - dd) / static_cast<double>(ds);
   }
-  if (de >= 20) {
+  if (aligned && de >= 20) {
     m->rloss_10s_known = true;
     m->rloss_10s = 100.0 * static_cast<double>(dr) / static_cast<double>(de);
   }
-  const LossRatio pw = strict_packet_loss(ds, dd, de, dr, n);
-  if (ds >= 5 && pw.known) {
+  const std::uint64_t sent = cur.sent_shards - base.sent_shards;
+  const std::uint64_t lost = cur.lost_shards - base.lost_shards;
+  if (aligned && sent >= 20) {
     m->ploss_10s_known = true;
-    m->ploss_10s = pw.value * 100.0;
+    m->ploss_10s =
+        100.0 * static_cast<double>(lost) / static_cast<double>(sent);
   }
   const std::uint64_t dpi = cur.ping_sent - base.ping_sent;
   const std::uint64_t dpo = cur.ping_pong - base.ping_pong;

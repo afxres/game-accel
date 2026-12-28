@@ -95,20 +95,24 @@ struct LinkSim {
   std::uint64_t dropped = 0;
 };
 
-void send_shards(ga::net::Cable& cable, const sockaddr_storage& to,
-                 const std::vector<std::vector<std::uint8_t>>& shards,
+void send_frames(ga::net::Cable& cable, const sockaddr_storage& to,
+                 const std::vector<std::vector<std::uint8_t>>& frames,
                  LinkSim* sim, std::string* err);
+void send_shards(ga::net::Cable& cable, const sockaddr_storage& to,
+                 const std::vector<ga::wire::OutFrame>& shards,
+                 ga::wire::LayeredSender& tx, LinkSim* sim, std::string* err);
 
 // 反馈走记录层而不是块层: 它的价值全在"及时", 让它先攒一个块的死线等于把
 // 控制环的采样周期和块延迟绑在一起, 而这两者本该无关.
 void send_feedback(ga::net::Cable& cable, const sockaddr_storage& to,
                    ga::crypto::Session* session, ga::wire::BlockReceiver* rx,
-                   std::int64_t tns, std::vector<std::uint8_t>* scratch,
-                   std::string* err);
+                   std::uint32_t sent_through, std::int64_t tns,
+                   std::vector<std::uint8_t>* scratch, std::string* err);
 
 // 返回 false = 这份反馈不是合法的控制帧.
 bool consume_feedback(std::span<const std::uint8_t> plain,
-                      ga::wire::LayeredSender* tx, std::int64_t tns);
+                      ga::wire::LayeredSender& tx, ga::wire::BlockReceiver& rx,
+                      std::int64_t tns);
 
 // 块会把多个应用包拼成一整块, 重组出来是一段拼接流. 没有边界就没法把回显
 // 对回各自的 seq — 两字节大端长度, 够覆盖 1400 字节的单帧上限.

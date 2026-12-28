@@ -86,8 +86,14 @@ TEST_CASE("LinkBudget: 同路径重连保留速率, 换对端重置") {
   b.tick(t0);
   CHECK(b.rate_bps() == doctest::Approx(5'100'000.0));
 
+  b.set_floss(1.0);
+  b.set_udp_stream_active(true);
+  b.set_tcp_active(true);
   b.begin_session("192.0.2.10", t0 + 100 * kMs);
   CHECK(b.rate_bps() == doctest::Approx(5'100'000.0));
+  CHECK(b.floss() == -1.0);
+  CHECK_FALSE(b.udp_stream_active());
+  CHECK_FALSE(b.tcp_active());
   // 空闲超过 session_reset 再连, 从初始重新开始.
   b.begin_session("192.0.2.10", t0 + 700'000 * kMs);
   CHECK(b.rate_bps() == doctest::Approx(4'000'000.0));
@@ -100,6 +106,62 @@ TEST_CASE("LinkBudget: 同路径重连保留速率, 换对端重置") {
   CHECK(b.rate_bps() > 4'000'000.0);
   b.begin_session("192.0.2.20", t1 + kMs);
   CHECK(b.rate_bps() == doctest::Approx(4'000'000.0));
+}
+
+TEST_CASE("LinkBudget: 同一个 PONG 只允许一次抬速") {
+  LinkBudget b;
+  b.configure(LinkBudget::default_config(), 0);
+  b.on_rtt_sample(100 * kMs, kMs);
+  for (int i = 1; i <= 4; ++i) {
+    const auto now = i * 100 * kMs;
+    b.note_backlog(now);
+    b.tick(now);
+    CHECK(b.rate_bps() == doctest::Approx(5'100'000.0));
+  }
+  b.on_rtt_sample(100 * kMs, 500 * kMs);
+  b.tick(500 * kMs);
+  CHECK(b.rate_bps() == doctest::Approx(6'475'000.0));
+}
+
+TEST_CASE("LinkBudget: 持续带载超过 60 秒不能抬高空载 RTT 包络") {
+  LinkBudget b;
+  b.configure(LinkBudget::default_config(), 0);
+  for (int i = 1; i <= 20; ++i) {
+    b.on_rtt_sample(100 * kMs, i * 100 * kMs);
+  }
+  for (int i = 21; i <= 680; ++i) {
+    const auto now = i * 100 * kMs;
+    b.note_backlog(now);
+    b.on_rtt_sample(145 * kMs, now);
+    b.tick(now);
+  }
+  auto snapshot = b.stats(68'000 * kMs);
+  CHECK(snapshot.rtt_base_ms == doctest::Approx(100.0));
+  CHECK(snapshot.rtt_threshold_ms == doctest::Approx(120.0));
+  CHECK(snapshot.congested_remaining_ns > 0);
+
+  // 停灌后链路自身的 RTT 变到 130ms, 可以在空载下重建包络.
+  for (int i = 681; i <= 750; ++i) {
+    b.on_rtt_sample(130 * kMs, i * 100 * kMs);
+    b.tick(i * 100 * kMs);
+  }
+  snapshot = b.stats(75'000 * kMs);
+  CHECK(snapshot.rtt_base_ms == doctest::Approx(130.0));
+  CHECK(snapshot.rtt_threshold_ms == doctest::Approx(150.0));
+  CHECK(snapshot.congested_remaining_ns == 0);
+}
+
+TEST_CASE("LinkBudget: TCP 地板不能超过低速链路的实际份额") {
+  LinkBudget b;
+  auto cfg = LinkBudget::default_config();
+  cfg.probe.max_bps = 32'000.0;
+  b.configure(cfg, 0);
+  b.set_tcp_active(true);
+  b.set_udp_stream_active(true);
+  b.set_floss(1.0);
+  CHECK(b.udp_stream_bps() == doctest::Approx(14'400.0));
+  CHECK(b.tcp_budget_bps() == doctest::Approx(14'400.0));
+  CHECK(b.tcp_budget_bps() + b.udp_stream_bps() <= 0.90 * b.rate_bps());
 }
 
 TEST_CASE("LinkBudget: UDP 用量只做 EWMA 统计, TCP 预算按活跃平分与丢包折扣") {

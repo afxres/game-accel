@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <unordered_map>
 #include <utility>
 
 namespace ga::wire {
@@ -51,11 +52,23 @@ double SendPacer::burst_bytes() const {
 
 std::size_t SendPacer::queue_cap_bytes() const {
   const double secs = static_cast<double>(cfg_.max_queue_ns) / 1e9;
-  const double raw = rate_bps() / 8.0 * secs;
-  std::size_t cap = raw > 0.0 ? static_cast<std::size_t>(raw) : 0;
-  cap = std::max(cap, cfg_.min_queue_bytes);
-  cap = std::min(cap, cfg_.max_queue_bytes);
-  return cap;
+  const double bytes = std::max(static_cast<double>(cfg_.min_queue_bytes),
+                                stream_rate_bps() / 8.0 * secs);
+  return static_cast<std::size_t>(
+      std::min(bytes, static_cast<double>(cfg_.max_queue_bytes)));
+}
+
+std::size_t SendPacer::service_cap_bytes(std::int64_t now_ns) const {
+  if (cfg_.block_service_ns <= 0) {
+    return cfg_.max_queue_bytes;
+  }
+  const std::int64_t pause = std::max(now_ns, paused_until_ns()) - now_ns;
+  const std::int64_t remaining = cfg_.block_service_ns - pause;
+  const double bytes =
+      stream_rate_bps() / 8.0 *
+      (static_cast<double>(std::max<std::int64_t>(0, remaining)) / 1e9);
+  return static_cast<std::size_t>(
+      std::min(bytes, static_cast<double>(cfg_.max_queue_bytes)));
 }
 
 void SendPacer::refill(std::int64_t now_ns) {
@@ -107,6 +120,7 @@ void SendPacer::enqueue(OutFrame&& frame, std::int64_t now_ns) {
     return;
   }
   const std::size_t n = frame.bytes.size();
+  frame.queued_ns = now_ns;
   if (frame.cls == SendClass::kCritical) {
     queued_bytes_ += n;
     crit_bytes_ += n;
@@ -120,7 +134,8 @@ void SendPacer::enqueue(OutFrame&& frame, std::int64_t now_ns) {
       probe_.note_frame_bytes(n);
     }
     // stream 单帧: 放得下才收, 不从队头挤. 整块由 enqueue_stream_batch 负责.
-    if (queued_bytes_ + n > queue_cap_bytes()) {
+    if (queued_bytes_ + n >
+        std::min(queue_cap_bytes(), service_cap_bytes(now_ns))) {
       stats_.dropped_stream += 1;
     } else {
       queued_bytes_ += n;
@@ -135,29 +150,52 @@ void SendPacer::enqueue_stream_batch(std::vector<OutFrame>&& frames,
   if (!enabled_ || frames.empty()) {
     return;
   }
-  std::size_t total = 0;
+  struct Block {
+    std::size_t bytes = 0;
+    bool admitted = false;
+  };
+  std::unordered_map<std::uint32_t, std::size_t> index;
+  std::vector<Block> blocks;
   for (const OutFrame& f : frames) {
-    total += f.bytes.size();
-    probe_.note_frame_bytes(f.bytes.size());
+    if (f.bytes.empty()) {
+      continue;
+    }
+    const auto [it, inserted] = index.try_emplace(f.block_id, blocks.size());
+    if (inserted) {
+      blocks.emplace_back();
+    }
+    blocks[it->second].bytes += f.bytes.size();
     if (budget_ != nullptr) {
       budget_->note_frame_bytes(f.bytes.size());
+    } else {
+      probe_.note_frame_bytes(f.bytes.size());
     }
   }
   if (budget_ != nullptr) {
     budget_->set_udp_stream_active(true);
   }
-  if (total == 0) {
-    return;
+  const std::size_t cap = queue_cap_bytes();
+  const std::size_t service_cap = service_cap_bytes(now_ns);
+  for (Block& block : blocks) {
+    // 空队列允许一个合法大块超过常规队列水位, 但仍受发送时限和硬上限约束.
+    const auto limit = std::min(
+        queued_bytes_ == 0 ? std::max(cap, block.bytes) : cap, service_cap);
+    if (block.bytes > 0 && queued_bytes_ + block.bytes <= limit) {
+      block.admitted = true;
+      queued_bytes_ += block.bytes;
+    }
   }
-  // 整批准入: 装不下就整批丢掉. FEC 流块缺任何一片都解不出来, 收半批只会让
-  // 前面那几片白占队列和带宽.
-  if (queued_bytes_ + total > queue_cap_bytes()) {
-    stats_.dropped_stream += frames.size();
-  } else {
-    queued_bytes_ += total;
-    for (OutFrame& f : frames) {
+  // 一个 poll 可能同时放行多个交织块. 逐批准入完整的块, 保持片的交织顺序.
+  for (OutFrame& f : frames) {
+    if (f.bytes.empty()) {
+      continue;
+    }
+    if (blocks[index.at(f.block_id)].admitted) {
       f.cls = SendClass::kStream;
+      f.queued_ns = now_ns;
       stream_.push_back(std::move(f));
+    } else {
+      ++stats_.dropped_stream;
     }
   }
   sync_stats(now_ns);
@@ -165,8 +203,37 @@ void SendPacer::enqueue_stream_batch(std::vector<OutFrame>&& frames,
 
 void SendPacer::poll(std::int64_t now_ns,
                      std::vector<std::vector<std::uint8_t>>* out) {
-  if (!enabled_ || out == nullptr) {
+  poll_impl(now_ns, out, nullptr);
+}
+
+void SendPacer::poll_tagged(std::int64_t now_ns, std::vector<OutFrame>* out) {
+  poll_impl(now_ns, nullptr, out);
+}
+
+namespace {
+
+void emit_frame(OutFrame&& frame, std::vector<std::vector<std::uint8_t>>* out,
+                std::vector<OutFrame>* tagged) {
+  if (tagged != nullptr) {
+    tagged->push_back(std::move(frame));
+  } else {
+    out->push_back(std::move(frame.bytes));
+  }
+}
+
+}  // namespace
+
+void SendPacer::poll_impl(std::int64_t now_ns,
+                          std::vector<std::vector<std::uint8_t>>* out,
+                          std::vector<OutFrame>* tagged) {
+  if (!enabled_ || (out == nullptr && tagged == nullptr)) {
     return;
+  }
+  while (cfg_.block_service_ns > 0 && !stream_.empty() &&
+         now_ns - stream_.front().queued_ns >= cfg_.block_service_ns) {
+    queued_bytes_ -= stream_.front().bytes.size();
+    stream_.pop_front();
+    ++stats_.dropped_stream;
   }
   if (budget_ != nullptr) {
     // 有积压或最近 400ms 真的发过 stream = UDP stream 活跃, 参与预算平分;
@@ -184,7 +251,7 @@ void SendPacer::poll(std::int64_t now_ns,
       const std::size_t need = crit_.front().bytes.size();
       queued_bytes_ -= need;
       crit_bytes_ -= need;
-      out->push_back(std::move(crit_.front().bytes));
+      emit_frame(std::move(crit_.front()), out, tagged);
       crit_.pop_front();
       stats_.sent_bytes += need;
       stats_.sent_frames += 1;
@@ -198,7 +265,7 @@ void SendPacer::poll(std::int64_t now_ns,
       stream_tokens_ =
           std::max(0.0, stream_tokens_ - static_cast<double>(need));
       queued_bytes_ -= need;
-      out->push_back(std::move(stream_.front().bytes));
+      emit_frame(std::move(stream_.front()), out, tagged);
       stream_.pop_front();
       last_stream_send_ns_ = now_ns;
       stats_.sent_bytes += need;
@@ -218,16 +285,25 @@ void SendPacer::poll(std::int64_t now_ns,
 }
 
 void SendPacer::flush(std::vector<std::vector<std::uint8_t>>* out) {
-  if (out != nullptr) {
+  flush_impl(out, nullptr);
+}
+
+void SendPacer::flush_tagged(std::vector<OutFrame>* out) {
+  flush_impl(nullptr, out);
+}
+
+void SendPacer::flush_impl(std::vector<std::vector<std::uint8_t>>* out,
+                           std::vector<OutFrame>* tagged) {
+  if (out != nullptr || tagged != nullptr) {
     for (OutFrame& f : crit_) {
       stats_.sent_bytes += f.bytes.size();
       stats_.sent_frames += 1;
-      out->push_back(std::move(f.bytes));
+      emit_frame(std::move(f), out, tagged);
     }
     for (OutFrame& f : stream_) {
       stats_.sent_bytes += f.bytes.size();
       stats_.sent_frames += 1;
-      out->push_back(std::move(f.bytes));
+      emit_frame(std::move(f), out, tagged);
     }
   }
   crit_.clear();
@@ -239,6 +315,17 @@ void SendPacer::flush(std::vector<std::vector<std::uint8_t>>* out) {
   if (budget_ != nullptr) {
     budget_->set_udp_stream_active(false);
   }
+}
+
+std::uint32_t SendPacer::sent_through(std::uint32_t upper) const {
+  for (const auto* queue : {&crit_, &stream_}) {
+    for (const OutFrame& f : *queue) {
+      if (f.data_shards != 0) {
+        upper = std::min(upper, f.block_id);
+      }
+    }
+  }
+  return upper;
 }
 
 std::int64_t SendPacer::next_deadline_ns(std::int64_t now_ns) const {
@@ -254,12 +341,15 @@ std::int64_t SendPacer::next_deadline_ns(std::int64_t now_ns) const {
     return now_ns;
   }
   // critical 队列为空, stream 才有资格排.
-  if (!stream_.empty() && now_ns < paused_until_ns()) {
-    return paused_until_ns();
+  const auto expiry = cfg_.block_service_ns > 0
+                          ? stream_.front().queued_ns + cfg_.block_service_ns
+                          : std::numeric_limits<std::int64_t>::max();
+  if (paused(now_ns)) {
+    return std::min(expiry, paused_until_ns());
   }
   const double stream_rate = stream_rate_bps();
   if (stream_rate <= 0.0) {
-    return std::numeric_limits<std::int64_t>::max();
+    return expiry;
   }
   const double avail = std::min(cap, stream_tokens_ + dt_s * stream_rate / 8.0);
   const double need = static_cast<double>(stream_.front().bytes.size());
@@ -274,9 +364,9 @@ std::int64_t SendPacer::next_deadline_ns(std::int64_t now_ns) const {
   }
   const double wake = static_cast<double>(now_ns) + std::ceil(dt_ns);
   if (wake >= static_cast<double>(std::numeric_limits<std::int64_t>::max())) {
-    return std::numeric_limits<std::int64_t>::max();
+    return expiry;
   }
-  return static_cast<std::int64_t>(wake);
+  return std::min(expiry, static_cast<std::int64_t>(wake));
 }
 
 void SendPacer::on_feedback(bool have_delivered, double delivered_bps,

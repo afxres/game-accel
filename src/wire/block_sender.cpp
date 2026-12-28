@@ -16,6 +16,7 @@ BlockSender::BlockSender(crypto::Session* session, BlockConfig cfg,
     : session_(session),
       cfg_(cfg),
       ids_(shared != nullptr ? shared : &own_ids_) {
+  set_parity(cfg_.m);
   if (cfg_.shard_min == 0) {
     cfg_.shard_min = 1;
   }
@@ -87,11 +88,10 @@ void BlockSender::on_feedback(const Feedback& fb, std::int64_t now_ns) {
   }
 
   const std::uint32_t d_blocks = fb.blocks - last_fb_blocks_;
-  const std::uint32_t d_exp = fb.shards_expected - last_shards_exp_;
-  const std::uint32_t d_era = fb.shards_erased - last_shards_era_;
-  const std::uint32_t d_run_sum = fb.run_sum - last_run_sum_;
-  const std::uint32_t d_run_cnt =
-      static_cast<std::uint32_t>(fb.run_count) - last_run_cnt_;
+  const std::uint64_t d_exp = fb.shards_expected - last_shards_exp_;
+  const std::uint64_t d_era = fb.shards_erased - last_shards_era_;
+  const std::uint64_t d_run_sum = fb.run_sum - last_run_sum_;
+  const std::uint64_t d_run_cnt = fb.run_count - last_run_cnt_;
 
   last_fb_blocks_ = fb.blocks;
   last_shards_exp_ = fb.shards_expected;
@@ -126,10 +126,7 @@ void BlockSender::on_feedback(const Feedback& fb, std::int64_t now_ns) {
   } else if (d.action == metrics::FecAction::kAdaptive) {
     next = d.parity;
   }  // warmup: 保持原值, 不用 0 去覆盖一个有意设定的初值
-  if (next != cfg_.m) {
-    stats_.parity_changes += 1;
-    cfg_.m = next;
-  }
+  apply_parity(next);
 }
 
 void BlockSender::add(std::span<const std::uint8_t> plain, std::int64_t now_ns,
@@ -321,6 +318,8 @@ void BlockSender::flush_internal(std::int64_t now_ns) {
   Staged& st = stage_.back();
   st.sealed_ns = now_ns;
   st.prio = prio;
+  st.block_id = h.block_id;
+  st.data_shards = k;
   st.shards.resize(total);
   st.due_ns.resize(total);
   const std::int64_t gap = cfg_.parity_gap_ns > 0 ? cfg_.parity_gap_ns : 0;
@@ -384,25 +383,9 @@ void BlockSender::flush_internal(std::int64_t now_ns) {
   }
 
   ++ids_->next;
-  // 块号记录. 上限 4096 条: 只服务"把对端交付前沿翻译成已定论块数", 而后
-  // 者最多落后几十个块 — 留两个数量级的余量是为了容忍反馈长时间丢失.
-  id_ring_.push_back(h.block_id);
-  while (id_ring_.size() > kIdRing) {
-    id_ring_.pop_front();
-    ++id_ring_first_;
-  }
   buf_.clear();
   pending_ = 0;
   open_ = false;
-}
-
-bool BlockSender::sealed_id(std::uint64_t n, std::uint32_t* out) const {
-  if (out == nullptr || n < id_ring_first_ ||
-      n >= id_ring_first_ + id_ring_.size()) {
-    return false;
-  }
-  *out = id_ring_[static_cast<std::size_t>(n - id_ring_first_)];
-  return true;
 }
 
 int BlockSender::poll(std::int64_t now_ns,
@@ -450,6 +433,10 @@ int BlockSender::poll_impl(std::int64_t now_ns,
       OutFrame f;
       f.bytes = std::move(bytes);
       f.cls = s.prio;
+      f.block_id = s.block_id;
+      f.data_shards = s.data_shards;
+      f.total_shards = static_cast<std::uint8_t>(s.shards.size());
+      f.fec_class = cfg_.cls;
       tagged->push_back(std::move(f));
     } else {
       out->push_back(std::move(bytes));

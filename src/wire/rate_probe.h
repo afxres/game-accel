@@ -22,7 +22,7 @@ struct RateProbeConfig {
   double min_bps = 128'000.0;
   // 0 = 不设硬上限; 调用方通常给一个安全顶避免长时间探测后溢出.
   double max_bps = 200'000'000.0;
-  // 有积压且 RTT 干净时每次 feedback 的抬速比例/步长, 判拥塞时的乘性退让.
+  // 有积压时每份干净 RTT 样本最多抬速一次; 判拥塞时乘性退让.
   double growth = 1.10;
   double growth_add_bps = 40'000.0;
   double backoff = 0.5;
@@ -121,6 +121,7 @@ class RateProbe {
   RttThresholdModel rtt_{};
   bool rtt_lost_backoff_done_ = false;
   std::int64_t last_fb_ns_ = -1;
+  std::int64_t last_growth_sample_ns_ = -1;
   std::uint64_t last_fb_sent_bytes_ = 0;
   std::uint64_t last_fb_dropped_ = 0;
   int loss_streak_ = 0;

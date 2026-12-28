@@ -483,26 +483,31 @@ int selftest() {
     wire::Feedback f;
     f.blocks = 1234;
     f.blocks_lost = 12;
-    f.highest_ok = 1200;
-    f.shards_expected = 9000;
-    f.shards_erased = 421;
-    f.run_sum = 30;
-    f.run_count = 12;
+    f.sent_through = 5555;
+    f.settled_through = 2222;
+    f.history_floor = 3;
+    f.shards_expected = 1ull << 37;
+    f.shards_erased = 200421;
+    f.run_sum = 90300;
+    f.run_count = 70012;
     // 关键流那两个数必须取非零值. 全 0 会让往返一致性对它们形同虚设:
     // 偏移算错也照样"通过", 因为它们读到的本来就是 0.
     f.crit_expected = 4000;
     f.crit_erased = 137;
     // 交付数也必须取非零. 这两个字段是发送侧对账的唯一输入, 全 0 会让往返
     // 一致性对它们形同虚设 (偏移写错也照样通过), 而分层副本的失块率全靠它.
-    f.delivered = 1100;
+    f.delivered = f.blocks - f.blocks_lost;
     f.crit_delivered = 380;
-    // 44 字节定长, 序列化往返一致
+    // 定长报文, 宽计数器往返保真.
     std::vector<std::uint8_t> buf(wire::kFeedbackLen, 0);
     wire::write_feedback(buf.data(), f);
     wire::Feedback g;
-    check("fixed 44B, serialize round-trip",
+    check("feedback serialize round-trip",
           wire::parse_feedback(buf, &g) && g.blocks == f.blocks &&
-              g.blocks_lost == f.blocks_lost && g.highest_ok == f.highest_ok &&
+              g.blocks_lost == f.blocks_lost &&
+              g.sent_through == f.sent_through &&
+              g.settled_through == f.settled_through &&
+              g.history_floor == f.history_floor &&
               g.shards_expected == f.shards_expected &&
               g.shards_erased == f.shards_erased && g.run_sum == f.run_sum &&
               g.run_count == f.run_count &&
@@ -510,12 +515,6 @@ int selftest() {
               g.crit_erased == f.crit_erased && g.delivered == f.delivered &&
               g.crit_delivered == f.crit_delivered);
 
-    // 保留位在最后两个字节. 写死偏移会让这条用例在改长度时静默失效 —
-    // 它会去改一个已经属于别的字段的字节, 然后照样"通过".
-    std::vector<std::uint8_t> bad = buf;
-    bad[wire::kFeedbackLen - 1] = 1;
-    check("non-zero reserved bits rejected (no future guess)",
-          !wire::parse_feedback(bad, &g));
     check("wrong length rejected",
           !wire::parse_feedback(
               std::span<const std::uint8_t>(buf.data(), wire::kFeedbackLen - 1),
@@ -747,12 +746,7 @@ int selftest() {
           delivered == 300 && p.receiver->stats().rx_blocks_ok == 300 &&
               p.receiver->stats().rx_settled == 300);
 
-    // 交付领先结算是**常态**, 不是异常: settle() 即时交付, finalize() 才在
-    // 宽限期结束时结算. 真链路上接收侧长期处于\"已交付 N 块, 只结算了 M<N
-    // 块\", 若反馈里的 delivered 取即时口径, blocks 取结算口径,
-    // parse_feedback 的\"交付数不能超过结算数\"就会把每一份反馈都判非法 —
-    // 两端都在发, 面板却一份都收不到. 仿真台里反馈是内存直传结构体, 绕过
-    // write/parse, 所以这个错配只有上真线才现形. 这里故意不 poll, 复现它.
+    // 交付可以领先结算. 提前发反馈应合法且不包含尚未结算的交付.
     LinkProbe lead(6, 3, 200, 32);
     std::vector<std::vector<std::uint8_t>> lead_dgs;
     int lead_delivered = 0;
@@ -768,13 +762,24 @@ int selftest() {
       }
       lead_dgs.clear();
     }
-    const wire::Feedback lf = lead.receiver->feedback(1'000'000);
+    constexpr std::int64_t fence_ns = 1'000'000;
+    const auto through = lead.sender->sent_through();
+    lead.receiver->note_peer_sent_through(through, fence_ns);
+    const auto early = lead.receiver->wire_feedback(fence_ns, 0);
     std::vector<std::uint8_t> lbuf(wire::kFeedbackLen, 0);
-    wire::write_feedback(lbuf.data(), lf);
+    wire::write_feedback(lbuf.data(), early);
     wire::Feedback lg;
-    check("feedback valid when delivered leads settle (always on wire)",
+    check("feedback valid when delivered leads settle",
           lead_delivered == 3 && lead.receiver->stats().rx_settled == 0 &&
-              wire::parse_feedback(lbuf, &lg) && lg.delivered <= lg.blocks);
+              wire::parse_feedback(lbuf, &lg) && lg.settled_through == 0 &&
+              lg.blocks == 0 && lg.delivered == 0);
+
+    const auto settled = lead.receiver->wire_feedback(
+        fence_ns + lead.sender->config().reassembly_ns, 0);
+    wire::write_feedback(lbuf.data(), settled);
+    check("feedback includes delivered blocks once settled",
+          wire::parse_feedback(lbuf, &lg) && lg.settled_through == through &&
+              lg.blocks == 3 && lg.delivered == 3);
   }
 
   std::printf("\n[FEC: layered copies]\n");
@@ -964,8 +969,7 @@ int selftest() {
     // 这是唯一能看见"整块全丢"的口径 — 那种块在接收侧的片级计数器里
     // 连槽位都没建过, 分子分母同时消失.
     //
-    // "已定论"由对端报回的交付前沿 (highest_ok) 划定: 块号不超过它的块,
-    // 要么交了, 要么整块全丢. 不设前沿就等于把还在路上的块也算成丢失.
+    // 最后一块全丢也能定论: 发端公布放行边界, 接收侧等乱序宽限后回报.
     {
       LayeredProbe p;
       std::vector<std::vector<std::uint8_t>> dgs;
@@ -973,10 +977,15 @@ int selftest() {
         p.sender->add(kClassCritical, input, 0);
       }
       p.sender->flush(0, &dgs);
-      wire::Feedback fb;  // 对端交回: 4 块里定论了 4 块, 交出了 3 块
-      fb.highest_ok = 3;
-      fb.crit_delivered = 3;
-      p.sender->on_feedback(fb, 0);
+      std::vector<std::uint8_t> out;
+      if (dgs.size() == 16) {
+        for (std::size_t i = 0; i < 12; ++i) {
+          p.receiver->feed(dgs[i], 0, &out, nullptr);
+        }
+      }
+      p.receiver->note_peer_sent_through(p.sender->sent_through(), 0);
+      constexpr std::int64_t at = 60'000'000;
+      p.sender->on_feedback(p.receiver->wire_feedback(at, 0), at);
       check("blkmiss from settled - delivered: whole-block loss is visible",
             p.sender->critical().stats().blocks == 4 &&
                 std::fabs(p.sender->observed().critical_loss - 0.25) < 1e-9);

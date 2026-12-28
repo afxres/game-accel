@@ -20,6 +20,8 @@ void CriticalParityController::configure(std::uint8_t max_m,
   target_ppm_ = target_ppm == 0 ? 1 : target_ppm;
   m_ = std::min<std::uint8_t>(initial_m, max_m_);
   have_base_ = false;
+  clean_blocks_ = 0;
+  last_change_ns_ = 0;
   have_sample_ = false;
   sample_p_ = 0.0;
   sample_burst_ = false;
@@ -40,8 +42,18 @@ void CriticalParityController::reset(std::uint64_t settled, const Feedback& fb,
   base_delivered_ = fb.crit_delivered;
   base_expected_ = fb.crit_expected;
   base_erased_ = fb.crit_erased;
+  last_settled_ = settled;
+  last_delivered_ = fb.crit_delivered;
+  last_erased_ = fb.crit_erased;
   have_base_ = true;
   win_start_ns_ = now_ns;
+}
+
+void CriticalParityController::skip_interval(std::uint64_t settled,
+                                             const Feedback& fb,
+                                             std::int64_t now_ns) {
+  clean_blocks_ = 0;
+  reset(settled, fb, now_ns);
 }
 
 bool CriticalParityController::update(std::uint64_t settled, const Feedback& fb,
@@ -51,21 +63,44 @@ bool CriticalParityController::update(std::uint64_t settled, const Feedback& fb,
     reason_ = "idle";
     return false;
   }
-  // 全部用累计量的差分: 丢几份反馈不会算错, 下一份自然覆盖那段区间.
-  // uint32 回绕 (40 亿块) 不在考虑范围内 — 那时计数器本身已经失真.
+  if (settled <= last_settled_ || fb.crit_delivered < last_delivered_ ||
+      fb.crit_erased < last_erased_ || fb.crit_expected < base_expected_) {
+    return false;
+  }
+  const std::uint64_t new_blocks = settled - last_settled_;
+  const bool clean = fb.crit_delivered - last_delivered_ == new_blocks &&
+                     fb.crit_erased == last_erased_;
+  clean_blocks_ = clean ? clean_blocks_ + new_blocks : 0;
+  last_settled_ = settled;
+  last_delivered_ = fb.crit_delivered;
+  last_erased_ = fb.crit_erased;
+
+  // 累计量的差分会覆盖丢失的反馈. 1→0 用独立的连续干净块计数, 旧擦除
+  // 不应一直留在判据里.
+  constexpr std::int64_t kDwellNs = 2'500'000'000;
+  const std::int64_t dwell = now_ns - last_change_ns_;
+  if (m_ == 1 && clean_blocks_ >= 500 && dwell >= kDwellNs) {
+    m_ = 0;
+    sample_p_ = 0.0;
+    sample_burst_ = false;
+    have_sample_ = true;
+    ++changes_;
+    reason_ = "downgrade";
+    clean_blocks_ = 0;
+    last_change_ns_ = now_ns;
+    reset(settled, fb, now_ns);
+    return true;
+  }
+
   const std::uint64_t d_settled =
       settled > base_settled_ ? settled - base_settled_ : 0;
   const std::uint32_t d_delivered = fb.crit_delivered > base_delivered_
                                         ? fb.crit_delivered - base_delivered_
                                         : 0;
-  const std::uint32_t d_expected =
+  const std::uint64_t d_expected =
       fb.crit_expected > base_expected_ ? fb.crit_expected - base_expected_ : 0;
-  const std::uint32_t d_erased =
+  const std::uint64_t d_erased =
       fb.crit_erased > base_erased_ ? fb.crit_erased - base_erased_ : 0;
-  if (d_settled == 0 && d_expected == 0) {
-    reason_ = "idle";  // 没有样本就不动作: 空载时改 m 是纯噪声
-    return false;
-  }
 
   const std::uint64_t n = static_cast<std::uint64_t>(m_) + 1;
   const std::uint64_t lost =
@@ -88,17 +123,26 @@ bool CriticalParityController::update(std::uint64_t settled, const Feedback& fb,
     if (target > m_) {
       m_ = target;
       sample_p_ = p_fast;
+      sample_burst_ = false;
+      have_sample_ = true;
       ++changes_;
       reason_ = "fast";
+      clean_blocks_ = 0;
       last_change_ns_ = now_ns;
       reset(settled, fb, now_ns);
       return true;
     }
   }
 
-  // 证据量. 100 块是主口径; 片级样本多一个量级 (每块 n 片), 但它只覆盖
-  // "至少有一片到达"的块, 所以还要至少 50 块定论过的块兜底.
-  if (d_settled < 100 && !(d_expected >= 4 * n && d_settled >= 50)) {
+  const bool enough =
+      d_settled >= 100 || (d_expected >= 4 * n && d_settled >= 50);
+  const bool expired =
+      now_ns - win_start_ns_ >= 60'000'000'000 ||
+      ((lost > 0 || d_erased > 0) && now_ns - win_start_ns_ >= 10'000'000'000);
+  if (!enough) {
+    if (expired) {
+      reset(settled, fb, now_ns);
+    }
     reason_ = "wait";
     return false;
   }
@@ -119,9 +163,7 @@ bool CriticalParityController::update(std::uint64_t settled, const Feedback& fb,
           : 0.0;
   const double p = std::max(p_shard, p_from_deliver);
   const double predicted = std::pow(p_shard, static_cast<double>(m_) + 1.0);
-  // 突发: 实测整块失效率明显高于独立假设. 那说明副本是**一起**丢的, 阈值
-  // 减半 (更早加档), 并且不许降到 0. m=0 时片级口径是空的 (整块全丢的块
-  // 不建槽位, 也就没有 expected), 此时不能拿"predicted=0"当突发证据.
+  // 突发: 实测整块失效率明显高于独立假设, 说明副本可能一起丢.
   const bool bursty =
       m_ > 0 && deliver_evidence && q_obs >= 0.005 && q_obs > predicted * 2.0;
   sample_p_ = p;
@@ -130,8 +172,6 @@ bool CriticalParityController::update(std::uint64_t settled, const Feedback& fb,
 
   // 最短停留 2.5s: 每份反馈都改档会让形状一直在变, 而接收侧的观测窗口
   // (100 块) 本来就跨好几秒 — 改得比样本快就是在追自己的尾巴.
-  constexpr std::int64_t kDwellNs = 2'500'000'000;
-  const std::int64_t dwell = now_ns - last_change_ns_;
   if (dwell < kDwellNs) {
     reason_ = "dwell";
     return false;
@@ -148,6 +188,7 @@ bool CriticalParityController::update(std::uint64_t settled, const Feedback& fb,
     m_ = target;
     ++changes_;
     reason_ = bursty ? "burst-up" : "raise";
+    clean_blocks_ = 0;
     last_change_ns_ = now_ns;
     reset(settled, fb, now_ns);
     return true;
@@ -155,39 +196,23 @@ bool CriticalParityController::update(std::uint64_t settled, const Feedback& fb,
 
   // 降档: 用一半阈值做迟滞. 1→0 还要求连续 500 块**全无丢失** — 少一份
   // 副本是唯一会改变线上形状的动作, 它需要比"大概干净"强得多的证据.
-  if (m_ > 0 && p < threshold(static_cast<std::uint8_t>(m_ - 1)) * 0.5) {
-    if (bursty) {
-      reason_ = "hold-burst";
-      return false;
-    }
-    if (m_ == 1 && (d_settled < 500 || lost > 0 || d_erased > 0)) {
-      reason_ = "hold-0";
-      return false;
-    }
+  if (m_ > 1 && !bursty &&
+      p < threshold(static_cast<std::uint8_t>(m_ - 1)) * 0.5) {
     --m_;
     ++changes_;
     reason_ = "downgrade";
+    clean_blocks_ = 0;
     last_change_ns_ = now_ns;
     reset(settled, fb, now_ns);
     return true;
   }
 
-  // 证据攒到 10s 还有丢块就丢一次: 累计量做差会把"很久以前丢的那几块"一直
-  // 留在窗口里, 于是 p 永远降不下来, m 就被钉在满档. 干净窗口不重置 — 1→0
-  // 需要 500 块无丢失的证据, 而低速链路上 500 块可能超过 10s.
-  if (lost > 0 && now_ns - win_start_ns_ >= 10'000'000'000) {
+  if (expired) {
     reset(settled, fb, now_ns);
     reason_ = "expire";
     return false;
   }
-  // 干净窗口也不能无限长: 跨一分钟的窗口已经不是"这段链路的形状", 而是几段
-  // 不同形状的平均.
-  if (now_ns - win_start_ns_ >= 60'000'000'000) {
-    reset(settled, fb, now_ns);
-    reason_ = "expire";
-    return false;
-  }
-  reason_ = "hold";
+  reason_ = m_ == 1 ? "hold-0" : (bursty ? "hold-burst" : "hold");
   return false;
 }
 

@@ -25,14 +25,9 @@ void print_block_panel(const char* who, double elapsed_s,
   const auto& snap = tx->stream().snapshot(tns);
   const auto& obs = tx->observed();
   const auto& rs = rx->stats();
-  // 实测倍率直接从 BlockStats 算: 它是封块时累加的"真上线字节 / 载荷字节",
-  // 含片头, tag, 填充与校验片, 不依赖观测层窗口滚动的时机.
-  //
-  // 必须**两类合计**. 只算连续流的话, --critical 下所有包都走关键流, 面板
-  // 会显示 0.00x — 开着 4 副本却看不见倍率, 正好把用户要的那个数藏起来,
-  // 而且不报任何错. 出块/片数同理, 否则纯关键流会显示 0/0.
+  // 两类合计的实际发片字节 / 封块载荷字节.
   const std::uint64_t payload_bytes = st.payload + cr.payload;
-  const std::uint64_t wire_bytes = st.wire + cr.wire;
+  const std::uint64_t wire_bytes = tx->sent_wire_bytes();
   const double amp = payload_bytes > 0 ? static_cast<double>(wire_bytes) /
                                              static_cast<double>(payload_bytes)
                                        : 0.0;
@@ -42,19 +37,11 @@ void print_block_panel(const char* who, double elapsed_s,
   // 副本", 而 m=3/3 表示"已经在满档跑". 只看一个数会把这两种状态读成一样.
   const auto& ctl = tx->critical_ctl();
   const std::uint8_t cm = tx->critical().parity();
-  const std::uint64_t st_ok = delivered_of(st.blocks, obs.stream_loss);
-  // 关键类按"已定论"报: 块号被对端交付前沿覆盖的那些块. 用它做分母, 分子
-  // 就是交付数, 差值恰好是整块全丢 — 不再有"封了还在路上"的虚账.
-  const std::uint64_t cr_total = tx->critical_settled();
-  const std::uint64_t cr_ok =
-      obs.crit_delivered < cr_total ? obs.crit_delivered : cr_total;
 
-  // pre-FEC 是**连续流控制环**从反馈里学到的估计. 纯 --critical 时连续流一块
-  // 都没有, 这个数会是 0.00% — 不是"没丢包", 是"这条口径没有样本". 显示
-  // n/a 而不是 0, 避免把"没测"读成"测出来是零". 关键流的擦除要看下面那行
-  // 的\"关键 X/Y\"对账与模拟丢片数.
+  // 优先显示连续流估计. adaptive 只有关键类观测时用关键类估计, 没有样本则写
+  // n/a.
   char loss_str[32];
-  if (st.blocks > 0) {
+  if (obs.stream_expected > 0 || obs.stream_settled > 0) {
     std::snprintf(loss_str, sizeof(loss_str), "%5.2f%%",
                   snap.pre_fec_loss_slow * 100.0);
   } else if (tx->adaptive() && ctl.have_sample()) {
@@ -84,24 +71,24 @@ void print_block_panel(const char* who, double elapsed_s,
       head1, loss_str, amp, static_cast<unsigned>(m), static_cast<unsigned>(k),
       k > 0 ? 100.0 * static_cast<double>(m) / static_cast<double>(k) : 0.0,
       static_cast<unsigned>(cm), static_cast<unsigned>(ctl.max_parity()),
-      static_cast<unsigned long long>(st_ok),
-      static_cast<unsigned long long>(st.blocks), obs.stream_loss * 100.0,
-      static_cast<unsigned long long>(cr_ok),
-      static_cast<unsigned long long>(cr_total),
+      static_cast<unsigned long long>(obs.stream_delivered),
+      static_cast<unsigned long long>(obs.stream_settled),
+      obs.stream_loss * 100.0,
+      static_cast<unsigned long long>(obs.crit_delivered),
+      static_cast<unsigned long long>(obs.critical_settled),
       static_cast<double>(tx->stream().hold_limit_ns()) / 1e6,
       static_cast<double>(st.gap_ns) / 1e6);
-  // 第二行的 mchg 是"流/关键"两个控制环各自改了几次; rxm 是**对端**在本方向
-  // 实际发的校验片数 (从片头读), 也就是面板上的下行 m.
+  // mchg 是两类的改档次数; rxm 是最近成功解码的下行块声明的校验片数.
   const auto& ps = tx->pace_stats();
   char pace_buf[24];
   ga::fmt::bitrate(ps.rate_bps / 1e6, pace_buf, sizeof(pace_buf));
   std::printf(
       "%s blk %llu / %llu shard  fb %llu (mchg %llu+%llu)  rxm %u/%u  "
       "rxblk %llu (lost %llu)  auth %llu  simdrop %llu/%llu (%.1f%%)  "
-      "pace %s q %llu drop %llu/%llu bko %llu\n",
+      "pace %s q %llu drop %llu/%llu bko %llu",
       head2, static_cast<unsigned long long>(st.blocks + cr.blocks),
       static_cast<unsigned long long>(st.shards + cr.shards),
-      static_cast<unsigned long long>(st.fb_received),
+      static_cast<unsigned long long>(obs.feedback_received),
       static_cast<unsigned long long>(st.parity_changes),
       static_cast<unsigned long long>(cr.parity_changes + ctl.changes()),
       static_cast<unsigned>(rs.peer_m_stream),
@@ -118,6 +105,11 @@ void print_block_panel(const char* who, double elapsed_s,
       static_cast<unsigned long long>(ps.dropped_stream),
       static_cast<unsigned long long>(ps.dropped_critical),
       static_cast<unsigned long long>(ps.backed_off));
+  if (obs.feedback_skipped > 0) {
+    std::printf("  fbskip %llu",
+                static_cast<unsigned long long>(obs.feedback_skipped));
+  }
+  std::putchar('\n');
   std::fflush(stdout);
 }
 
@@ -164,9 +156,9 @@ void print_cable_panel(const char* who, const ga::net::Cable& cable,
   // 延迟和丢包放在同一条"链路健康"行里, log_ms 周期必打 (块面板只在计数
   // 变化时刷, 链路卡死时反而沉默). 所有平均值都按日志窗口 (--log-ms) 统计;
   // 没有样本写 -:
-  //   closs 块层残余丢包 (post-FEC, adaptive 为两类合计)
-  //   rloss 块层片级丢包 (pre-FEC, adaptive 为两类合计, 只含接收侧看见过的块)
-  //   ploss 严格全量外层包丢失率 (pre-FEC, 含整块全丢)
+  //   closs 已结算块的 FEC 残损 (两类合计)
+  //   rloss 对端见过的块的片级缺失
+  //   ploss 实际发片丢失率 (含整块全丢)
   //   hbloss 心跳丢包 (PING/PONG 对账; 直通模式下前三个没有口径, 看这个)
   // rtt 只打日志窗口平均值; 瞬时与窗口明细在 `ga watch`.
   // mdev 是同一日志窗口内所有 PONG 样本的 RTT 标准差 (体感延迟近似).

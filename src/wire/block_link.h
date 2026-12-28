@@ -1,9 +1,12 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <map>
 #include <unordered_map>
 #include <vector>
 
@@ -57,6 +60,7 @@ inline constexpr std::uint8_t kCriticalMaxParity = 3;
 // 分别在 +1/+2/+3ms 上线: 把同一瞬间的 m+1 片突发摊开, 降低它们一起落进
 // 同一次链路突发丢包的概率. 代价是首片丢失时, 恢复要等下一份副本到达.
 inline constexpr std::int64_t kCriticalParityGapNs = 1'000'000;
+inline constexpr std::int64_t kPacedReassemblyNs = 1'000'000'000;
 
 struct BlockConfig {
   // 目标数据片数. 它是"块延迟"的唯一旋钮: k 越大, 一块要攒越久.
@@ -92,6 +96,8 @@ struct BlockConfig {
   std::int64_t block_delay_ns = 4'000'000;
   // 重组死线: 过了这条线还没凑够片, 就认定这块丢了.
   std::int64_t reassembly_ns = 60'000'000;
+  // 整形后的流块可等到发端确认片已经发完, 但最长只从首片起等这么久.
+  std::int64_t paced_reassembly_ns = 0;
 
   // 本流的流量类别. 它落进片头和 AAD, 不是这一侧的私有状态.
   std::uint8_t cls = fec::kClassStream;
@@ -240,9 +246,10 @@ class BlockSender {
   // rekey 提升后换到新代. 已封好并进入交织暂存的块不受影响: 它们持有的是
   // 写死的字节, 不是密钥引用.
   void set_session(crypto::Session* s) { session_ = s; }
-  void set_parity(std::uint8_t m) { cfg_.m = m; }
+  void set_parity(std::uint8_t m) { cfg_.m = std::min(m, cfg_.max_m); }
   // 自适应策略改档用: 与 on_feedback 改档一样计入 parity_changes, 面板可见.
   void apply_parity(std::uint8_t m) {
+    m = std::min(m, cfg_.max_m);
     if (m != cfg_.m) {
       cfg_.m = m;
       stats_.parity_changes += 1;
@@ -253,11 +260,10 @@ class BlockSender {
   std::uint8_t interleave() const { return cfg_.interleave; }
   std::uint8_t cls() const { return cfg_.cls; }
   const BlockConfig& config() const { return cfg_; }
-  // 第 n 个封出的块号 (0 基). 交付对账要按块号对齐, 而块号只在封块那一刻
-  // 存在 — 所以留一段环形记录. 返回 false 表示记录已被挤出窗口.
-  bool sealed_id(std::uint64_t n, std::uint32_t* out) const;
-  // 仅单测读取: 已封出的块总数.
-  std::uint64_t sealed_total() const { return stats_.blocks; }
+  // 排他边界: 之前的块都已放行到整形器.
+  std::uint32_t sent_through() const {
+    return stage_.empty() ? ids_->next : stage_.front().block_id;
+  }
 
   // 当前生效的攒批上限 (0 = 不等, 立即封).
   //
@@ -312,6 +318,8 @@ class BlockSender {
     std::size_t next = 0;
     std::int64_t sealed_ns = 0;
     SendClass prio = SendClass::kCritical;
+    std::uint32_t block_id = 0;
+    std::uint8_t data_shards = 0;
   };
   std::deque<Staged> stage_;
   SendClass pending_prio_ = SendClass::kCritical;
@@ -320,12 +328,6 @@ class BlockSender {
 
   BlockIdSpace own_ids_;
   BlockIdSpace* ids_ = nullptr;  // 指向 own_ids_ 或上层共享的那个
-  // 最近封出的块号. 只服务交付对账: 发送侧必须能回答"块号 871 是我封的吗",
-  // 否则没法把对端报回的交付前沿翻译成"已定论的块数". 4096 条足够覆盖
-  // 一分钟的高速率; 被挤出时 sealed_id 返回 false, 对账窗口顺势重置.
-  static constexpr std::size_t kIdRing = 4096;
-  std::deque<std::uint32_t> id_ring_;
-  std::uint64_t id_ring_first_ = 0;  // id_ring_.front() 对应的序号
   std::int64_t open_ns_ = 0;
   bool open_ = false;
   std::size_t pending_ = 0;
@@ -341,10 +343,10 @@ class BlockSender {
   // 差值才是真正的观测: 两个累计量相减, 得到的正是这段区间的真实比例,
   // 中间丢了几份反馈也不会算错.
   std::uint32_t last_fb_blocks_ = 0;
-  std::uint32_t last_shards_exp_ = 0;
-  std::uint32_t last_shards_era_ = 0;
-  std::uint32_t last_run_sum_ = 0;
-  std::uint32_t last_run_cnt_ = 0;
+  std::uint64_t last_shards_exp_ = 0;
+  std::uint64_t last_shards_era_ = 0;
+  std::uint64_t last_run_sum_ = 0;
+  std::uint64_t last_run_cnt_ = 0;
   bool fb_any_ = false;
   BlockStats stats_{};
 };
@@ -361,43 +363,41 @@ BlockConfig make_adaptive_critical_config(
     const BlockConfig& stream_cfg,
     std::int64_t parity_gap_ns = kCriticalParityGapNs);
 
-// 发送侧的两本账: 我封了多少块, 对端交了多少块. 相减就是失块率.
-//
-// 这个口径不是从擦除率推的, 而是一次对账. 它唯一的, 也是决定性的优点是
-// **能看见整块全丢**: 片级计数器对"一片都没到"的块完全失明, 而那些块恰恰是
-// 最该被看见的. 分层以后这件事更要紧 — 关键包唯一的失败形态就是全丢.
+// 发送侧已对账的累计值. 交付率只以处于共同结算边界内的可交付块为分母.
 struct LayeredObservation {
   double stream_loss = 0.0;
   double critical_loss = 0.0;
   std::uint64_t crit_lost = 0;
-  // 关键流的片级对账 (pre-FEC), 反馈里原样带回的累计值: 应有片数 / 缺失片数.
-  // 它回答"在 FEC 恢复之前丢了多少", 和 critical_loss (交付对账, post-FEC) 是
-  // 两个不同的问题. 整块全丢不在这个口径里 (接收侧看不到没出现过的块),
-  // 那部分只有 critical_loss 能看见.
-  std::uint32_t crit_expected = 0;
-  std::uint32_t crit_erased = 0;
-  // 关键流的累计交付块数. 单调递增; 窗口丢包用它的差分算,
-  // 不能用 sealed-lost (delivered 追上来时 lost 会变小, 差分下溢).
-  std::uint32_t crit_delivered = 0;
+  // 对端见过的块: 片头声明的片数 / 未到的片数, 不含一片也没到的块.
+  std::uint64_t crit_expected = 0;
+  std::uint64_t crit_erased = 0;
+  std::uint64_t crit_delivered = 0;
   // 连续流片级对账, adaptive 模式下面板/策略共用.
-  std::uint32_t stream_expected = 0;
-  std::uint32_t stream_erased = 0;
+  std::uint64_t stream_expected = 0;
+  std::uint64_t stream_erased = 0;
+  std::uint64_t stream_settled = 0;
+  std::uint64_t stream_delivered = 0;
+  std::uint64_t critical_settled = 0;
+  std::uint64_t sent_shards = 0;
+  std::uint64_t lost_shards = 0;
+  std::uint64_t feedback_received = 0;
+  std::uint64_t feedback_skipped = 0;
 };
 
 // 关键类的自适应副本数: k=1, m 在 0..max_m 之间.
 //
-// 判据直接照目标残损率: 第 m 档在 p > q*^(1/(m+1)) 时不够用. 输入两条口径:
-// 片级 crit_expected/crit_erased 给 p, 交付对账 sealed - crit_delivered 看
-// 整块全丢 (片级看不见). 与连续流控制环不能共用. 推导见 docs/DESIGN.md 的
-// "关键类的控制环: 目标残损率 + 交付前沿"一节.
+// 判据直接照目标残损率: 第 m 档在 p > q*^(1/(m+1)) 时不够用. 片级擦除和块
+// 残损都用实际发送与接收计数. 推导见 docs/DESIGN.md 的"关键类的控制环"一节.
 class CriticalParityController {
  public:
   void configure(std::uint8_t max_m, std::uint16_t target_ppm,
                  std::uint8_t initial_m = 0);
 
-  // settled 是已定论的关键块数 (块号不超过对端最高交付号); 返回 true 表示
+  // settled 是发送边界内已定论的关键块数; 返回 true 表示
   // 这一拍改了 m.
   bool update(std::uint64_t settled, const Feedback& fb, std::int64_t now_ns);
+  void skip_interval(std::uint64_t settled, const Feedback& fb,
+                     std::int64_t now_ns);
 
   std::uint8_t parity() const { return m_; }
   std::uint8_t max_parity() const { return max_m_; }
@@ -423,8 +423,12 @@ class CriticalParityController {
 
   std::uint64_t base_settled_ = 0;
   std::uint32_t base_delivered_ = 0;
-  std::uint32_t base_expected_ = 0;
-  std::uint32_t base_erased_ = 0;
+  std::uint64_t base_expected_ = 0;
+  std::uint64_t base_erased_ = 0;
+  std::uint64_t last_settled_ = 0;
+  std::uint32_t last_delivered_ = 0;
+  std::uint64_t last_erased_ = 0;
+  std::uint64_t clean_blocks_ = 0;
   bool have_base_ = false;
   std::int64_t win_start_ns_ = 0;
   std::int64_t last_change_ns_ = 0;
@@ -451,12 +455,16 @@ class LayeredSender {
            std::int64_t now_ns, std::uint32_t flow_hint = 0);
   int poll(std::int64_t now_ns, std::vector<std::vector<std::uint8_t>>* out);
   int flush(std::int64_t now_ns, std::vector<std::vector<std::uint8_t>>* out);
+  int poll_tagged(std::int64_t now_ns, std::vector<OutFrame>* out);
+  int flush_tagged(std::int64_t now_ns, std::vector<OutFrame>* out);
+  // socket 接受或交给链路丢片模拟后记账. 已在本地丢弃的片不调用.
+  void note_shard_sent(const OutFrame& frame);
+  std::uint32_t sent_through() const;
 
   // 两条流里更早的那个死线.
   std::int64_t next_deadline_ns(std::int64_t now_ns) const;
 
-  // 连续流由 LossMonitor 控制倍率; 关键流由 CriticalParityController 按目标
-  // 残损率与交付前沿控制 0..max_m 副本.
+  // 对齐本端实际发片与对端结算后, 分类别更新两个控制环.
   void on_feedback(const Feedback& fb, std::int64_t now_ns);
 
   BlockSender& stream() { return stream_; }
@@ -476,8 +484,8 @@ class LayeredSender {
   // 静默丢弃是最坏的处理方式, 静默降级至少留下了痕迹.
   std::uint64_t demoted() const { return demoted_; }
   const LayeredObservation& observed() const { return obs_; }
-  // 已被对端前沿覆盖的关键块数 (交付 + 整块全丢). 面板/调试用.
-  std::uint64_t critical_settled() const { return crit_settled_; }
+  std::uint64_t sent_wire_bytes() const { return sent_wire_bytes_; }
+  std::uint64_t critical_settled() const { return obs_.critical_settled; }
   // 仅单测使用.
   bool idle() const;
   bool adaptive() const { return adaptive_; }
@@ -493,7 +501,11 @@ class LayeredSender {
   // budget 非空时与 TCP 流代理共享同一份路径速率估计.
   void enable_pacing(const PaceConfig& cfg, std::int64_t now_ns,
                      std::shared_ptr<LinkBudget> budget = nullptr) {
-    pacer_.configure(cfg, now_ns, std::move(budget));
+    PaceConfig pace = cfg;
+    pace.block_service_ns =
+        std::max<std::int64_t>(0, stream_.config().paced_reassembly_ns -
+                                      stream_.config().reassembly_ns);
+    pacer_.configure(pace, now_ns, std::move(budget));
   }
   void on_rtt_sample(std::int64_t rtt_ns, std::int64_t now_ns) {
     pacer_.on_rtt_sample(rtt_ns, now_ns);
@@ -501,10 +513,6 @@ class LayeredSender {
   const PaceStats& pace_stats() const { return pacer_.stats(); }
 
  private:
-  // 每次封块后把关键类新出现的块号记下来. 顺序很重要: 必须在 add/poll/flush
-  // 之后立刻做, 否则块号记录会落后于实际封块, 前沿推进就会漏块.
-  void sync_critical_ids();
-
   struct AdaptiveFlow {
     FlowDensity density;
     std::int64_t open_ns = 0;
@@ -517,13 +525,11 @@ class LayeredSender {
   void adaptive_flush_due(std::int64_t now_ns);
   void adaptive_flush_all(std::int64_t now_ns);
   double adaptive_loss_est(std::int64_t now_ns);
+  bool critical_bursty(std::int64_t now_ns) const;
   bool congested(std::int64_t now_ns) const {
-    if (!pacer_.enabled()) {
-      return false;
-    }
-    // 整形队列里还有积压也按拥塞处理: 此时多副本只会排在同一条已限速的
-    // 队列里, 把稀疏关键包一起拖住甚至挤掉; 关键流宁可用 k=1 m=0 先上线.
-    return pacer_.congested(now_ns) || pacer_.queue_bytes() > 0;
+    return pacer_.enabled() &&
+           (pacer_.congested(now_ns) || pacer_.paused(now_ns) ||
+            pacer_.stream_delayed(now_ns));
   }
   std::uint8_t adaptive_copies_for(double p, std::int64_t now_ns) const;
   void adaptive_flush_encoding(std::vector<std::vector<std::uint8_t>>& frames,
@@ -538,24 +544,24 @@ class LayeredSender {
   std::unordered_map<std::uint32_t, AdaptiveFlow> aflows_;
   std::uint64_t adaptive_evicted_ = 0;
   // 反馈样本更新时间, 供 adaptive 在两个控制口径之间选较新的一个.
-  std::uint32_t prev_stream_exp_ = 0;
-  std::uint32_t prev_crit_exp_ = 0;
-  std::uint32_t prev_crit_delivered_ = 0;
-  std::uint32_t prev_fb_blocks_ = 0;
-  std::uint32_t prev_fb_blocks_lost_ = 0;
   double stream_obs_fail_ = 0.0;
-  bool stream_obs_have_ = false;
   std::int64_t last_stream_sample_ns_ = -1;
   std::int64_t last_crit_sample_ns_ = -1;
-  // 已封但还没被对端前沿覆盖的关键块号 (递增), 以及已被覆盖的累计数.
-  std::deque<std::uint32_t> crit_ids_;
-  std::uint64_t crit_seen_ = 0;
-  std::uint64_t crit_settled_ = 0;
+  struct SentBlock {
+    std::uint8_t data_shards = 0;
+    std::uint8_t total_shards = 0;
+    std::uint8_t sent = 0;
+    std::uint8_t cls = 0;
+    std::uint32_t bytes = 0;
+  };
+  std::map<std::uint32_t, SentBlock> sent_blocks_;
+  std::uint64_t sent_wire_bytes_ = 0;
+  std::uint32_t sent_history_floor_ = 0;
+  Feedback last_receipt_{};
+  Feedback loss_sample_{};
   std::uint64_t demoted_ = 0;
   LayeredObservation obs_{};
   SendPacer pacer_;
-  std::uint32_t rate_prev_delivered_ = 0;
-  std::uint32_t rate_prev_crit_delivered_ = 0;
   std::int64_t rate_prev_fb_ns_ = -1;
 };
 
@@ -597,6 +603,9 @@ class BlockReceiver {
   // 产出一份观测, 交给对端. 观测在接收侧算, 因为只有这里知道"缺了什么".
   // 调用频率由上层定 (默认 fb_ms=200ms, 可配 10..1000ms), 本层不持有时钟.
   Feedback feedback(std::int64_t now_ns);
+  // 生产反馈用已到期的对端发送边界结算, 使本端计数与对端的发片账对齐.
+  void note_peer_sent_through(std::uint32_t through, std::int64_t now_ns);
+  Feedback wire_feedback(std::int64_t now_ns, std::uint32_t sent_through);
 
   const metrics::Snapshot& snapshot(std::int64_t now_ns) {
     return mon_.snapshot(now_ns);
@@ -625,10 +634,7 @@ class BlockReceiver {
     std::uint64_t seen = 0;
     std::uint8_t arrived = 0;
     std::int64_t open_ns = 0;
-    // 最近一片到达的时刻. 重组超时按"多久没再收到这个块的片"算, 不是从
-    // 首片起算: 发送侧整形后一个块的多片按令牌速率隔开上线, 6 片在低速率下
-    // 能摊过 60ms; 按首片计时会把还在正常到达的块判死. 真丢片时不再有片
-    // 到达, 仍在一个超时周期后判丢, 反馈延迟不被拖长.
+    // 非整形流的超时从最近一片算. 整形流使用有界的首片时限与发送边界.
     std::int64_t last_ns = 0;
     std::int64_t settled_ns = 0;
     std::uint64_t wire = 0;
@@ -644,6 +650,8 @@ class BlockReceiver {
   void settle(Slot* s, bool delivered, std::int64_t now_ns);
   // 观测结算: 宽限期结束时把"这一块收到过几片"记进观测层, 然后释放槽位.
   void finalize(Slot* s, std::int64_t now_ns);
+  std::int64_t incomplete_deadline(const Slot& s) const;
+  void record_receipt(const Slot& s);
 
   // 每类一份累计计数器. 连续流驱动 LossMonitor, 关键流驱动
   // CriticalParityController, 两类分开统计避免把 k=1
@@ -662,8 +670,23 @@ class BlockReceiver {
   std::vector<std::uint8_t> plain_;   // k*s-16 字节, 解密结果
   std::vector<std::uint8_t*> ptr_;
   metrics::LossMonitor mon_;
-  std::uint32_t highest_ok_ = 0;
-  bool have_ok_ = false;
+  struct ReceivedBlock {
+    std::uint64_t seen = 0;
+    std::size_t shard_size = 0;
+    std::uint16_t plain_len = 0;
+    std::uint8_t shards = 0;
+    std::uint8_t k = 0;
+    std::uint8_t cls = 0;
+    bool delivered = false;
+  };
+  struct SendFence {
+    std::uint32_t through;
+    std::int64_t ready_ns;
+  };
+  std::map<std::uint32_t, ReceivedBlock> received_blocks_;
+  std::deque<SendFence> peer_fences_;
+  std::uint32_t peer_ready_through_ = 0;
+  Feedback receipt_{};
   ClassTally tally_[2];
   BlockStats stats_{};
 };

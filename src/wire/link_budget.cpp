@@ -58,15 +58,11 @@ void LinkBudget::configure(const LinkBudgetConfig& cfg, std::int64_t now_ns) {
   configured_ = true;
   peer_key_.clear();
   last_seen_ns_ = now_ns;
-  last_tick_ns_ = now_ns;
-  next_tick_ns_ = now_ns;
-  floss_ = -1.0;
-  probe_.configure(cfg_.probe, now_ns);
   reset_state(now_ns);
 }
 
-void LinkBudget::reset_state(std::int64_t now_ns) {
-  probe_.configure(cfg_.probe, now_ns);
+void LinkBudget::reset_transient(std::int64_t now_ns) {
+  floss_ = -1.0;
   last_backlog_ns_ = 0;
   udp_tx_pending_bytes_ = 0.0;
   udp_recent_bps_ = 0.0;
@@ -76,6 +72,11 @@ void LinkBudget::reset_state(std::int64_t now_ns) {
   last_input_now_ns_ = -1;
   last_tick_ns_ = now_ns;
   next_tick_ns_ = now_ns;
+}
+
+void LinkBudget::reset_state(std::int64_t now_ns) {
+  probe_.configure(cfg_.probe, now_ns);
+  reset_transient(now_ns);
 }
 
 void LinkBudget::begin_session(const std::string& peer_key,
@@ -89,15 +90,7 @@ void LinkBudget::begin_session(const std::string& peer_key,
   if (same) {
     // 同一路径重连: 保留上次容量估计, 清瞬时状态.
     probe_.reset_transient(now_ns);
-    last_backlog_ns_ = 0;
-    udp_tx_pending_bytes_ = 0.0;
-    udp_recent_bps_ = 0.0;
-    udp_stream_active_ = false;
-    tcp_active_ = false;
-    last_input_rtt_ns_ = -1;
-    last_input_now_ns_ = -1;
-    last_tick_ns_ = now_ns;
-    next_tick_ns_ = now_ns;
+    reset_transient(now_ns);
   } else {
     peer_key_ = peer_key;
     reset_state(now_ns);
@@ -259,7 +252,8 @@ double LinkBudget::tcp_budget_bps() const {
   const double usable = rate_bps() * cfg_.usable_share;
   const double raw =
       usable * (udp_stream_active_ ? cfg_.active_split_share : 1.0);
-  const double shared = std::max(cfg_.tcp_min_bps, raw * floss_scale());
+  const double floor = std::min(cfg_.tcp_min_bps, raw);
+  const double shared = std::max(floor, raw * floss_scale());
   return cfg_.tcp_rate_cap_bps > 0.0 ? std::min(shared, cfg_.tcp_rate_cap_bps)
                                      : shared;
 }

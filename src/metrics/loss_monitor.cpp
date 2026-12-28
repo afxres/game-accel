@@ -142,22 +142,6 @@ void LossMonitor::on_shard(std::uint32_t block_id, std::uint8_t index,
   if ((s.seen & bit) != 0) {
     return;  // 重复片, 不算到达
   }
-  // 游程: 相邻两次到达之间缺了几个片, 就是一个多长的连续丢失.
-  // 这是判"随机丢包还是成簇丢包"最直接的量, 与 FEC 档位无关.
-  const int idx = static_cast<int>(index);
-  if (s.arrived > 0 && idx > static_cast<int>(s.last_idx) + 1) {
-    const std::uint64_t missing =
-        static_cast<std::uint64_t>(idx - static_cast<int>(s.last_idx) - 1);
-    run_sum_ += missing;
-    run_count_ += 1;
-    // 累计版另记一份: 接收侧报给发送侧的必须是累计值, 否则"这段时间一条游程
-    // 都没有"和"没有样本"在差值里分不开.
-    snap_.counters.run_sum += missing;
-    snap_.counters.run_count += 1;
-  }
-  if (idx > static_cast<int>(s.last_idx)) {
-    s.last_idx = static_cast<std::int16_t>(idx);
-  }
   s.seen |= bit;
   s.arrived = static_cast<std::uint8_t>(s.arrived + 1);
   if (!s.complete && s.arrived >= s.k) {
@@ -173,6 +157,17 @@ void LossMonitor::resolve(std::uint32_t block_id, bool recovered,
   if (!s.used || s.id != block_id) {
     return;  // 已被挤出环形窗口, 丢掉比算错好
   }
+  // 等宽限期结束再数缺片, 此时片的到达顺序不会改变游程.
+  const std::uint64_t mask =
+      s.n == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << s.n) - 1;
+  const std::uint64_t missing = mask & ~s.seen;
+  const auto erased = static_cast<std::uint64_t>(std::popcount(missing));
+  const auto runs =
+      static_cast<std::uint64_t>(std::popcount(missing & ~(missing << 1)));
+  run_sum_ += erased;
+  run_count_ += runs;
+  snap_.counters.run_sum += erased;
+  snap_.counters.run_count += runs;
   BlockReport r;
   r.id = s.id;
   r.k = s.k;

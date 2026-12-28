@@ -72,18 +72,17 @@ Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-
 
 | 字段 | 量的是什么 | 时点 | 数据来源 | 直通模式 |
 |---|---|---|---|---|
-| `rloss` | 对端看见的块里缺了多少片 | pre-FEC | 对端反馈 (adaptive 为 crit+stream 合计, 非 adaptive 仅 crit) | `-` |
-| `ploss` | 所有外层包的丢失率, 含整块全丢 | pre-FEC | 本端封块数 + 对端反馈对账 | `-` |
-| `closs` | 块层 post-FEC 残余丢包 (adaptive 为两类合计; 非 adaptive 仅关键块) | post-FEC | 对端交付块 / 本端封块数 | `-` |
+| `rloss` | 对端见过的块中, 片头声明的片有多少未到 | pre-FEC | 对端已结算反馈 (两类合计) | `-` |
+| `ploss` | 实际发出的 FEC 片有多少未到, 含整块全丢 | pre-FEC | 同一结算区间的本端发片数与对端收片数 (两类合计) | `-` |
+| `closs` | 可交付的已结算块有多少最终未交付 | post-FEC | 同一结算区间的本端可交付块数与对端交付数 (两类合计) | `-` |
 | `hbloss` | PING/PONG 回收失败率 | 不经过块层 | 本端发 PING, 收 PONG 对账 | 有值 |
-| `floss` | 本端出方向底层数据帧丢失率 (2s 以上窗口, 上限 50%) | pre-FEC | 本端 `tx_frames` 与对端 `rx_frames` 经 PING/PONG 对账 | 有值 (仅 `--tcp` 时采入 `[link]`) |
+| `floss` | 本端出方向底层数据帧丢失率 (2–5s 样本窗口) | pre-FEC | 本端 `tx_frames` 与对端 `rx_frames` 经 PING/PONG 对账 | 有值 (仅 `--tcp` 时采入 `[link]`) |
 | `rtt` | 隧道往返 (日志窗口平均, 默认 10s) | — | PING/PONG | 有值 |
 | `mdev` | 日志窗口内 RTT 标准差 (体感延迟近似) | `--log-ms` 窗口 | 本端 PONG 样本 | 有值 |
 
-恒有 `ploss ≥ rloss`: `rloss` 看不见"整块一片都没到"的块, `ploss` 用发送侧封块数把它
-补回分子和分母. `closs` 是 post-FEC 的残余丢包, 才是用户感知的那个数; FEC 正常时它远
-小于 `rloss` / `ploss`. `hbloss` 是**往返**口径 (PING 去程或 PONG 回程丢都算一次), 单程
-20% 丢包时它接近 36%, 不能和单向的 `rloss` 直接比.
+`ploss` 统计已发片的单向损失, 在途片和本地未发出的片不入账. `rloss` 的分母来自片头,
+因此也会包含见过的块中本地未发出的片. `closs` 的分母要求本端至少发出了 k 片.
+`hbloss` 是**往返**口径 (PING 去程或 PONG 回程丢都算一次), 双向各丢 20% 时它接近 36%.
 
 `rtt` 日志只输出 `--log-ms` 窗口 (默认 10s) 的平均值, 5 秒没有 PONG 视为过期写 `-`;
 瞬时 rtt 与实时曲线在 `ga watch`. `[CABLE]` 的四个丢包字段同样只在 `--log-ms` 窗口内统计,
@@ -91,15 +90,15 @@ Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-
 周期面板默认每 `--log-ms` (10s) 打一行, 采样与 watch 快照按 `min(--stats-ms, --log-ms)` (默认 2s) 刷新;
 连接建立/断开, rekey, 抢占, 空闲退出等事件日志不聚合, 仍然实时输出.
 
-`closs` / `rloss` / `ploss` 都来自块层 (封块计数 + 对端反馈), 不开 `--fec` 的直通链路
-上没有口径, 只能写 `-`. `hbloss` 不吃块层: PING 带序号, 按 PONG 回收率对账, 两种模式
+`closs` / `rloss` / `ploss` 都来自块层; 直通链路或反馈历史不完整的窗口写 `-`.
+`hbloss` 不吃块层: PING 带序号, 按 PONG 回收率对账, 两种模式
 都有值; 最近一发 PING 可能还在路上, 算的时候从分母里扣掉. 纯探测/回显直通链路 1Hz 采样下
 默认 10 秒窗口只有约 10 个样本, 分辨率是 10% 量级; 整形/FEC/中继/TCP 模式 PING 提到 10Hz,
 窗口约 100 个样本. 它回答"链路在不在丢", 不回答精确丢包率.
 
 `floss` 是**出方向**的底层数据帧丢包样本, 不是 TCP 协议自己的丢包: 对端在 PING/PONG 里带回
-它累计收到的帧数, 本端和自己累计发出的帧数对账, 首尾采样至少间隔 2 秒且至少 16 帧才出样本,
-超过 50% 封顶. 它不是日志窗口均值; 只在启用 `--tcp` 时作为 TCP 预算的温和折扣样本进入
+它累计收到的帧数, 本端和自己累计发出的帧数对账, 首尾采样间隔 2–5 秒且至少发出 16 帧才出样本.
+零交付计为 100%; 5 秒没有新样本则过期. 只在启用 `--tcp` 时作为 TCP 预算的折扣依据进入
 `[link]` 并在日志/`--once` 输出, 无 `--tcp` 时整个字段不出现. `ga watch` 的 `HBLOSS`
 列/行始终是 `hbloss`, 不会因为开了 `--tcp` 就切到 `floss`.
 
@@ -125,12 +124,13 @@ fakeTCP 的 CABLE 行不打印 `trunc`; `retx`/`retxB`/`dup` 仅非零时出现.
 
 | 缩写 | 含义 | 缩写 | 含义 |
 |---|---|---|---|
-| `loss` | 连续流 pre-FEC 估计 (纯 `--critical` 时为 `n/a`) | `amp` | 实测倍率 |
-| `red` | 连续流 m/k | `blkmiss` | 对账失块率 |
+| `loss` | 连续流 pre-FEC 估计 (adaptive 无连续流观测时用关键流估计, 无可用观测写 `n/a`) | `amp` | 累计发片字节 / 封块载荷字节 |
+| `red` | 连续流 m/k | `blkmiss` | 连续流已结算块的残损率 |
 | `crit m` | 关键类 当前副本/协商上限 | `blk` | 出块 |
-| `crit A/B` | 关键类 已交付/已定论 (差值 = 整块全丢) | `shard` | 片 |
+| `crit A/B` | 关键类 已交付/已结算 | `shard` | 封出的片数 |
 | `fb` | 反馈份数 | `mchg` | 改档次数 (流+关键) |
-| `rxm` | 对端在本方向实际发的校验片数 (下行 m) | `rxblk` | 回向收到块 |
+| `fbskip` | 无法对账的反馈区间数 (非零时显示) | `dlv` | 连续流已交付/已结算 |
+| `rxm` | 最近成功解码的下行块声明的校验片数 (连续流/关键类) | `rxblk` | 回向收到块 |
 | `lost` | 丢块 | `auth` | 认证失败 |
 | `simdrop` | 模拟丢片 | `hold` | 流攒批 (生效上限) |
 | `gap` | 流间隔 | `pace` | 发送整形当前速率估算 (自动 Kbps/Mbps; stream 桶按 UDP/TCP 活跃份额补给: 单边 0.70R 或与活跃 TCP 平分 0.45R) |
@@ -148,11 +148,11 @@ fakeTCP 的 CABLE 行不打印 `trunc`; `retx`/`retxB`/`dup` 仅非零时出现.
 
 | 字段 | 含义 | 字段 | 含义 |
 |---|---|---|---|
-| `rate` | 全局探测速率 R (自动 Kbps/Mbps) | `bo` | 探测环乘性退让次数 |
+| `rate` | 本端出方向探测速率 R (自动 Kbps/Mbps) | `bo` | 探测环乘性退让次数 |
 | `rtt_base` | RTT 低基线 (60s 长期窗口 P5, ms; `-` 为尚无样本) | `thr` | 当前 RTT 越线阈值 (P95 高包络 + 固定余量与串行化项, ms) |
 | `jit` | 探测抖动 (相邻合格样本差绝对值的 EWMA, ms; 样本不足时 `-`, `0.00ms` 是合法零抖动; 只作诊断) | `udp_cap` | 当前 UDP stream 上限 (TCP 无活跃流 0.70R, 有活跃流 0.45R) |
 | `udp_tx` | 最近 UDP stream 发送速率 EWMA (自动) | `tcp` | 当前 TCP 生效预算 (UDP stream 空闲 0.90R, 活跃 0.45R, 含丢包折扣与 `--tcp-rate-kbps` 硬上限) |
-| `floss` | 最近一次出方向底层数据帧丢包样本 (PING/PONG 对账, 2s 以上窗口, 上限 50%; 仅启用 `--tcp` 时显示该字段; 无样本写 `-`) | `paused` | 距解除暂停剩余 (ms) |
+| `floss` | 最近有效的出方向底层数据帧丢包样本 (仅启用 `--tcp` 时显示, 无样本写 `-`) | `paused` | 距解除暂停剩余 (ms) |
 | `cong` | 距拥塞保持结束剩余 (ms) | `drop` | 直通中继整形队列丢弃 stream/critical (仅直通中继行) |
 
 `[tcp]` 的 `g` 与这里 `rate` 是同一份探测速率, `[FEC]` 的 `pace` 是同一值 (同样自动选单位).
@@ -185,7 +185,7 @@ fakeTCP 的 CABLE 行不打印 `trunc`; `retx`/`retxB`/`dup` 仅非零时出现.
 | `expired` | 空闲超时回收的流 | `accepted` | 静态 TCP 映射 accept 到的本地连接数 |
 | `acceptfail` | accept 真错误次数 | | |
 
-`bad` / `trunc` 在入口行也出现, `dlv` 在块层行出现但口径不同 (`[CABLE]` 是交付帧数, `[FEC]` 是交付块数/封块数). `[tcp-forward]` 只报
+`bad` / `trunc` 在入口行也出现, `dlv` 在块层行出现但口径不同 (`[CABLE]` 是交付帧数, `[FEC]` 是交付块数/已结算块数). `[tcp-forward]` 只报
 监听入口 (`maps` / `accepted` / `acceptfail`), 每条连接的 open/fail/full/idle 与流量都记在同一条
 `[tcp]` 面板里. `[rekey]` 行的 `init` / `promoted` / `failed` (服务端) 与 `started` /
 `promoted` / `fallback` (客户端) 是次数, 不是缩写.
@@ -239,7 +239,7 @@ fakeTCP 的 CABLE 行不打印 `trunc`; `retx`/`retxB`/`dup` 仅非零时出现.
 | `k` / `n` | 每块数据片 / 总片数 | `m` | 校验片数 |
 | `ovh` | 冗余开销 m/k (百分比或小数) | `blk` | 块; `blk_ms` 块填充延迟 (ms) |
 | `blkmiss` | 块失效率 | `obs_blkmiss` / `pred_blkmiss` | 实测 / 二项模型预测块失效率 |
-| `obs_erase` / `line_erase` | 实测 / 线路片擦除率 | `pre_FEC` / `post_FEC` | 编码前 / 交付后失块率 |
+| `obs_erase` / `line_erase` | 实测 / 线路片擦除率 | `pre_FEC` / `post_FEC` | 恢复前片擦除率 / 恢复后数据片残损率 |
 | `slow` | 慢 EWMA 片擦除率 | `tx_est` | 发送侧由反馈学到的擦除率估计 |
 | `clump` | 聚集度 (平均游程 / 期望游程) | `clustered` | 成簇 (超过阈值, 二项模型失真) |
 | `fill50` / `fill95` | 块内填充延迟 p50 / p95 (ms) | `fill_p50` / `fill p50` | 同上 p50 (ms) |
@@ -247,7 +247,7 @@ fakeTCP 的 CABLE 行不打印 `trunc`; `retx`/`retxB`/`dup` 仅非零时出现.
 | `dec` | 控制环决策原因 (见下) | `total` | 汇总 |
 | `rec` / `lost` | 恢复 / 不可解块数 | `exp` / `rx` | 期望 / 到达片数 |
 | `erase` | 擦除片数 | `mean loss run` | 平均丢失游程 (片) |
-| `blk_tx/rx` | 发出 / 收到块数 | `blkmiss_sum` | 交付领先结算时的累计失块率 |
+| `blk_tx/rx` | 发出 / 收到块数 | `blkmiss_sum` | 仿真中接收侧见过且已结算的块的累计失块率 |
 | `ilv` | 交织深度 | `ilv_table` | 交织对比表模式 |
 | `d` | 交织深度 (表列) | `hold_mean` / `hold_max` | 交织暂存均值 / 最坏 (ms) |
 | `owd` | 单向时延 (ms) | `fb` | 反馈帧 / 反馈周期 |

@@ -6,18 +6,36 @@
 // 链路观测窗口与对账口径. 面板和 watch 共用这一份, 口径漂了不会报错,
 // 只会让日志和实时图给出两个数.
 
-using ga::tunnel::delivered_of;
 using ga::tunnel::LinkMetrics;
 using ga::tunnel::LinkWindow;
 using ga::tunnel::RttMdev;
 using ga::tunnel::update_link_metrics;
 
 TEST_SUITE("link_metrics") {
-  TEST_CASE("delivered_of 按比例反推交付块数") {
-    CHECK(delivered_of(0, 0.5) == 0);
-    CHECK(delivered_of(100, 0.1) == 90);
-    CHECK(delivered_of(10, 0.0) == 10);
-    CHECK(delivered_of(10, 1.0) == 0);
+  TEST_CASE("零交付进入 floss, 空载与乱序回报不会延长样本寿命") {
+    constexpr std::int64_t sec = 1'000'000'000;
+    ga::tunnel::PeerFrameLoss loss;
+    loss.report(0, 100, 100);
+    loss.report(sec, 100, 130);
+    loss.report(2 * sec, 100, 130);
+    double ratio = -1.0;
+    REQUIRE(loss.loss(2 * sec, &ratio));
+    CHECK(ratio == doctest::Approx(1.0));
+
+    loss.report(3 * sec, 99, 130);
+    REQUIRE(loss.loss(3 * sec, &ratio));
+    CHECK(ratio == doctest::Approx(1.0));
+
+    // t=0 仍可作差分基线, 但没有新帧时不能刷新已经采到的 100%.
+    loss.report(4 * sec, 100, 130);
+    loss.report(6 * sec, 100, 130);
+    REQUIRE(loss.loss(6 * sec, &ratio));
+    CHECK(ratio == doctest::Approx(1.0));
+    CHECK_FALSE(loss.loss(8 * sec, &ratio));
+
+    loss.report(8 * sec, 120, 150);
+    REQUIRE(loss.loss(8 * sec, &ratio));
+    CHECK(ratio == doctest::Approx(0.0));
   }
 
   TEST_CASE("LinkWindow 按 log 窗口平均 rtt, 瞬时速率用相邻采样") {
@@ -31,9 +49,9 @@ TEST_SUITE("link_metrics") {
                         2'000'000'000, &m);
 
     CHECK(win.has_span());
-    CHECK(m.rtt_10s_ms == doctest::Approx(25.0));  // (20 + 30) / 2
-    CHECK(m.tx_mbps == doctest::Approx(16.0));     // Δ2MB / 1s
-    CHECK(m.rx_mbps == doctest::Approx(32.0));     // Δ4MB / 1s
+    CHECK(m.rtt_10s_ms == doctest::Approx(25.0));   // (20 + 30) / 2
+    CHECK(m.tx_mbps == doctest::Approx(16.0));      // Δ2MB / 1s
+    CHECK(m.rx_mbps == doctest::Approx(32.0));      // Δ4MB / 1s
     CHECK(m.tx_avg_mbps == doctest::Approx(12.0));  // Δ3MB / 2s
     CHECK(m.rx_avg_mbps == doctest::Approx(24.0));  // Δ6MB / 2s
     // 直通模式没有块层, 三个块层丢包字段必须保持未知.
@@ -50,8 +68,8 @@ TEST_SUITE("link_metrics") {
     win.configure(1000, 2000);
     LinkMetrics m;
     update_link_metrics(nullptr, &win, 0, 0, 10.0, 0, 0, 0, &m);
-    update_link_metrics(nullptr, &win, 10, 9, 20.0, 1000, 2000,
-                        1'000'000'000, &m);
+    update_link_metrics(nullptr, &win, 10, 9, 20.0, 1000, 2000, 1'000'000'000,
+                        &m);
     CHECK_FALSE(win.has_span());
     CHECK_FALSE(m.hbloss_10s_known);
   }
@@ -96,7 +114,7 @@ TEST_SUITE("link_metrics") {
     const auto r = probe_loss(10, 8);
     CHECK(r.known);
     CHECK(r.value == doctest::Approx(1.0 / 9.0));  // 9 个已定论, 丢 1
-    const auto capped = probe_loss(5, 99);  // 回收数超过已定论数: 夹住
+    const auto capped = probe_loss(5, 99);         // 回收数超过已定论数: 夹住
     CHECK(capped.known);
     CHECK(capped.value == doctest::Approx(0.0));
   }

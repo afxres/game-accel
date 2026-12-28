@@ -165,7 +165,7 @@ RttThresholdSampleResult RttThresholdModel::add_sample(
   }
   // 先用历史长期包络判定当前样本, 分类后再把合格样本写进长期窗口, 避免
   // 当前尖刺把自己的阈值撑大.
-  update_long_stats(now_ns);
+  const bool long_fresh = update_long_stats(now_ns);
   const bool reacquiring = reacquire_left_ > 0;
   const bool envelope_ready = long_ready_ && !reacquiring;
   const std::int64_t serial_slack = slack_and_serial_ns(rate_bps, frame_bytes);
@@ -255,7 +255,9 @@ RttThresholdSampleResult RttThresholdModel::add_sample(
     // 启动/再捕获 bootstrap 阶段全收, 让长期包络先看到完整分布; 稳定后
     // 只收空载的非 high 样本, 活跃期即使暂时没越线的样本也不进包络,
     // 否则持续排队会把 P95 一点点抬上去, 阈值被自己撑大后失去退让.
-    const bool eligible = !envelope_ready || (!active && !res.high);
+    // 空载统计过期后允许用新的空载样本重建, 活跃样本仍不能抬高旧基线.
+    const bool eligible =
+        !envelope_ready || (!active && (!long_fresh || !res.high));
     if (eligible) {
       long_t_[long_next_] = now_ns;
       long_v_[long_next_] = rtt_ns;
@@ -277,15 +279,9 @@ RttThresholdSampleResult RttThresholdModel::add_sample(
   return res;
 }
 
-void RttThresholdModel::update_long_stats(std::int64_t now_ns) {
+bool RttThresholdModel::update_long_stats(std::int64_t now_ns) {
   if (long_count_ == 0 || cfg_.long_min_samples == 0) {
-    long_ready_ = false;
-    long_base_ns_ = 0;
-    long_peak_ns_ = 0;
-    long_median_ns_ = 0;
-    long_mean_ns_ = 0;
-    long_sigma_ns_ = 0;
-    return;
+    return false;
   }
   const std::int64_t cutoff =
       now_ns > cfg_.long_window_ns ? now_ns - cfg_.long_window_ns : 0;
@@ -299,13 +295,7 @@ void RttThresholdModel::update_long_stats(std::int64_t now_ns) {
     }
   }
   if (n < cfg_.long_min_samples) {
-    long_ready_ = false;
-    long_base_ns_ = 0;
-    long_peak_ns_ = 0;
-    long_median_ns_ = 0;
-    long_mean_ns_ = 0;
-    long_sigma_ns_ = 0;
-    return;
+    return false;
   }
   std::sort(vals.begin(), vals.begin() + static_cast<std::ptrdiff_t>(n));
   const std::int64_t median =
@@ -330,6 +320,7 @@ void RttThresholdModel::update_long_stats(std::int64_t now_ns) {
       static_cast<std::int64_t>(std::llround(sum / static_cast<double>(n)));
   long_sigma_ns_ = sigma;
   long_ready_ = true;
+  return true;
 }
 
 void RttThresholdModel::rebase_from_shift_window(std::int64_t now_ns) {
