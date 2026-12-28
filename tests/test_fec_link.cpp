@@ -632,13 +632,15 @@ TEST_CASE("旧 stream 残损样本过期后, 密集流会再试 RS") {
     const auto shards = link.a.send(now + 4 * kMs);
     REQUIRE(shards.size() == 6);
     for (std::size_t index = 0; index < shards.size(); ++index) {
-      if (index != 2 || i % 5 != 0) {
+      // 80% 整块丢失: 旧样本新鲜时 4 副本比 RS 更省出线字节, 用来验证
+      // 旧样本过期后不会永久锁在副本路径.
+      if (index != 2 || i % 5 == 0) {
         link.b.rx.feed(shards[index], now + 4 * kMs, &plain, nullptr);
       }
     }
   }
   link.settle(kStart + 200 * kMs);
-  REQUIRE(link.a.tx.observed().stream_loss == doctest::Approx(0.20));
+  REQUIRE(link.a.tx.observed().stream_loss == doctest::Approx(0.80));
 
   const Datagram pkt(120, 0x85);
   auto run_dense = [&](std::int64_t start, std::uint32_t flow) {

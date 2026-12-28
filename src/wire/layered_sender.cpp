@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 #include "fec/block_codec.h"
@@ -316,46 +317,49 @@ void LayeredSender::adaptive_flush_encoding(
       static_cast<int>(fec::kMaxTotalShards) - static_cast<int>(kk);
   const std::uint8_t max_ms = static_cast<std::uint8_t>(
       std::max(0, std::min(static_cast<int>(scfg.max_m), max_ms_room)));
-  bool stream_meets = false;
-  while (true) {
-    if (binom_block_fail(k_s, ms, p) <= q) {
-      stream_meets = true;
-      break;
-    }
-    if (ms >= max_ms) {
-      break;
-    }
+  while (binom_block_fail(k_s, ms, p) > q && ms < max_ms) {
     ++ms;
   }
   const double fail_s = stream_ok ? binom_block_fail(k_s, ms, p) : 2.0;
   const std::uint64_t cost_s =
       stream_ok ? static_cast<std::uint64_t>(k_s + ms) * (outer + s_s) : ~0ull;
 
-  // 流块是在极短时间内连发的, 成簇丢包时 RS 的 k-of-n 往往整块一起丢;
-  // 实测残损高于目标时及时退回副本, 不能继续相信独立擦除模型.
-  const bool stream_failing = fresh_sample(last_stream_sample_ns_, now_ns) &&
-                              stream_obs_fail_ > std::max(q * 2.0, 0.003);
-  const bool stream_blocked = stream_failing || critical_bursty(now_ns);
+  // 成簇丢包时不能只看"谁的残损更低"就无脑退回副本: 4 份副本把出线
+  // 字节放大到 4x, 密集 bulk 在高丢包链路上会长期锁死在副本上, 交织+
+  // RS 根本没有机会生效. 这里按"每交付一份块要花多少出线字节"比较:
+  // cost / (1 - fail); 只有 stream 真的坏到副本更省字节, 或 stream
+  // 装不进块时才退回副本. 新鲜的实际 stream 残损作为模型下界, 避免
+  // 独立擦除模型在成簇链路上低估 stream 失败率.
+  double stream_fail = fail_s;
+  if (fresh_sample(last_stream_sample_ns_, now_ns)) {
+    stream_fail = std::max(stream_fail, std::clamp(stream_obs_fail_, 0.0, 1.0));
+  }
+  const double inf = std::numeric_limits<double>::infinity();
+  const auto wire_per_delivered = [inf](std::uint64_t cost, double fail) {
+    if (fail >= 1.0 || cost == ~std::uint64_t{0}) {
+      return inf;
+    }
+    return static_cast<double>(cost) / (1.0 - fail);
+  };
+  const double eff_s = wire_per_delivered(cost_s, stream_fail);
+  const double eff_c = copies_ok ? wire_per_delivered(cost_c, fail_c) : inf;
+
   bool use_stream = false;
   if (!copies_ok) {
     use_stream = stream_ok;
-  } else if (!stream_ok || stream_blocked) {
+  } else if (!stream_ok) {
     use_stream = false;
   } else {
     const bool copies_meets = fail_c <= q;
+    const bool stream_meets = stream_fail <= q;
     if (stream_meets && !copies_meets) {
       use_stream = true;
-    } else if (!stream_meets && copies_meets) {
-      use_stream = false;
     } else if (stream_meets && copies_meets) {
       // 字节差距 5% 以内偏向 k=1 副本: 对突发丢包更稳.
       use_stream = cost_s * 100u < cost_c * 95u;
-    } else if (fail_s < fail_c) {
-      use_stream = true;
-    } else if (fail_s > fail_c) {
-      use_stream = false;
     } else {
-      use_stream = cost_s < cost_c;
+      // 包括"只有副本达标"和"两边都不达标": 都不能绕过出线字节成本.
+      use_stream = eff_s <= eff_c;
     }
   }
 

@@ -67,7 +67,7 @@ void print_block_panel(const char* who, double elapsed_s,
   std::printf(
       "%s loss %s  amp %.2fx  red m=%u/%u (%.0f%%)  crit m=%u/%u  "
       "dlv %llu/%llu (blkmiss %5.2f%%)  crit %llu/%llu  hold %.2fms / gap "
-      "%.2fms\n",
+      "%.2fms  ilv %u/%u  crit_gap %.1fms\n",
       head1, loss_str, amp, static_cast<unsigned>(m), static_cast<unsigned>(k),
       k > 0 ? 100.0 * static_cast<double>(m) / static_cast<double>(k) : 0.0,
       static_cast<unsigned>(cm), static_cast<unsigned>(ctl.max_parity()),
@@ -77,7 +77,10 @@ void print_block_panel(const char* who, double elapsed_s,
       static_cast<unsigned long long>(obs.crit_delivered),
       static_cast<unsigned long long>(obs.critical_settled),
       static_cast<double>(tx->stream().hold_limit_ns()) / 1e6,
-      static_cast<double>(st.gap_ns) / 1e6);
+      static_cast<double>(st.gap_ns) / 1e6,
+      static_cast<unsigned>(tx->active_interleave()),
+      static_cast<unsigned>(tx->interleave_max()),
+      static_cast<double>(tx->critical().config().parity_gap_ns) / 1e6);
   // mchg 是两类的改档次数; rxm 是最近成功解码的下行块声明的校验片数.
   const auto& ps = tx->pace_stats();
   char pace_buf[24];
@@ -112,6 +115,10 @@ void print_block_panel(const char* who, double elapsed_s,
   if (tx->stream_fec_cap_changes() > 0) {
     std::printf("  capchg %llu",
                 static_cast<unsigned long long>(tx->stream_fec_cap_changes()));
+  }
+  if (tx->interleave_changes() > 0) {
+    std::printf("  ilvchg %llu",
+                static_cast<unsigned long long>(tx->interleave_changes()));
   }
   std::putchar('\n');
   std::fflush(stdout);

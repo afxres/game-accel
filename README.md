@@ -133,6 +133,8 @@ fakeTCP 的 CABLE 行不打印 `trunc`; `retx`/`retxB`/`dup` 仅非零时出现.
 | `rxm` | 最近成功解码的下行块声明的校验片数 (连续流/关键类) | `rxblk` | 回向收到块 |
 | `lost` | 丢块 | `auth` | 认证失败 |
 | `simdrop` | 模拟丢片 | `hold` | 流攒批 (生效上限) |
+| `ilv` | 当前交织深度/协商上限 | `crit_gap` | 关键类相邻副本当前间隔 (ms) |
+| `capchg` | stream m 被速率/队列压力压制的切换次数 (非零时显示) | `ilvchg` | 自适应交织深度切换次数 (非零时显示) |
 | `gap` | 流间隔 | `pace` | 发送整形当前速率估算 (自动 Kbps/Mbps; stream 桶按 UDP/TCP 活跃份额补给: 单边 0.70R 或与活跃 TCP 平分 0.45R) |
 | `q` | 整形队列积压字节 | `drop` | 整形队列丢弃 (stream/critical) |
 | `bko` | 乘性退让次数 (RTT 越线或 RTT 样本过期; 共享预算关闭交付比判据) | | |

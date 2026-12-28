@@ -260,7 +260,7 @@ TEST_SUITE("adaptive relay sender") {
         snd->critical().stats().crit_shards + snd->stream().stats().shards;
     const std::uint64_t blocks =
         snd->critical().stats().crit_blocks + snd->stream().stats().blocks;
-    CHECK(blocks >= 20);
+    CHECK(blocks >= 15);
     CHECK(shards > blocks);  // 至少有些块带了校验片, 不是 m=0 裸发
   }
 
@@ -414,7 +414,7 @@ TEST_SUITE("adaptive relay sender") {
     CHECK(saw_b);
   }
 
-  TEST_CASE("高丢包密集池直接选 k=1 副本而非块编码") {
+  TEST_CASE("高丢包密集池优先走块编码, 不退回 4 份副本") {
     SessionPair f;
     REQUIRE(f.ready);
     BlockConfig sc = adaptive_cfg();
@@ -435,10 +435,38 @@ TEST_SUITE("adaptive relay sender") {
     snd->poll(t0 + 5'000'000, &out);
     snd->poll(t0 + 6'000'000, &out);
     snd->poll(t0 + 7'000'000, &out);
-    CHECK(snd->stream().stats().blocks == 0);
-    CHECK(snd->critical().stats().crit_blocks == base_blocks + 5);
-    CHECK(snd->critical().stats().crit_shards == base_shards + 15);
+    // 高丢包时 RS 块编码每交付字节仍比 4 份副本省出线流量, 不能被
+    // 残损目标的单指标退回锁死在副本上.
+    CHECK(snd->stream().stats().blocks >= 1);
+    // 新 flow 首个稀疏包仍可走关键类 (1 块 + 其副本), 后续密集包必须
+    // 合并进 stream 块, 而不是 5 个包各自变成 4 份副本.
+    CHECK(snd->critical().stats().crit_blocks == base_blocks + 1);
+    CHECK(snd->critical().stats().crit_shards == base_shards + 3);
     CHECK(snd->idle());
+  }
+
+  TEST_CASE("小帧副本比块编码更省字节时仍走副本") {
+    SessionPair f;
+    REQUIRE(f.ready);
+    BlockConfig sc = adaptive_cfg();
+    sc.k = 1;
+    auto snd = std::make_unique<LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    const std::int64_t t0 = 5'900'000'000;
+    setup_adaptive_loss(*snd, 0.15, t0);
+    const std::uint64_t base_blocks = snd->critical().stats().crit_blocks;
+    const std::vector<std::uint8_t> pkt(8, 0x43);
+    std::vector<std::vector<std::uint8_t>> out;
+    // 首包稀疏直发, 第二个快包因流已出现按密集进入池, 到期后单帧比较:
+    // 8B 小帧的 k=1 块仍需 64B shard_min 填充, 3 份副本反而更省.
+    snd->add(ga::fec::kAdaptiveMode, pkt, t0, 7);
+    snd->poll(t0, &out);
+    snd->add(ga::fec::kAdaptiveMode, pkt, t0 + 1'000'000, 7);
+    snd->poll(t0 + 1'000'000, &out);
+    out.clear();
+    snd->poll(t0 + 6'000'000, &out);
+    CHECK(snd->stream().stats().blocks == 0);
+    CHECK(snd->critical().stats().crit_blocks == base_blocks + 2);
   }
 
   TEST_CASE("低丢包直发路径的超大帧降级并计数") {
