@@ -640,9 +640,11 @@ UDP stream 活跃时沿用 0.70R 上限 (再留 20% R 的 critical/队列余量;
 **实际出线字节统一记账**: `SendPacer` 按实际发出的片上/记录帧字节(含外层头, tag 与 FEC 副本)
 记入 `LinkBudget` 的 critical/stream 类, TCP 转发回调按封好的记录帧实际字节记入 TCP 类;
 三类各自维护 200ms 时间常数的 EWMA (`udp_tx` 只展示 stream 类, 快照另带 critical/tcp 用量).
-**低需求份额借用**: 两边都活跃且 UDP stream 实际出线持续低于名义份额的 25% 时,
-UDP 上限收窄到名义份额的 25% 作为探针余量, 其余借给 TCP (两边上限之和仍不超过 usable);
-TCP 被 floss 折扣或 `--tcp-rate-kbps` 压低时, 未用份额反向借给 UDP stream 上限.
+**低需求份额借用**: 需求与容量分开记账: stream 侧在入队时记提供的线上字节需求
+(含随后因队列满/暂停被丢弃的帧), 实际出线字节单记 EWMA; 只有 TCP 有需求且 stream
+提供需求持续低于名义份额的 25% 时, 才把 UDP 上限收窄到名义份额的 25% 作为探针余量,
+其余借给 TCP (两边上限之和仍不超过 usable). 暂停或拥塞导致实际出线掉低但提供需求
+仍在时不借用; TCP 被 floss 折扣或 `--tcp-rate-kbps` 压低时, 未用份额反向借给 UDP.
 TCP 预算再按 `floss` (PING/PONG 对账出的本端出方向底层数据帧丢包样本) 温和折扣
 (>=3% / >=8% / >=15% 分别 x0.90 / 0.75 / 0.50) 并守住
 64 kbps 地板 (不超过分到的份额). 显式 `--tcp-rate-kbps N` 是 TCP 生效预算的硬上限,

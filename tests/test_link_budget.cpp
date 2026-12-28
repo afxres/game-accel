@@ -85,23 +85,36 @@ TEST_CASE("LinkBudget: 实际出线字节分类记账并让闲置份额借用") 
   CHECK(capped.tcp_budget_bps() == doctest::Approx(500'000.0));
   CHECK(capped.udp_stream_bps() == doctest::Approx(2'800'000.0));
 
-  // UDP 实际出线持续远低于名义份额时, TCP 借走闲置部分; UDP 用量起来后归还.
+  // stream 实际提供的需求持续远低于名义份额时, TCP 借走闲置部分;
+  // 需求起来后归还. 暂停/拥塞让实际出线掉低但需求仍在时不能误判成低需求.
   LinkBudget borrow;
   borrow.configure(LinkBudget::default_config(), 0);
   borrow.set_udp_stream_active(true);
   borrow.set_tcp_active(true);
-  borrow.note_wire_bytes(ga::wire::LinkTrafficClass::kStream, 1000);
+  borrow.note_stream_demand(1000);
+  borrow.note_wire_bytes(ga::wire::LinkTrafficClass::kStream, 0);
   borrow.tick(100 * kMs);
+  CHECK(borrow.stream_demand_bps() > 0.0);
+  CHECK(borrow.stats(100 * kMs).stream_demand_bps ==
+        doctest::Approx(borrow.stream_demand_bps()));
   CHECK(borrow.tcp_budget_bps() > 3'000'000.0);
   CHECK(borrow.udp_stream_bps() > 0.0);
   CHECK(borrow.tcp_budget_bps() + borrow.udp_stream_bps() <=
         doctest::Approx(4'000'000.0 * 0.90));
-  borrow.note_wire_bytes(ga::wire::LinkTrafficClass::kStream, 100'000);
+  // 实际出线为 0 但需求很高: TCP 不得借用.
+  borrow.note_stream_demand(200'000);
   borrow.tick(200 * kMs);
-  borrow.note_wire_bytes(ga::wire::LinkTrafficClass::kStream, 100'000);
-  borrow.tick(300 * kMs);
-  CHECK(borrow.tcp_budget_bps() == doctest::Approx(1'800'000.0));
+  CHECK(borrow.stream_demand_bps() > 1'000'000.0);
+  CHECK(borrow.udp_recent_bps() == doctest::Approx(0.0));
+  CHECK(borrow.tcp_budget_bps() < 2'000'000.0);
   CHECK(borrow.udp_stream_bps() == doctest::Approx(1'800'000.0));
+  // 需求消退后重新借用.
+  for (int i = 3; i <= 9; ++i) {
+    borrow.note_stream_demand(1000);
+    borrow.tick(i * 100 * kMs);
+  }
+  CHECK(borrow.stream_demand_bps() < 500'000.0);
+  CHECK(borrow.tcp_budget_bps() > 3'000'000.0);
 }
 
 TEST_CASE("LinkBudget: 有积压 + 干净 RTT 才抬速, 空闲不涨") {

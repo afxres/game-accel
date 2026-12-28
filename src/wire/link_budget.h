@@ -39,6 +39,7 @@ struct LinkBudgetStats {
   // 平分时 0.45R.
   double udp_cap_bps = 0.0;
   double udp_recent_bps = 0.0;
+  double stream_demand_bps = 0.0;
   double critical_recent_bps = 0.0;
   double tcp_recent_bps = 0.0;
   // 当前 TCP 生效预算: 共享分配 * floss 折扣, 地板不超过分到的份额,
@@ -125,8 +126,11 @@ class LinkBudget {
   // 有发送积压 (UDP stream 队列非空, TCP 可读数据被令牌/窗口卡住).
   void note_backlog(std::int64_t now_ns);
   void note_udp_stream_tx(std::size_t bytes, std::int64_t now_ns);
-  // 实际出线字节统一记账入口. 按 tick 周期折算 EWMA, 供预算借用和面板使用.
+  // 实际出线字节统一记账入口. 按 tick 周期折算 EWMA, 供面板与用量观测.
   void note_wire_bytes(LinkTrafficClass cls, std::size_t bytes);
+  // stream 侧提供的线上字节需求 (入队即记, 含随后因队列/暂停被丢弃的帧).
+  // 需求与容量分开: 暂停或拥塞导致实际出线低时不能被当成低需求让出份额.
+  void note_stream_demand(std::size_t bytes);
   void note_frame_bytes(std::size_t bytes);
 
   // 主循环每轮调用; 内部按 tick_ns 节流. 处理 UDP 用量衰减与抬速.
@@ -142,6 +146,7 @@ class LinkBudget {
   // 的未用份额里借用; UDP 实际出线低需求时保留探针余量, 其余借给 TCP.
   double udp_stream_bps() const;
   double udp_recent_bps() const;
+  double stream_demand_bps() const;
   double critical_recent_bps() const;
   double tcp_recent_bps() const;
   // 当前 TCP 生效预算: UDP stream 闲置时 0.90R, 活跃时按共享份额, 再从
@@ -176,7 +181,9 @@ class LinkBudget {
   std::int64_t last_backlog_ns_ = 0;
   double wire_pending_bytes_[3] = {0.0, 0.0, 0.0};
   double wire_recent_bps_[3] = {0.0, 0.0, 0.0};
-  bool udp_usage_known_ = false;
+  double stream_demand_pending_bytes_ = 0.0;
+  double stream_demand_recent_bps_ = 0.0;
+  bool stream_demand_known_ = false;
   bool udp_stream_active_ = false;
   bool tcp_active_ = false;
   double floss_ = -1.0;

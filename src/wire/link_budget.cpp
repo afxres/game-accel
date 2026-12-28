@@ -68,7 +68,9 @@ void LinkBudget::reset_transient(std::int64_t now_ns) {
     wire_pending_bytes_[i] = 0.0;
     wire_recent_bps_[i] = 0.0;
   }
-  udp_usage_known_ = false;
+  stream_demand_pending_bytes_ = 0.0;
+  stream_demand_recent_bps_ = 0.0;
+  stream_demand_known_ = false;
   udp_stream_active_ = false;
   tcp_active_ = false;
   last_input_rtt_ns_ = -1;
@@ -151,6 +153,10 @@ void LinkBudget::note_wire_bytes(LinkTrafficClass cls, std::size_t bytes) {
   }
 }
 
+void LinkBudget::note_stream_demand(std::size_t bytes) {
+  stream_demand_pending_bytes_ += static_cast<double>(bytes);
+}
+
 void LinkBudget::note_frame_bytes(std::size_t bytes) {
   probe_.note_frame_bytes(bytes);
 }
@@ -171,14 +177,22 @@ void LinkBudget::tick(std::int64_t now_ns) {
     for (int i = 0; i < 3; ++i) {
       const double pending = wire_pending_bytes_[i];
       wire_pending_bytes_[i] = 0.0;
-      if (i == static_cast<int>(LinkTrafficClass::kStream) && pending > 0.0) {
-        udp_usage_known_ = true;
-      }
       const double inst_bps = pending * 8.0 / dt_s;
       wire_recent_bps_[i] += alpha * (inst_bps - wire_recent_bps_[i]);
       if (wire_recent_bps_[i] < 1.0) {
         wire_recent_bps_[i] = 0.0;
       }
+    }
+    const double demand_pending = stream_demand_pending_bytes_;
+    stream_demand_pending_bytes_ = 0.0;
+    if (demand_pending > 0.0) {
+      stream_demand_known_ = true;
+    }
+    const double demand_inst = demand_pending * 8.0 / dt_s;
+    stream_demand_recent_bps_ +=
+        alpha * (demand_inst - stream_demand_recent_bps_);
+    if (stream_demand_recent_bps_ < 1.0) {
+      stream_demand_recent_bps_ = 0.0;
     }
   }
   const bool active = last_backlog_ns_ != 0 &&
@@ -221,9 +235,11 @@ LinkBudget::Allocation LinkBudget::allocation() const {
   const double usable = rate * cfg_.usable_share;
   const double alone = rate * cfg_.udp_stream_share;
   const double nominal = usable * cfg_.active_split_share;
+  // 用 stream 提供的需求而不是实际出线判断是否低需求: 暂停/拥塞时实际
+  // 出线会掉到 0, 但那不是需求消失, 不能把份额借给 TCP 加剧排队.
   const bool udp_low_demand =
-      udp_usage_known_ &&
-      udp_recent_bps() < nominal * cfg_.low_demand_borrow_ratio;
+      stream_demand_known_ &&
+      stream_demand_bps() < nominal * cfg_.low_demand_borrow_ratio;
   if (tcp_active_) {
     if (udp_stream_active_) {
       double udp_share = nominal;
@@ -248,14 +264,9 @@ LinkBudget::Allocation LinkBudget::allocation() const {
   }
   if (udp_stream_active_) {
     // UDP stream 活跃但 TCP 当前无流量: UDP 保留单边 0.70R 上限,
-    // TCP 的快照预算仍按共享份额给, 低需求时一样借用闲置份额.
-    double tcp_raw = nominal;
-    if (udp_low_demand) {
-      tcp_raw =
-          std::max(nominal, usable - nominal * cfg_.low_demand_borrow_ratio);
-    }
+    // TCP 的快照预算仍按共享份额给, 只有 TCP 有需求时才借用闲置份额.
     out.udp_bps = alone;
-    out.tcp_bps = discounted_tcp_bps(tcp_raw);
+    out.tcp_bps = discounted_tcp_bps(nominal);
     return out;
   }
   out.udp_bps = alone;
@@ -267,6 +278,10 @@ double LinkBudget::udp_stream_bps() const { return allocation().udp_bps; }
 
 double LinkBudget::udp_recent_bps() const {
   return wire_recent_bps_[static_cast<std::size_t>(LinkTrafficClass::kStream)];
+}
+
+double LinkBudget::stream_demand_bps() const {
+  return stream_demand_recent_bps_;
 }
 
 double LinkBudget::critical_recent_bps() const {
@@ -286,6 +301,7 @@ LinkBudgetStats LinkBudget::stats(std::int64_t now_ns) const {
   s.rate_bps = rate_bps();
   s.udp_cap_bps = udp_stream_bps();
   s.udp_recent_bps = udp_recent_bps();
+  s.stream_demand_bps = stream_demand_bps();
   s.critical_recent_bps = critical_recent_bps();
   s.tcp_recent_bps = tcp_recent_bps();
   s.tcp_budget_bps = tcp_budget_bps();

@@ -48,10 +48,15 @@ TEST_CASE("RecordPacer: adaptive 稀疏流直发, 密集流进 stream 并记入�
   CHECK(rp.stats().queued_bytes == 0);
   budget->tick(700 * kMs);
   CHECK(budget->udp_recent_bps() > 0.0);
+  CHECK(budget->stream_demand_bps() > 0.0);
   CHECK(budget->udp_stream_active());
-  // UDP 当前实际出线很低, TCP 借走 UDP 闲置的名义份额.
+  // TCP 活跃且 UDP stream 需求很低: TCP 借走一部分闲置名义份额,
+  // 但 UDP 保留探针余量, 两边上限之和不超过 usable.
+  budget->set_tcp_active(true);
   CHECK(budget->tcp_budget_bps() > 4'000'000.0 * 0.45);
   CHECK(budget->tcp_budget_bps() <= 4'000'000.0 * 0.90);
+  CHECK(budget->tcp_budget_bps() + budget->udp_stream_bps() <=
+        doctest::Approx(4'000'000.0 * 0.90));
 }
 
 TEST_CASE("RecordPacer: 显式 stream/critical 策略覆盖, 队列超限只丢 stream") {

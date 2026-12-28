@@ -131,6 +131,7 @@ void SendPacer::enqueue(OutFrame&& frame, std::int64_t now_ns) {
   } else {
     if (budget_ != nullptr) {
       budget_->note_frame_bytes(n);
+      budget_->note_stream_demand(n);
       budget_->set_udp_stream_active(true);
     } else {
       probe_.note_frame_bytes(n);
@@ -170,6 +171,7 @@ void SendPacer::enqueue_stream_batch(std::vector<OutFrame>&& frames,
     blocks[it->second].bytes += f.bytes.size();
     if (budget_ != nullptr) {
       budget_->note_frame_bytes(f.bytes.size());
+      budget_->note_stream_demand(f.bytes.size());
     } else {
       probe_.note_frame_bytes(f.bytes.size());
     }
