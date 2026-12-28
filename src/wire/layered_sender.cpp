@@ -352,13 +352,25 @@ void LayeredSender::adaptive_flush_encoding(
   } else {
     const bool copies_meets = fail_c <= q;
     const bool stream_meets = stream_fail <= q;
+    // 字节效率不能单独决定: 30% 级别持续丢包时 RS 块残损会高到完全不可用
+    // (即使每交付字节仍比 4 份副本便宜). 给 stream 保底残损上限, 超过且副本
+    // 本身更可靠时退回副本; 有成簇交织上限时允许更高一点, 让交织有机会生效.
+    // 保底看模型残损 fail_s, 新鲜实测只在真正灾难 (>30%) 时才强制退回,
+    // 否则成簇初期的实测高残损会在交织还没来及升档前就锁回副本.
+    const double guard = (adaptive_interleave_enabled_ && max_interleave_ > 1)
+                             ? std::max(q * 8.0, 0.08)
+                             : std::max(q * 5.0, 0.05);
+    const bool stream_unusable = fail_s > guard || stream_fail > 0.30;
     if (stream_meets && !copies_meets) {
       use_stream = true;
     } else if (stream_meets && copies_meets) {
       // 字节差距 5% 以内偏向 k=1 副本: 对突发丢包更稳.
       use_stream = cost_s * 100u < cost_c * 95u;
+    } else if (stream_unusable && fail_c < stream_fail) {
+      use_stream = false;
     } else {
-      // 包括"只有副本达标"和"两边都不达标": 都不能绕过出线字节成本.
+      // 包括"只有副本达标"和"两边都不达标": 在残损可接受前提下都不能
+      // 绕过出线字节成本.
       use_stream = eff_s <= eff_c;
     }
   }

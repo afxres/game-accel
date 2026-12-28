@@ -445,6 +445,33 @@ TEST_SUITE("adaptive relay sender") {
     CHECK(snd->idle());
   }
 
+  TEST_CASE("持续高丢包超过 RS 残损上限时仍退回副本") {
+    SessionPair f;
+    REQUIRE(f.ready);
+    BlockConfig sc = adaptive_cfg();
+    auto snd = std::make_unique<LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    const std::int64_t t0 = 5'700'000'000;
+    setup_adaptive_loss(*snd, 0.30, t0);
+    const std::uint64_t base_blocks = snd->critical().stats().crit_blocks;
+    const std::vector<std::uint8_t> pkt(120, 0x42);
+    std::vector<std::vector<std::uint8_t>> out;
+    for (int i = 0; i < 5; ++i) {
+      const std::int64_t now = t0 + static_cast<std::int64_t>(i) * 1'000'000;
+      snd->add(ga::fec::kAdaptiveMode, pkt, now, 12);
+      snd->poll(now, &out);
+    }
+    out.clear();
+    snd->poll(t0 + 5'000'000, &out);
+    snd->poll(t0 + 6'000'000, &out);
+    snd->poll(t0 + 7'000'000, &out);
+    snd->poll(t0 + 9'000'000, &out);
+    // 30% 持续擦除下 RS(6,3) 残损约 27%, 字节便宜也不能选.
+    CHECK(snd->stream().stats().blocks == 0);
+    CHECK(snd->critical().stats().crit_blocks == base_blocks + 5);
+    CHECK(snd->idle());
+  }
+
   TEST_CASE("小帧副本比块编码更省字节时仍走副本") {
     SessionPair f;
     REQUIRE(f.ready);
