@@ -70,6 +70,9 @@ inline constexpr double kAdaptiveInterleaveOnRatio = 1.8;
 inline constexpr double kAdaptiveInterleaveOffRatio = 1.25;
 inline constexpr std::int64_t kAdaptiveInterleaveDwellNs = 10'000'000'000;
 inline constexpr std::int64_t kBurstEvidenceFreshNs = 5'000'000'000;
+// stream 份额/队列接近上限时先停校验片; 释放后至少保持这么久再恢复 m,
+// 避免队列在边界抖动时 m 0/1/2 来回跳.
+inline constexpr std::int64_t kStreamFecCapHoldNs = 1'000'000'000;
 // 模拟里 burst 1~4ms 时 1ms→2ms 用约 +3ms P99 恢复延迟换 3 倍左右的关键包
 // 残损下降; 3ms 收益更小但恢复更晚, 所以默认联动目标停在 2ms.
 inline constexpr std::int64_t kCriticalAdaptiveGapNs = 2'000'000;
@@ -267,6 +270,9 @@ class BlockSender {
   void set_interleave(std::uint8_t depth);
   // 关键类副本间隔运行期联动. 只影响之后封出的块.
   void set_parity_gap(std::int64_t gap_ns);
+  // 运行期 FEC 冗余上限 (例如速率/队列余量不足时先压到 0). 只限制之后封出
+  // 的块; 控制环 cfg_.m 保留, 余量恢复后重新生效.
+  void set_parity_cap(std::uint8_t cap);
   // 自适应策略改档用: 与 on_feedback 改档一样计入 parity_changes, 面板可见.
   void apply_parity(std::uint8_t m) {
     m = std::min(m, cfg_.max_m);
@@ -275,7 +281,8 @@ class BlockSender {
       stats_.parity_changes += 1;
     }
   }
-  std::uint8_t parity() const { return cfg_.m; }
+  std::uint8_t parity() const { return std::min(cfg_.m, parity_cap_); }
+  std::uint8_t parity_cap() const { return parity_cap_; }
   std::uint8_t target_k() const { return cfg_.k; }
   std::uint8_t interleave() const { return cfg_.interleave; }
   std::uint8_t cls() const { return cfg_.cls; }
@@ -325,6 +332,7 @@ class BlockSender {
   crypto::Session* session_;
   BlockConfig cfg_;
   bool interleave_hold_auto_ = true;
+  std::uint8_t parity_cap_ = 0;
 
   std::vector<std::uint8_t> buf_;     // 待加密明文
   std::vector<std::uint8_t> sealed_;  // k*s 字节: 密文 + tag
@@ -500,6 +508,9 @@ class LayeredSender {
   std::uint8_t active_interleave() const { return active_interleave_; }
   std::uint64_t interleave_changes() const { return interleave_changes_; }
   std::uint64_t critical_gap_changes() const { return crit_gap_changes_; }
+  std::uint64_t stream_fec_cap_changes() const {
+    return stream_fec_cap_changes_;
+  }
 
   // rekey 提升后两条流一起换代. 只换一条会让关键包继续用旧密钥发, 而旧代
   // 已经进入"只收不发"状态 — 对端照样能解, 但两边的代际从此错开.
@@ -556,6 +567,7 @@ class LayeredSender {
   bool critical_bursty(std::int64_t now_ns) const;
   void update_adaptive_controls(std::int64_t now_ns);
   void apply_effective_interleave(std::int64_t now_ns);
+  void apply_stream_fec_budget(std::int64_t now_ns);
   bool congested(std::int64_t now_ns) const {
     return pacer_.enabled() &&
            (pacer_.congested(now_ns) || pacer_.paused(now_ns) ||
@@ -605,6 +617,9 @@ class LayeredSender {
   bool crit_gap_high_ = false;
   std::int64_t crit_gap_since_ns_ = 0;
   std::uint64_t crit_gap_changes_ = 0;
+  bool stream_fec_capped_ = false;
+  std::int64_t stream_fec_clear_since_ns_ = -1;
+  std::uint64_t stream_fec_cap_changes_ = 0;
   std::int64_t rate_prev_fb_ns_ = -1;
 };
 

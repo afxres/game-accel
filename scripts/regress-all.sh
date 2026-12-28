@@ -17,7 +17,7 @@ ROOT=$(readlink -f "$(dirname "$0")/..")
 BIN="$ROOT/build/ga"
 TIMEOUT_S=${GA_REGRESS_TIMEOUT:-600}
 
-QUICK_SCRIPTS=(regress-relay regress-fullcone regress-multi regress-log-period regress-watch)
+QUICK_SCRIPTS=(regress-relay regress-fullcone regress-multi regress-log-period regress-watch regress-fec-pressure)
 ROOT_FAST_SCRIPTS=(
   regress-rst
   regress-open-fatal

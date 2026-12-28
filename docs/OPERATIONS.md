@@ -81,7 +81,7 @@ sudo scripts/netns-lab.sh down          # 删 ns, veth/路由/表随之消失
 - 每次 `up` 之后都要确认 `rstdrop` 两端都挂; 漏一端, 内核会删掉对方半连接.
 - netns 里没有 `tcpdump`, Python 探针直接在 namespace 里起 socket.
 
-**不用 root 的那一半**: `scripts/regress-relay.sh` 在 `127.0.0.1` 上用 `--cable udp` 跑完整链路
+**不用 root 的那一半**: `scripts/regress-fec-pressure.sh` 用 `--cable udp` 和 `--sim-loss` 验证 stream 速率/队列压力下有效 m 被压到 0, 压力解除后恢复; `scripts/regress-relay.sh` 在 `127.0.0.1` 上用 `--cable udp` 跑完整链路
 (SOCKS5 → 隧道 → 出口中继 → 目标), 验三件事: in-MTU 载荷双向通, 超长载荷丢弃并计 `trunc`,
 两端无认证失败. 约 10 秒, 不碰 netns, 不需要权限 — 改中继/信封/记录层之后先跑它, 再上 netns
 (脚本清单与断言见 `AGENTS.md` 的"提交前检查"一节).

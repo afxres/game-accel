@@ -16,6 +16,7 @@ BlockSender::BlockSender(crypto::Session* session, BlockConfig cfg,
     : session_(session),
       cfg_(cfg),
       ids_(shared != nullptr ? shared : &own_ids_) {
+  parity_cap_ = cfg_.max_m;
   set_parity(cfg_.m);
   if (cfg_.shard_min == 0) {
     cfg_.shard_min = 1;
@@ -80,13 +81,17 @@ void BlockSender::set_parity_gap(std::int64_t gap_ns) {
   cfg_.parity_gap_ns = std::max<std::int64_t>(0, gap_ns);
 }
 
+void BlockSender::set_parity_cap(std::uint8_t cap) {
+  parity_cap_ = std::min(cap, cfg_.max_m);
+}
+
 std::size_t BlockSender::average_wire_block_bytes() const {
   if (stats_.blocks > 0) {
     return static_cast<std::size_t>((stats_.wire + stats_.blocks - 1) /
                                     stats_.blocks);
   }
   const std::size_t shards =
-      static_cast<std::size_t>(cfg_.k) + static_cast<std::size_t>(cfg_.m);
+      static_cast<std::size_t>(cfg_.k) + static_cast<std::size_t>(parity());
   return std::max<std::size_t>(
       1, shards * (crypto::kOuterHdrLen + cfg_.shard_max));
 }
@@ -320,7 +325,7 @@ void BlockSender::flush_internal(std::int64_t now_ns) {
   h.cls = cfg_.cls;
   h.block_id = ids_->next;
   h.k = k;
-  h.m = cfg_.m;
+  h.m = parity();
   h.plain_len = static_cast<std::uint16_t>(pending_);
   std::array<std::uint8_t, 9> aad{};
   fec::block_aad(h, &aad);

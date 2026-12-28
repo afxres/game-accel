@@ -10,7 +10,8 @@ namespace ga::wire {
 
 namespace {
 constexpr double kTokenEps = 1e-6;
-}
+constexpr std::int64_t kDropPressureHoldNs = 1'000'000'000;
+}  // namespace
 
 void SendPacer::configure(const PaceConfig& cfg, std::int64_t now_ns,
                           std::shared_ptr<LinkBudget> budget) {
@@ -24,6 +25,7 @@ void SendPacer::configure(const PaceConfig& cfg, std::int64_t now_ns,
   last_refill_ns_ = now_ns;
   have_refill_ = true;
   last_stream_send_ns_ = std::numeric_limits<std::int64_t>::min();
+  last_stream_drop_ns_ = std::numeric_limits<std::int64_t>::min();
   stats_ = PaceStats{};
   sync_stats(now_ns);
 }
@@ -137,6 +139,7 @@ void SendPacer::enqueue(OutFrame&& frame, std::int64_t now_ns) {
     if (queued_bytes_ + n >
         std::min(queue_cap_bytes(), service_cap_bytes(now_ns))) {
       stats_.dropped_stream += 1;
+      last_stream_drop_ns_ = now_ns;
     } else {
       queued_bytes_ += n;
       stream_.push_back(std::move(frame));
@@ -196,6 +199,7 @@ void SendPacer::enqueue_stream_batch(std::vector<OutFrame>&& frames,
       stream_.push_back(std::move(f));
     } else {
       ++stats_.dropped_stream;
+      last_stream_drop_ns_ = now_ns;
     }
   }
   sync_stats(now_ns);
@@ -234,6 +238,7 @@ void SendPacer::poll_impl(std::int64_t now_ns,
     queued_bytes_ -= stream_.front().bytes.size();
     stream_.pop_front();
     ++stats_.dropped_stream;
+    last_stream_drop_ns_ = now_ns;
   }
   if (budget_ != nullptr) {
     // 有积压或最近 400ms 真的发过 stream = UDP stream 活跃, 参与预算平分;
@@ -326,6 +331,29 @@ std::uint32_t SendPacer::sent_through(std::uint32_t upper) const {
     }
   }
   return upper;
+}
+
+bool SendPacer::stream_pressure(std::int64_t now_ns) const {
+  if (!enabled_) {
+    return false;
+  }
+  if (paused(now_ns) || congested(now_ns) || stream_delayed(now_ns)) {
+    return true;
+  }
+  if (last_stream_drop_ns_ != std::numeric_limits<std::int64_t>::min() &&
+      now_ns >= last_stream_drop_ns_ &&
+      now_ns - last_stream_drop_ns_ <= kDropPressureHoldNs) {
+    return true;
+  }
+  if (queued_bytes_ == 0) {
+    return false;
+  }
+  const std::size_t cap = queue_cap_bytes();
+  if (cap > 0 && queued_bytes_ * 4 >= cap * 3) {
+    return true;
+  }
+  const std::size_t service = service_cap_bytes(now_ns);
+  return service > 0 && queued_bytes_ * 4 >= service * 3;
 }
 
 std::uint8_t SendPacer::interleave_depth_cap(std::uint8_t desired,

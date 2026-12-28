@@ -266,6 +266,37 @@ TEST_CASE("SendPacer 有 stream 在跑时 RTT 越线仍会退让") {
   CHECK(p.stats().rate_bps < 4'000'000.0);
 }
 
+TEST_CASE("SendPacer stream_pressure 在队列水位和最近丢块时成立") {
+  SendPacer p;
+  PaceConfig c = cfg_for(400'000.0);
+  c.stream_share = 0.5;
+  c.min_bps = 400'000.0;
+  c.max_bps = 400'000.0;
+  c.max_queue_ns = 80'000'000;
+  c.min_queue_bytes = 16 * 1024;
+  c.max_queue_bytes = 64 * 1024;
+  c.block_service_ns = 940'000'000;
+  p.configure(c, 0);
+  CHECK_FALSE(p.stream_pressure(0));
+  // 队列上限 16KiB; 13KB > 75% 阈值.
+  p.enqueue(frame(13000, 0x51, SendClass::kStream), 0);
+  CHECK(p.stream_pressure(0));
+  p.flush(nullptr);
+  CHECK_FALSE(p.stream_pressure(0));
+
+  // 单块超过服务预算直接丢块, 之后 1s 内仍按压力处理, 避免继续带高 m 试发.
+  PaceConfig slow = c;
+  slow.initial_bps = 28'800.0;
+  slow.min_bps = 28'800.0;
+  slow.max_bps = 28'800.0;
+  SendPacer s;
+  s.configure(slow, 0);
+  s.enqueue(frame(6000, 0x52, SendClass::kStream), 0);
+  CHECK(s.stats().dropped_stream == 1);
+  CHECK(s.stream_pressure(0));
+  CHECK_FALSE(s.stream_pressure(2'000'000'000));
+}
+
 TEST_CASE("SendPacer 交织深度受 stream 份额, 队列上限和服务时限约束") {
   SendPacer p;
   PaceConfig c = cfg_for(400'000.0);

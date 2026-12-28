@@ -872,6 +872,56 @@ TEST_SUITE("adaptive relay sender") {
     CHECK(snd->stream().interleave() == 2);
   }
 
+  TEST_CASE("强制 stream 在速率/队列压力下先压 m 到 0, 余量恢复后再抬高") {
+    SessionPair f;
+    REQUIRE(f.ready);
+    BlockConfig sc;
+    sc.k = 6;
+    sc.m = 2;
+    sc.max_m = 3;
+    sc.target_ppm = 8000;
+    sc.shard_max = 1200;
+    sc.cls = ga::fec::kClassStream;
+    sc.block_delay_ns = 0;
+    sc.paced_reassembly_ns = ga::wire::kPacedReassemblyNs;
+    auto snd = std::make_unique<LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    auto budget = std::make_shared<ga::wire::LinkBudget>();
+    auto options = ga::wire::LinkBudget::default_config();
+    options.probe.initial_bps = 4'000'000.0;
+    options.probe.max_bps = 4'000'000.0;
+    options.probe.min_bps = 1'000'000.0;
+    const std::int64_t t0 = 2'000'000'000;
+    budget->configure(options, t0);
+    snd->enable_pacing(ga::wire::PaceConfig{}, t0, budget);
+    snd->on_rtt_sample(100'000'000, t0);
+    budget->note_backlog(t0);
+    snd->on_rtt_sample(400'000'000, t0 + 1'000'000);
+    REQUIRE(budget->congested(t0 + 1'000'000));
+
+    const std::vector<std::uint8_t> pkt(600, 0x5b);
+    std::vector<ga::wire::OutFrame> frames;
+    snd->add(ga::fec::kClassStream, pkt, t0 + 2'000'000);
+    snd->flush_tagged(t0 + 2'000'000, &frames);
+    REQUIRE(frames.size() == 6);  // m=2 被压力上限压成 0
+    CHECK(snd->stream().parity() == 0);
+    CHECK(snd->stream().config().m == 2);  // 控制环状态保留
+    CHECK(snd->stream_fec_cap_changes() == 1);
+
+    const std::int64_t t1 = t0 + 2'000'000'000;
+    std::vector<ga::wire::OutFrame> no_frames;
+    snd->poll_tagged(t1, &no_frames);  // 首次无压力, 开始 1s 连续低压力计时
+    CHECK(snd->stream().parity() == 0);
+    const std::int64_t t2 = t1 + 1'500'000'000;
+    frames.clear();
+    snd->add(ga::fec::kClassStream, pkt, t2);
+    snd->flush_tagged(t2, &frames);
+    REQUIRE(frames.size() == 8);  // 连续无压力满 1s 后恢复 m=2
+    CHECK(snd->stream().parity() == 2);
+    CHECK(snd->stream().config().m == 2);
+    CHECK(snd->stream_fec_cap_changes() == 2);
+  }
+
   TEST_CASE("pacer 开启时 flush 走 tagged 出口并吐出排队帧") {
     SessionPair f;
     REQUIRE(f.ready);

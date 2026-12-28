@@ -120,6 +120,9 @@ class SendPacer {
                               : probe_.congested(now_ns);
   }
   bool paused(std::int64_t now_ns) const { return now_ns < paused_until_ns(); }
+  // stream 余量不足 (份额/队列接近上限, 队头等待过长, probe 暂停/拥塞,
+  // 或最近有本地 stream 丢块). 供 FEC 在整块丢弃前先把新块 m 压下来.
+  bool stream_pressure(std::int64_t now_ns) const;
 
   const PaceStats& stats() const { return stats_; }
   std::uint64_t queue_bytes() const { return queued_bytes_; }
@@ -158,6 +161,7 @@ class SendPacer {
   // 最近一次真的发出了 stream 帧的时刻. RTT 抖动只有在 stream 确实在跑时才算
   // 本整形器造成的排队证据, 否则空载/纯关键流的路径抖动不该压低速率.
   std::int64_t last_stream_send_ns_ = std::numeric_limits<std::int64_t>::min();
+  std::int64_t last_stream_drop_ns_ = std::numeric_limits<std::int64_t>::min();
   PaceStats stats_{};
 };
 

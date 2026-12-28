@@ -109,6 +109,10 @@ void print_block_panel(const char* who, double elapsed_s,
     std::printf("  fbskip %llu",
                 static_cast<unsigned long long>(obs.feedback_skipped));
   }
+  if (tx->stream_fec_cap_changes() > 0) {
+    std::printf("  capchg %llu",
+                static_cast<unsigned long long>(tx->stream_fec_cap_changes()));
+  }
   std::putchar('\n');
   std::fflush(stdout);
 }

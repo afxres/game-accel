@@ -67,6 +67,7 @@ LayeredSender::LayeredSender(crypto::Session* session,
 
 void LayeredSender::add(std::uint8_t cls, std::span<const std::uint8_t> plain,
                         std::int64_t now_ns, std::uint32_t flow_hint) {
+  apply_stream_fec_budget(now_ns);
   if (adaptive_ && cls == fec::kAdaptiveMode) {
     adaptive_add(flow_hint, plain, now_ns);
     return;
@@ -210,6 +211,30 @@ void LayeredSender::apply_effective_interleave(std::int64_t now_ns) {
     active_interleave_ = want;
     stream_.set_interleave(want);
   }
+}
+
+void LayeredSender::apply_stream_fec_budget(std::int64_t now_ns) {
+  const bool pressure = pacer_.stream_pressure(now_ns);
+  if (!stream_fec_capped_) {
+    if (pressure) {
+      stream_fec_capped_ = true;
+      stream_fec_clear_since_ns_ = -1;
+      ++stream_fec_cap_changes_;
+    }
+  } else if (pressure) {
+    stream_fec_clear_since_ns_ = -1;
+  } else {
+    if (stream_fec_clear_since_ns_ < 0) {
+      stream_fec_clear_since_ns_ = now_ns;
+    }
+    if (now_ns >= stream_fec_clear_since_ns_ &&
+        now_ns - stream_fec_clear_since_ns_ >= kStreamFecCapHoldNs) {
+      stream_fec_capped_ = false;
+      stream_fec_clear_since_ns_ = -1;
+      ++stream_fec_cap_changes_;
+    }
+  }
+  stream_.set_parity_cap(stream_fec_capped_ ? 0 : stream_.config().max_m);
 }
 
 std::uint8_t LayeredSender::adaptive_copies_for(double p,
@@ -535,6 +560,7 @@ int LayeredSender::poll_tagged(std::int64_t now_ns,
   if (out == nullptr) {
     return 0;
   }
+  apply_stream_fec_budget(now_ns);
   apply_effective_interleave(now_ns);
   if (adaptive_) {
     adaptive_flush_due(now_ns);
@@ -578,6 +604,7 @@ int LayeredSender::flush_tagged(std::int64_t now_ns,
   if (out == nullptr) {
     return 0;
   }
+  apply_stream_fec_budget(now_ns);
   apply_effective_interleave(now_ns);
   if (adaptive_) {
     adaptive_flush_all(now_ns);
@@ -781,6 +808,7 @@ void LayeredSender::on_feedback(const Feedback& fb, std::int64_t now_ns) {
   obs_.stream_erased += stream_erased;
   obs_.sent_shards += stream.shards + critical.shards;
   obs_.lost_shards += stream_lost + crit_lost;
+  apply_stream_fec_budget(now_ns);
   apply_effective_interleave(now_ns);
 }
 
