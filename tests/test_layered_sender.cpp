@@ -40,7 +40,7 @@ void setup_adaptive_loss(LayeredSender& snd, double p, std::int64_t now_ns) {
   }
   REQUIRE(out.size() == 50);
   Feedback lossy;
-  lossy.settled_through = snd.sent_through();
+  lossy.settled_through_critical = snd.sent_through_critical();
   lossy.crit_delivered = 50 - static_cast<std::uint32_t>(p * 50.0 + 0.5);
   lossy.crit_expected = lossy.crit_delivered;
   snd.on_feedback(lossy, now_ns);
@@ -78,11 +78,12 @@ struct CritRig {
         rx->feed(out[i], now, &plain, nullptr);
       }
     }
-    rx->note_peer_sent_through(snd->sent_through(), now);
+    rx->note_peer_sent_through(snd->sent_through_stream(),
+                               snd->sent_through_critical(), now);
   }
 
   void feedback() {
-    snd->on_feedback(rx->wire_feedback(now, 0), now);
+    snd->on_feedback(rx->wire_feedback(now, 0, 0), now);
   }
 };
 
@@ -237,15 +238,15 @@ TEST_SUITE("adaptive relay sender") {
       send_sparse();
     }
     Feedback fb;
-    fb.settled_through = snd->sent_through();
-    fb.crit_delivered = fb.settled_through;
+    fb.settled_through_critical = snd->sent_through_critical();
+    fb.crit_delivered = fb.settled_through_critical;
     fb.crit_expected = fb.crit_delivered;
     snd->on_feedback(fb, now);
     for (int i = 0; i < 4; ++i) {
       send_sparse();
     }
-    fb.settled_through = snd->sent_through();
-    fb.crit_delivered = fb.settled_through - 3;
+    fb.settled_through_critical = snd->sent_through_critical();
+    fb.crit_delivered = fb.settled_through_critical - 3;
     fb.crit_expected = fb.crit_delivered;
     snd->on_feedback(fb, now);
 
@@ -843,7 +844,7 @@ TEST_SUITE("adaptive relay sender") {
     auto make_fb = [&](std::int64_t now, std::uint32_t erased,
                        std::uint64_t run_sum, std::uint64_t run_count) {
       Feedback fb;
-      fb.settled_through = static_cast<std::uint32_t>(sent_blocks);
+      fb.settled_through_stream = static_cast<std::uint32_t>(sent_blocks);
       fb.blocks = static_cast<std::uint32_t>(sent_blocks);
       fb.delivered = fb.blocks;
       fb.blocks_lost = 0;
@@ -913,7 +914,8 @@ TEST_SUITE("adaptive relay sender") {
       snd->note_shard_sent(fr);
     }
     Feedback fb;
-    fb.settled_through = static_cast<std::uint32_t>(snd->sent_through());
+    fb.settled_through_stream =
+        static_cast<std::uint32_t>(snd->sent_through_stream());
     fb.blocks = 1;
     fb.delivered = 1;
     fb.shards_expected = 16;

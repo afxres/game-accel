@@ -106,8 +106,9 @@ void send_shards(ga::net::Cable& cable, const sockaddr_storage& to,
 // 控制环的采样周期和块延迟绑在一起, 而这两者本该无关.
 void send_feedback(ga::net::Cable& cable, const sockaddr_storage& to,
                    ga::crypto::Session* session, ga::wire::BlockReceiver* rx,
-                   std::uint32_t sent_through, std::int64_t tns,
-                   std::vector<std::uint8_t>* scratch, std::string* err);
+                   std::uint32_t sent_stream, std::uint32_t sent_critical,
+                   std::int64_t tns, std::vector<std::uint8_t>* scratch,
+                   std::string* err);
 
 // 返回 false = 这份反馈不是合法的控制帧.
 bool consume_feedback(std::span<const std::uint8_t> plain,

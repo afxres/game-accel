@@ -87,8 +87,9 @@ struct End {
   }
 
   Datagram feedback(std::int64_t now) {
-    ga::tunnel::send_feedback(cable, {}, session, &rx, tx.sent_through(), now,
-                              &scratch, &err);
+    ga::tunnel::send_feedback(cable, {}, session, &rx,
+                              tx.sent_through_stream(),
+                              tx.sent_through_critical(), now, &scratch, &err);
     REQUIRE(cable.datagrams.size() == 1);
     return std::move(std::exchange(cable.datagrams, {}).front());
   }
@@ -207,6 +208,35 @@ TEST_CASE("FEC 早反馈和乱序不升档, 末尾整块全丢仍按类结算") 
   CHECK(obs.sent_shards == 14);
   CHECK(obs.lost_shards == 10);
   CHECK(link.a.tx.critical_ctl().parity() > 0);
+}
+
+TEST_CASE("慢 stream 块不阻塞后续 critical 块的独立结算") {
+  FecParams params;
+  params.max_m = 0;
+  params.interleave = 3;
+  auto cfg = tunnel_config(params);
+  cfg.adaptive_interleave = false;  // 固定 depth=3, 单块会暂存等待
+  Link link(cfg);
+  const Datagram stream_pkt(600, 0x5a);
+  const Datagram crit_pkt(80, 0x6a);
+  const auto t0 = kStart + 10 * kMs;
+  link.a.tx.add(kClassStream, stream_pkt, t0);
+  REQUIRE(link.a.send(t0 + 4 * kMs).empty());
+  REQUIRE(link.a.tx.stream().stats().blocks == 1);
+  REQUIRE(link.a.tx.sent_through_stream() == 0);
+
+  link.a.tx.add(kClassCritical, crit_pkt, t0 + 5 * kMs);
+  const auto shards = link.a.send(t0 + 5 * kMs);
+  REQUIRE(shards.size() == 1);
+  CHECK(link.b.header(shards.front()).cls == kClassCritical);
+  Datagram plain;
+  REQUIRE(link.b.rx.feed(shards.front(), t0 + 5 * kMs, &plain, nullptr));
+  link.settle(t0 + 5 * kMs);
+  // critical 边界独立推进并结算; 暂存的 stream 块仍未被误判为丢块.
+  CHECK(link.a.tx.observed().critical_settled == 1);
+  CHECK(link.a.tx.observed().crit_delivered == 1);
+  CHECK(link.a.tx.observed().stream_settled == 0);
+  CHECK(link.b.rx.stats().rx_crit_ok == 1);
 }
 
 TEST_CASE("共享拥塞时稀疏流只发数据片, 冷却后恢复副本") {
@@ -508,7 +538,7 @@ TEST_CASE("游程按结算时的缺片数计算, 乱序补齐不算丢") {
   CHECK_FALSE(link.b.rx.feed(shards[2], kStart + 6 * kMs, &plain, nullptr));
   CHECK(link.b.rx.feed(shards[1], kStart + 7 * kMs, &plain, nullptr));
   link.b.receive_feedback(link.a.feedback(kStart + 8 * kMs), kStart + 8 * kMs);
-  const auto receipt = link.b.rx.wire_feedback(kStart + 68 * kMs, 0);
+  const auto receipt = link.b.rx.wire_feedback(kStart + 68 * kMs, 0, 0);
   CHECK(receipt.shards_expected == 3);
   CHECK(receipt.shards_erased == 0);
   CHECK(receipt.run_count == 0);
@@ -538,7 +568,7 @@ TEST_CASE("历史溢出跳过不完整区间, 面板随有效窗口恢复") {
     ga::tunnel::update_link_metrics(&link.a.tx, &window, 0, 0, -1.0, 0, 0, now,
                                     &metrics);
     link.settle(now);
-    CHECK(link.b.rx.wire_feedback(now + link.grace, 0).history_floor ==
+    CHECK(link.b.rx.wire_feedback(now + link.grace, 0, 0).history_floor ==
           (deliver ? 1 : 0));
     CHECK(link.a.tx.observed().critical_settled == 0);
     CHECK(link.a.tx.observed().feedback_skipped == 1);
@@ -705,9 +735,9 @@ TEST_CASE("长期运行的反馈游程越过 65535 后仍递增") {
       // 只收中间一片: 两端各有一条游程.
       rx.feed(shards[1], now, &out, nullptr);
     }
-    rx.note_peer_sent_through(tx.sent_through(), now);
+    rx.note_peer_sent_through(tx.sent_through(), 0, now);
     now += cfg.reassembly_ns;
-    fb = rx.wire_feedback(now, 0);
+    fb = rx.wire_feedback(now, 0, 0);
     if (batch == 255) {
       CHECK(fb.run_count == 65'536);
     }

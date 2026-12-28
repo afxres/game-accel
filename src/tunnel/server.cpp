@@ -661,8 +661,9 @@ void ServerSession::poll_tx(std::int64_t tns, bool fb_due) {
     }
     // 反馈是控制环的采样, 与块死线无关, 所以按自己的时钟发.
     if (fb_due && rx != nullptr && have_from) {
-      send_feedback(*cable, last_from, session, rx.get(), tx->sent_through(),
-                    tns, &fb_scratch, &err);
+      send_feedback(*cable, last_from, session, rx.get(),
+                    tx->sent_through_stream(), tx->sent_through_critical(), tns,
+                    &fb_scratch, &err);
     }
   }
   if (record_pacer != nullptr) {

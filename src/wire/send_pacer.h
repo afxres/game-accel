@@ -96,6 +96,9 @@ class SendPacer {
   void flush_tagged(std::vector<OutFrame>* out);
 
   std::uint32_t sent_through(std::uint32_t upper) const;
+  // 只按同一 fec_class 的帧收窄边界; 另一类的排队/慢块不阻塞本类结算.
+  std::uint32_t sent_through_for_class(std::uint32_t upper,
+                                       std::uint8_t fec_class) const;
   // 交织组准入预估: 按当前 stream 份额, 队列水位和块服务时限, 返回
   // 1..desired 中仍能整块准入的最大深度. 装不下任何一块时返回 1, 让
   // 后续 enqueue 路径照常计 dropped_stream.

@@ -261,7 +261,7 @@ journalctl -u ga-client@lab -f
   `FEC_M`/`FEC_TARGET`/`INTERLEAVE`/`FB_MS`/`CRIT_GAP_MS`/`RELAY_CLASS` 会直接拒启), 块层是否建立, k 与 m 的上限,
   片长与校验片间隔全部来自客户端 (理由见 `docs/DESIGN.md` 的"块参数由客户端在握手里定, 服务端只跟随"一节).
   所以同一台服务端可以同时服务开与关 FEC 的客户端. 但**二进制版本仍要两端一致**: 握手是
-  ga/6, 旧端连不上新端.
+  ga/7, 旧端连不上新端.
 
 客户端只有模板单元一种形态 (`run.sh` 不带参数时读 `/opt/ga/ga.conf`, 那条路径留给服务端和
 手工排查, 客户端单元始终带 `%i`). 回归: `bash scripts/regress-multi.sh` (不需要 root).

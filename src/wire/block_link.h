@@ -491,6 +491,8 @@ class LayeredSender {
   // socket 接受或交给链路丢片模拟后记账. 已在本地丢弃的片不调用.
   void note_shard_sent(const OutFrame& frame);
   std::uint32_t sent_through() const;
+  std::uint32_t sent_through_stream() const;
+  std::uint32_t sent_through_critical() const;
 
   // 两条流里更早的那个死线.
   std::int64_t next_deadline_ns(std::int64_t now_ns) const;
@@ -661,9 +663,12 @@ class BlockReceiver {
   // 产出一份观测, 交给对端. 观测在接收侧算, 因为只有这里知道"缺了什么".
   // 调用频率由上层定 (默认 fb_ms=200ms, 可配 10..1000ms), 本层不持有时钟.
   Feedback feedback(std::int64_t now_ns);
-  // 生产反馈用已到期的对端发送边界结算, 使本端计数与对端的发片账对齐.
-  void note_peer_sent_through(std::uint32_t through, std::int64_t now_ns);
-  Feedback wire_feedback(std::int64_t now_ns, std::uint32_t sent_through);
+  // 生产反馈用已到期的对端发送边界按类结算, 使本端计数与对端的发片账对齐.
+  void note_peer_sent_through(std::uint32_t stream_through,
+                              std::uint32_t critical_through,
+                              std::int64_t now_ns);
+  Feedback wire_feedback(std::int64_t now_ns, std::uint32_t sent_stream,
+                         std::uint32_t sent_critical);
 
   const metrics::Snapshot& snapshot(std::int64_t now_ns) {
     return mon_.snapshot(now_ns);
@@ -742,8 +747,10 @@ class BlockReceiver {
     std::int64_t ready_ns;
   };
   std::map<std::uint32_t, ReceivedBlock> received_blocks_;
-  std::deque<SendFence> peer_fences_;
-  std::uint32_t peer_ready_through_ = 0;
+  std::deque<SendFence> peer_fences_stream_;
+  std::deque<SendFence> peer_fences_critical_;
+  std::uint32_t peer_ready_stream_ = 0;
+  std::uint32_t peer_ready_critical_ = 0;
   Feedback receipt_{};
   ClassTally tally_[2];
   BlockStats stats_{};

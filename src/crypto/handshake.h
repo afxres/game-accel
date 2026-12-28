@@ -25,8 +25,8 @@
 // docs/DESIGN.md 的"握手帧随机定长 + 会话外层头"与"INIT 单调时间戳防重放"两节.
 namespace ga::crypto {
 
-// ga/6 的块反馈带实际发送与结算边界, 报文长度与 ga/5 不同.
-inline constexpr std::uint8_t kHandshakeVersion = 6;
+// ga/7 的块反馈带按类划分的发送与结算边界, 报文长度与 ga/6 不同.
+inline constexpr std::uint8_t kHandshakeVersion = 7;
 
 // 会话选项的长度. 它是定长的: 变长会把"这段字节是什么"重新变成一个可观测特征,
 // 而选项内容本来就不该在线上露出来 (被覆盖流盖住, 且进了转录哈希).

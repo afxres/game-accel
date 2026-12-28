@@ -643,9 +643,18 @@ int LayeredSender::flush_tagged(std::int64_t now_ns,
   return static_cast<int>(out->size() - before);
 }
 
+std::uint32_t LayeredSender::sent_through_stream() const {
+  return pacer_.sent_through_for_class(stream_.sent_through(),
+                                       fec::kClassStream);
+}
+
+std::uint32_t LayeredSender::sent_through_critical() const {
+  return pacer_.sent_through_for_class(critical_.sent_through(),
+                                       fec::kClassCritical);
+}
+
 std::uint32_t LayeredSender::sent_through() const {
-  return pacer_.sent_through(
-      std::min(stream_.sent_through(), critical_.sent_through()));
+  return std::min(sent_through_stream(), sent_through_critical());
 }
 
 void LayeredSender::note_shard_sent(const OutFrame& frame) {
@@ -695,8 +704,19 @@ void LayeredSender::on_feedback(const Feedback& fb, std::int64_t now_ns) {
     rate_prev_fb_ns_ = now_ns;
   }
   const Feedback before = last_receipt_;
-  if (fb.settled_through <= before.settled_through ||
-      fb.settled_through > sent_through()) {
+  if (fb.settled_through_stream < before.settled_through_stream ||
+      fb.settled_through_critical < before.settled_through_critical) {
+    return;
+  }
+  const bool stream_adv =
+      fb.settled_through_stream > before.settled_through_stream;
+  const bool crit_adv =
+      fb.settled_through_critical > before.settled_through_critical;
+  if (!stream_adv && !crit_adv) {
+    return;
+  }
+  if (fb.settled_through_stream > sent_through_stream() ||
+      fb.settled_through_critical > sent_through_critical()) {
     return;
   }
   last_receipt_ = fb;
@@ -716,9 +736,15 @@ void LayeredSender::on_feedback(const Feedback& fb, std::int64_t now_ns) {
     bool partial = false;
   };
   std::array<SentInterval, 2> sent{};
-  auto it = sent_blocks_.begin();
-  while (it != sent_blocks_.end() && it->first < fb.settled_through) {
+  for (auto it = sent_blocks_.begin(); it != sent_blocks_.end();) {
     const SentBlock& block = it->second;
+    const std::uint32_t boundary = block.cls == fec::kClassStream
+                                       ? fb.settled_through_stream
+                                       : fb.settled_through_critical;
+    if (it->first >= boundary) {
+      ++it;
+      continue;
+    }
     SentInterval& tally = sent[block.cls];
     tally.shards += block.sent;
     tally.bytes += block.bytes;
@@ -727,9 +753,11 @@ void LayeredSender::on_feedback(const Feedback& fb, std::int64_t now_ns) {
     tally.blocks += block.sent >= block.data_shards ? 1u : 0u;
     it = sent_blocks_.erase(it);
   }
-  if (before.settled_through <
-          std::max(fb.history_floor, sent_history_floor_) ||
-      fb.delivered < before.delivered ||
+  const std::uint32_t floor_ = std::max(fb.history_floor, sent_history_floor_);
+  const bool history_gap =
+      (stream_adv && before.settled_through_stream < floor_) ||
+      (crit_adv && before.settled_through_critical < floor_);
+  if (history_gap || fb.delivered < before.delivered ||
       fb.crit_delivered < before.crit_delivered ||
       fb.shards_expected < before.shards_expected ||
       fb.shards_erased < before.shards_erased ||

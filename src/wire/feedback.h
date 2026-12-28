@@ -11,10 +11,13 @@ namespace ga::wire {
 // 观测字段是累计值: 丢一份反馈由下一份覆盖, Δ片数还给出证据量. 见
 // docs/DESIGN.md 的"反馈回传累计计数器, 不回传瞬时丢包率"一节.
 struct Feedback {
-  // 排他边界. 本端已处理完 sent_through 之前的所有待发片; 接收计数器只
-  // 累加 settled_through 之前的块. 边界按同一会话的块号, 不依赖时钟同步.
-  std::uint32_t sent_through = 0;
-  std::uint32_t settled_through = 0;
+  // 按类排他边界. 本端已处理完 sent_through_* 之前该类的所有待发片;
+  // 接收计数器只累加 settled_through_* 之前该类的块. 边界按同一会话的
+  // 块号, 不依赖时钟同步; 两类分开后一个慢 stream 块不会拖住 critical.
+  std::uint32_t sent_through_stream = 0;
+  std::uint32_t sent_through_critical = 0;
+  std::uint32_t settled_through_stream = 0;
+  std::uint32_t settled_through_critical = 0;
   // 若观测历史曾溢出, 跨过这一位置的区间没有完整的观测.
   std::uint32_t history_floor = 0;
 
@@ -34,7 +37,7 @@ struct Feedback {
   std::uint64_t run_count = 0;
 };
 
-inline constexpr std::size_t kFeedbackLen = 76;
+inline constexpr std::size_t kFeedbackLen = 84;
 inline constexpr std::size_t kFeedbackHistoryBlocks = 8192;
 
 void write_feedback(std::uint8_t* dst, const Feedback& f);

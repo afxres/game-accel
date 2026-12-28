@@ -483,8 +483,10 @@ int selftest() {
     wire::Feedback f;
     f.blocks = 1234;
     f.blocks_lost = 12;
-    f.sent_through = 5555;
-    f.settled_through = 2222;
+    f.sent_through_stream = 5555;
+    f.sent_through_critical = 6666;
+    f.settled_through_stream = 2222;
+    f.settled_through_critical = 3333;
     f.history_floor = 3;
     f.shards_expected = 1ull << 37;
     f.shards_erased = 200421;
@@ -505,8 +507,10 @@ int selftest() {
     check("feedback serialize round-trip",
           wire::parse_feedback(buf, &g) && g.blocks == f.blocks &&
               g.blocks_lost == f.blocks_lost &&
-              g.sent_through == f.sent_through &&
-              g.settled_through == f.settled_through &&
+              g.sent_through_stream == f.sent_through_stream &&
+              g.sent_through_critical == f.sent_through_critical &&
+              g.settled_through_stream == f.settled_through_stream &&
+              g.settled_through_critical == f.settled_through_critical &&
               g.history_floor == f.history_floor &&
               g.shards_expected == f.shards_expected &&
               g.shards_erased == f.shards_erased && g.run_sum == f.run_sum &&
@@ -764,22 +768,24 @@ int selftest() {
     }
     constexpr std::int64_t fence_ns = 1'000'000;
     const auto through = lead.sender->sent_through();
-    lead.receiver->note_peer_sent_through(through, fence_ns);
-    const auto early = lead.receiver->wire_feedback(fence_ns, 0);
+    lead.receiver->note_peer_sent_through(through, 0, fence_ns);
+    const auto early = lead.receiver->wire_feedback(fence_ns, 0, 0);
     std::vector<std::uint8_t> lbuf(wire::kFeedbackLen, 0);
     wire::write_feedback(lbuf.data(), early);
     wire::Feedback lg;
     check("feedback valid when delivered leads settle",
           lead_delivered == 3 && lead.receiver->stats().rx_settled == 0 &&
-              wire::parse_feedback(lbuf, &lg) && lg.settled_through == 0 &&
-              lg.blocks == 0 && lg.delivered == 0);
+              wire::parse_feedback(lbuf, &lg) &&
+              lg.settled_through_stream == 0 && lg.blocks == 0 &&
+              lg.delivered == 0);
 
     const auto settled = lead.receiver->wire_feedback(
-        fence_ns + lead.sender->config().reassembly_ns, 0);
+        fence_ns + lead.sender->config().reassembly_ns, 0, 0);
     wire::write_feedback(lbuf.data(), settled);
     check("feedback includes delivered blocks once settled",
-          wire::parse_feedback(lbuf, &lg) && lg.settled_through == through &&
-              lg.blocks == 3 && lg.delivered == 3);
+          wire::parse_feedback(lbuf, &lg) &&
+              lg.settled_through_stream == through && lg.blocks == 3 &&
+              lg.delivered == 3);
   }
 
   std::printf("\n[FEC: layered copies]\n");
@@ -983,9 +989,10 @@ int selftest() {
           p.receiver->feed(dgs[i], 0, &out, nullptr);
         }
       }
-      p.receiver->note_peer_sent_through(p.sender->sent_through(), 0);
+      p.receiver->note_peer_sent_through(p.sender->sent_through_stream(),
+                                         p.sender->sent_through_critical(), 0);
       constexpr std::int64_t at = 60'000'000;
-      p.sender->on_feedback(p.receiver->wire_feedback(at, 0), at);
+      p.sender->on_feedback(p.receiver->wire_feedback(at, 0, 0), at);
       check("blkmiss from settled - delivered: whole-block loss is visible",
             p.sender->critical().stats().blocks == 4 &&
                 std::fabs(p.sender->observed().critical_loss - 0.25) < 1e-9);

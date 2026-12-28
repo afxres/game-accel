@@ -260,9 +260,11 @@ void send_shards(ga::net::Cable& cable, const sockaddr_storage& to,
 // 控制环的采样周期和块延迟绑在一起.
 void send_feedback(ga::net::Cable& cable, const sockaddr_storage& to,
                    ga::crypto::Session* session, ga::wire::BlockReceiver* rx,
-                   std::uint32_t sent_through, std::int64_t tns,
-                   std::vector<uint8_t>* scratch, std::string* err) {
-  const ga::wire::Feedback fb = rx->wire_feedback(tns, sent_through);
+                   std::uint32_t sent_stream, std::uint32_t sent_critical,
+                   std::int64_t tns, std::vector<uint8_t>* scratch,
+                   std::string* err) {
+  const ga::wire::Feedback fb =
+      rx->wire_feedback(tns, sent_stream, sent_critical);
   std::array<uint8_t, ga::wire::kFeedbackLen> raw{};
   ga::wire::write_feedback(raw.data(), fb);
   const std::span<const uint8_t> body(raw.data(), raw.size());
@@ -280,7 +282,8 @@ bool consume_feedback(std::span<const uint8_t> plain,
   if (!ga::wire::parse_feedback(plain, &fb)) {
     return false;
   }
-  rx.note_peer_sent_through(fb.sent_through, tns);
+  rx.note_peer_sent_through(fb.sent_through_stream, fb.sent_through_critical,
+                            tns);
   tx.on_feedback(fb, tns);
   return true;
 }

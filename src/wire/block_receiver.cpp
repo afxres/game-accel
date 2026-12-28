@@ -216,7 +216,9 @@ bool BlockReceiver::feed(const fec::ShardHeader& h,
   const std::uint64_t bit = std::uint64_t{1} << h.index;
   Slot* slot = find_slot(h.block_id);
   if (slot == nullptr) {
-    if (h.block_id < peer_ready_through_) {
+    const std::uint32_t ready =
+        h.cls == fec::kClassStream ? peer_ready_stream_ : peer_ready_critical_;
+    if (h.block_id < ready) {
       ++stats_.rx_shards_late;
       return false;
     }
@@ -390,15 +392,23 @@ bool BlockReceiver::holds_session(const crypto::Session* s) const {
 }
 
 void BlockReceiver::poll(std::int64_t now_ns) {
-  while (!peer_fences_.empty() && peer_fences_.front().ready_ns <= now_ns) {
-    peer_ready_through_ = peer_fences_.front().through;
-    peer_fences_.pop_front();
+  while (!peer_fences_stream_.empty() &&
+         peer_fences_stream_.front().ready_ns <= now_ns) {
+    peer_ready_stream_ = peer_fences_stream_.front().through;
+    peer_fences_stream_.pop_front();
+  }
+  while (!peer_fences_critical_.empty() &&
+         peer_fences_critical_.front().ready_ns <= now_ns) {
+    peer_ready_critical_ = peer_fences_critical_.front().through;
+    peer_fences_critical_.pop_front();
   }
   for (Slot& s : slots_) {
     if (!s.used) {
       continue;
     }
-    const bool sender_done = s.id < peer_ready_through_;
+    const std::uint32_t ready =
+        s.cls == fec::kClassStream ? peer_ready_stream_ : peer_ready_critical_;
+    const bool sender_done = s.id < ready;
     if (!s.done) {
       if (sender_done || now_ns >= incomplete_deadline(s)) {
         stats_.rx_timeouts += 1;
@@ -421,8 +431,13 @@ std::int64_t BlockReceiver::incomplete_deadline(const Slot& s) const {
 
 std::int64_t BlockReceiver::next_deadline_ns(std::int64_t now_ns) const {
   (void)now_ns;
-  std::int64_t at =
-      peer_fences_.empty() ? kNoDeadlineNs : peer_fences_.front().ready_ns;
+  std::int64_t at = kNoDeadlineNs;
+  if (!peer_fences_stream_.empty()) {
+    at = std::min(at, peer_fences_stream_.front().ready_ns);
+  }
+  if (!peer_fences_critical_.empty()) {
+    at = std::min(at, peer_fences_critical_.front().ready_ns);
+  }
   for (const Slot& s : slots_) {
     if (!s.used) {
       continue;
@@ -457,7 +472,10 @@ Feedback BlockReceiver::feedback(std::int64_t now_ns) {
 }
 
 void BlockReceiver::record_receipt(const Slot& s) {
-  if (s.id < std::max(receipt_.settled_through, receipt_.history_floor)) {
+  const std::uint32_t settled = s.cls == fec::kClassStream
+                                    ? receipt_.settled_through_stream
+                                    : receipt_.settled_through_critical;
+  if (s.id < std::max(settled, receipt_.history_floor)) {
     return;
   }
   const auto shards = static_cast<std::uint8_t>(s.k + s.m);
@@ -469,28 +487,41 @@ void BlockReceiver::record_receipt(const Slot& s) {
   }
 }
 
-void BlockReceiver::note_peer_sent_through(std::uint32_t through,
+void BlockReceiver::note_peer_sent_through(std::uint32_t stream_through,
+                                           std::uint32_t critical_through,
                                            std::int64_t now_ns) {
-  const auto latest =
-      peer_fences_.empty() ? peer_ready_through_ : peer_fences_.back().through;
-  if (through <= latest) {
-    return;
-  }
   const auto ready = now_ns + cfg_.reassembly_ns;
-  if (!peer_fences_.empty() &&
-      (peer_fences_.back().ready_ns == ready || peer_fences_.size() == 64)) {
-    peer_fences_.back() = {through, ready};
-  } else {
-    peer_fences_.push_back({through, ready});
-  }
+  const auto add_fence = [&](std::deque<SendFence>& fences,
+                             std::uint32_t ready_through,
+                             std::uint32_t through) {
+    const auto latest = fences.empty() ? ready_through : fences.back().through;
+    if (through <= latest) {
+      return;
+    }
+    if (!fences.empty() &&
+        (fences.back().ready_ns == ready || fences.size() == 64)) {
+      fences.back() = {through, ready};
+    } else {
+      fences.push_back({through, ready});
+    }
+  };
+  add_fence(peer_fences_stream_, peer_ready_stream_, stream_through);
+  add_fence(peer_fences_critical_, peer_ready_critical_, critical_through);
 }
 
 Feedback BlockReceiver::wire_feedback(std::int64_t now_ns,
-                                      std::uint32_t sent_through) {
+                                      std::uint32_t sent_stream,
+                                      std::uint32_t sent_critical) {
   poll(now_ns);
-  auto it = received_blocks_.begin();
-  while (it != received_blocks_.end() && it->first < peer_ready_through_) {
+  for (auto it = received_blocks_.begin(); it != received_blocks_.end();) {
     const ReceivedBlock& block = it->second;
+    const std::uint32_t ready = block.cls == fec::kClassStream
+                                    ? peer_ready_stream_
+                                    : peer_ready_critical_;
+    if (it->first >= ready) {
+      ++it;
+      continue;
+    }
     const std::uint64_t missing =
         ((std::uint64_t{1} << block.shards) - 1) & ~block.seen;
     const auto erased = static_cast<std::uint64_t>(std::popcount(missing));
@@ -510,8 +541,10 @@ Feedback BlockReceiver::wire_feedback(std::int64_t now_ns,
     }
     it = received_blocks_.erase(it);
   }
-  receipt_.sent_through = sent_through;
-  receipt_.settled_through = peer_ready_through_;
+  receipt_.sent_through_stream = sent_stream;
+  receipt_.sent_through_critical = sent_critical;
+  receipt_.settled_through_stream = peer_ready_stream_;
+  receipt_.settled_through_critical = peer_ready_critical_;
   return receipt_;
 }
 

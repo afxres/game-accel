@@ -1228,8 +1228,8 @@ void TunnelClient::poll_tx(std::int64_t tns, bool fb_due) {
       send_shards(*cable, dst, shards, *tx, &sim, &err);
     }
     if (fb_due && rx != nullptr) {
-      send_feedback(*cable, dst, session, rx.get(), tx->sent_through(), tns,
-                    &fb_scratch, &err);
+      send_feedback(*cable, dst, session, rx.get(), tx->sent_through_stream(),
+                    tx->sent_through_critical(), tns, &fb_scratch, &err);
     }
   }
   if (record_pacer != nullptr) {
