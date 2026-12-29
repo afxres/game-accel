@@ -65,7 +65,7 @@ Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-
 
 所有打印出来的速率字段统一自动选单位: 小于 1 Mbps 写 `Kbps`, 否则写 `Mbps` (1 Mbps =
 1000 Kbps), 两种单位都保留两位小数, 方便终端里逐行对齐小数点. 覆盖 `up`/`down`, `[FEC]` 的
-`pace`, `[link]` 的 `rate`/`udp_cap`/`udp_tx`/`tcp`, `[tcp]` 的 `rate`/`g`, 启动日志里的 TCP
+`pace`, `[link]` 的 `rate`/`udp_cap`/`udp_tx`/`crit_tx`/`tcp_wire`/`udp_demand`/`tcp`, `[tcp]` 的 `rate`/`g`, 启动日志里的 TCP
 速率配置与 `stats-sim`/`fec-sim` 的链路速率; 只有两个单位, 不会在 Gbps 之间跳.
 
 ### 丢包与延迟
@@ -154,12 +154,14 @@ fakeTCP 的 CABLE 行不打印 `trunc`; `retx`/`retxB`/`dup` 仅非零时出现.
 | `rtt_base` | RTT 低基线 (60s 长期窗口 P5, ms; `-` 为尚无样本) | `thr` | 当前 RTT 越线阈值 (P95 高包络 + 固定余量与串行化项, ms) |
 | `jit` | 探测抖动 (相邻合格样本差绝对值的 EWMA, ms; 样本不足时 `-`, `0.00ms` 是合法零抖动; 只作诊断) | `udp_cap` | 当前 UDP stream 上限 (TCP 无活跃流 0.70R; 有活跃流 0.45R, stream 提供需求低时收窄留探针余量, TCP 被折扣/限速压低时反向借用其未用份额) |
 | `udp_tx` | 最近 UDP stream 实际出线字节速率 EWMA (自动; 含 FEC 副本与外层封装) | `tcp` | 当前 TCP 生效预算 (UDP stream 空闲 0.90R; 活跃时 0.45R 再加 UDP 低需求时借出的份额, 含丢包折扣与 `--tcp-rate-kbps` 硬上限) |
+| `crit_tx` | 最近 critical 类实际出线字节速率 EWMA (自动; 含关键副本与外层封装) | `tcp_wire` | 最近 TCP 类实际出线记录帧字节速率 EWMA (自动) |
+| `udp_demand` | stream 侧提供的线上字节需求 EWMA (入队即记, 含随后因队列/暂停丢弃的帧; 低需求借用用它而不是 `udp_tx`) | | |
 | `floss` | 最近有效的出方向底层数据帧丢包样本 (仅启用 `--tcp` 时显示, 无样本写 `-`) | `paused` | 距解除暂停剩余 (ms) |
 | `cong` | 距拥塞保持结束剩余 (ms) | `drop` | 直通中继整形队列丢弃 stream/critical (仅直通中继行) |
 
 `[tcp]` 的 `g` 与这里 `rate` 是同一份探测速率, `[FEC]` 的 `pace` 是同一值 (同样自动选单位).
 `[tcp]` 的 `rate` 与 `[link]` 的 `tcp` 同源, 都是经过共享分配, `floss` 折扣和显式 `--tcp-rate-kbps` 硬上限后的 TCP 生效预算; `udp_cap` 随 TCP 是否活跃按
-0.70R / 0.45R 变化, `tcp` 随 UDP stream 是否活跃按 0.90R / 0.45R 变化, 双方都活跃且 stream 侧提供的线上字节需求长期低于名义份额 25% 时 TCP 借用闲置部分 (UDP 保留 25% 名义份额作探针余量; 暂停/拥塞导致实际出线低不算低需求; TCP 被折扣/硬上限压低时反向借给 UDP), 再加上按实际出线字节统计的 `udp_tx` 就能看出预算怎么分. RTT 原始样本只在 `[CABLE]` 的 `rtt` (日志窗口平均) 展示;
+0.70R / 0.45R 变化, `tcp` 随 UDP stream 是否活跃按 0.90R / 0.45R 变化, 双方都活跃且 stream 侧提供的线上字节需求 (`udp_demand`) 长期低于名义份额 25% 时 TCP 借用闲置部分 (UDP 保留 25% 名义份额作探针余量; 暂停/拥塞导致 `udp_tx` 掉低但 `udp_demand` 仍高不算低需求; TCP 被折扣/硬上限压低时反向借给 UDP), 再加上按实际出线字节统计的 `udp_tx`/`crit_tx`/`tcp_wire` 就能看出预算怎么分. RTT 原始样本只在 `[CABLE]` 的 `rtt` (日志窗口平均) 展示;
 `[link]` 只保留阈值计算用的长期低基线 `rtt_base` 与探测抖动 `jit`, 不再重复最新样本.
 `rtt_base` 取 60s 长期窗口 (只收空载的非越线样本, 启动与长空窗再捕获阶段全收) 的 P5,
 `thr` 取同窗口 P95 正常高包络加固定余量 `rtt_slack` 与帧串行化项
@@ -316,11 +318,13 @@ ga watch --chart-window 300                             # 图表时间窗 10..60
   回退为 `+-`, 窄屏放不下时省略 `±` 段). `HBLOSS` 固定取心跳丢包 `hbloss`, 不随 `--tcp`
   切换口径; TCP 预算折扣对应的 `floss` 在 `[link]` 日志与 `--once` 的 `link` 行里看.
   `DETAIL` 的 `CARRIER` 列显示探测抖动 `jit` (短名,
-  与 `[link]` 同源; 至少两个连续合格 RTT 样本才显示, 未知时显示 `-`). `ga watch --once`
+  与 `[link]` 同源; 至少两个连续合格 RTT 样本才显示, 未知时显示 `-`), `LINK` 列显示
+  `crit_tx`/`tcp_wire`/`udp_demand` 实际出线与需求. `ga watch --once`
   是实时快照: `rtt` 用瞬时值, `mdev` 用 16 样本
   `rtt_mdev_ms`; `--once --recent-average` 改打 `--log-ms` 窗口平均值 (`rtt` 窗口平均,
   `mdev` 窗口标准差, UP/DOWN 窗口平均, 与 journalctl 周期日志同口径); 表格的 `HBLOSS` 列固定为
-  `hbloss`, `link` 行的 `floss` 字段仅启用 `--tcp` 时出现; 表格的 TCP 列与 link 行的 `tcp_bud`
+  `hbloss`; `link` 行另外打印 `crit_tx`/`tcp_wire`/`udp_demand` 实际出线三类字节与 stream
+  需求 EWMA, `floss` 字段仅启用 `--tcp` 时出现; 表格的 TCP 列与 link 行的 `tcp_bud`
   取同一个 TCP 生效预算 (含 `--tcp-rate-kbps` 硬上限).
 - **`CHART`**: 每个 worker 按时间戳保留最近 `--chart-window` 秒内的采样 (`10..600`, 默认 300; 采样时刻取
   daemon 快照的 `sampled_ns`, 窗前最多留一个前驱样本用于左缘连线), 所有指标/平铺与堆叠布局/UTF-8 与
@@ -354,12 +358,13 @@ ga watch --chart-window 300                             # 图表时间窗 10..60
   (每张最少 3 行图高, 最多 5 张, `c`/`C` 选择起始指标), 但宽度够放 DETAIL 时优先保住 DETAIL,
   只有余量够叠第二张图时才叠; 高度放不下多张时才回到单图模式. 图高不再设固定上限, 多出来的
   终端高度会按行均分给图表 (如 270x72 会铺到 DETAIL 之上), 不再留大片空白.
-- **`DETAIL`**: 周期计数日志字段的完整视图 (仅终端足够宽且高时显示). 列宽按当前内容实测
-  分配, 不再写死列宽或宽度阈值: 紧凑档固定 4 行内容 (面板 6 行, 120x30 即是), 只保留核心
-  `RELAY` / `TCP` / `CARRIER` 字段并显示 `compact`; 终端更高时展开为完整档, 标题右侧显示
-  `full counters`, 第一段是 `RELAY` / `TCP` / `CARRIER`, 第二段是 `FEC` / `LINK` /
-  `ENTRY`+`REKEY` (客户端本地入口与 rekey 计数独立成组, 服务端只有 `REKEY`), 两段之间用横线
-  分隔; 同列多个分组标题各自另起一行. 字段缩写沿用本文件"日志字段"一节; DETAIL 里
+- **`DETAIL`**: 周期计数日志字段的完整视图 (仅终端足够宽且高时显示). 列宽与行高都按当前
+  内容动态测量并贪心分配, 不写死列宽/行数/宽度阈值: 紧凑档固定 4 行内容 (面板 6 行,
+  120x30 即是), 只保留核心 `RELAY` / `TCP` / `CARRIER` 字段并显示 `compact`; 终端更高时
+  按内容实际行数展开为完整档, 标题右侧显示 `full counters`, 第一段是 `RELAY` / `TCP` /
+  `CARRIER`, 第二段是 `FEC` / `LINK` / `ENTRY`+`REKEY` (客户端本地入口与 rekey 计数独立
+  成组, 服务端只有 `REKEY`), 两段之间用横线分隔; 同列多个分组标题各自另起一行. `LINK` 段
+  包含 `crit_tx`/`tcp_wire`/`udp_demand`, 与 `[link]` 日志及 `--once` 同源. 字段缩写沿用本文件"日志字段"一节; DETAIL 里
   额外用 `critdlv A/B` 表示 `[FEC]` 的 `crit A/B` (关键类已交付/已定论), `blk x/y` 紧凑档为
   出块/片数, 完整档在 `FEC` 段拆成 `blk` 与 `shard`. 颜色只表达状态: 分组标题青色粗体, 普通
   值中性文本, 只有无标签的 carrier 类型 (`faketcp`/`udp`) 默认亮白粗体, `flows`/`pin`/`active`

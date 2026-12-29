@@ -1214,6 +1214,9 @@ TEST_CASE("watch render: detail keeps 6 lines at 120x30 and covers log fields") 
   s.blk_dropped = 1;
   s.fec_pace_bo = 1;
   s.udp_recent_bps = 1.5e6;
+  s.critical_recent_bps = 0.75e6;
+  s.tcp_recent_bps = 3.25e6;
+  s.stream_demand_bps = 2.5e6;
   s.relay_pace_drop_stream = 1;
   s.relay_pace_drop_critical = 2;
   s.paused_ms = 10;
@@ -1245,7 +1248,8 @@ TEST_CASE("watch render: detail keeps 6 lines at 120x30 and covers log fields") 
         "amp 1.25x", "red 1/6", "crit 0/3", "dlv 9/10", "blkmiss 1.50%",
         "critdlv 5/5", "hold 4.00ms", "gap 0.40ms", "shard 70", "fb 20",
         "mchg 1+2", "rxm 1/0", "rxblk 9", "lost 1", "auth 1", "q 128",
-        "drop 1/2", "bko 1", "udp_cap 14.0M", "udp_tx 1.50M", "floss 0.0%",
+        "drop 1/2", "bko 1", "udp_cap 14.0M", "udp_tx 1.50M",
+        "crit_tx 750K", "tcp_wire 3.25M", "udp_demand 2.50M", "floss 0.0%",
         "paused 10ms", "cong 20ms"}) {
     CHECK(all.find(needle) != std::string::npos);
   }
@@ -1471,9 +1475,9 @@ TEST_CASE("watch render: short rtt chart keeps thr dots in shared cell") {
     cs.rtt_base_ms = 139.4;
     cs.rtt_thr_ms = 160.2;
   }
-  // 118x40 的画图高只有 3 行 (12 个 Braille 点行), RTT/base 与 thr 落在同一个
+  // 118x41 的画图高为 3 行 (12 个 Braille 点行), RTT/base 与 thr 落在同一个
   // 终端格的相邻点行 (thr 优先级 2 低于 RTT 的 3); thr 的点迹仍必须保留.
-  const auto lines = render(conns, 118, 40, 0, 0, 4, false, true, true);
+  const auto lines = render(conns, 118, 41, 0, 0, 4, false, true, true);
   std::string plot;
   std::string first_row;
   bool in_rtt = false;
@@ -1989,9 +1993,9 @@ TEST_CASE("watch render: budgets keeps close TCP in shared braille cell") {
     }
     return out;
   };
-  // 118x40 画图高 3 行, R=20 与 TCP=18 落在同一 Braille 格的相邻点行:
+  // 118x41 画图高 3 行, R=20 与 TCP=18 落在同一 Braille 格的相邻点行:
   // 每个终端格在 R/TCP 间轮换, 每格只画一条线的单行点迹, 颜色都可见.
-  const auto close = render(conns, 118, 40, 0, 0, 1, false, true, true);
+  const auto close = render(conns, 118, 41, 0, 0, 1, false, true, true);
   const auto close_panel = budgets_panel(close);
   REQUIRE(close_panel.first.find("budgets (Mbps)") != std::string::npos);
   CHECK(close_panel.first.find("38;5;78") != std::string::npos);  // 图例
@@ -2205,6 +2209,27 @@ TEST_CASE("watch render: TCP budget displays effective capped rate everywhere") 
   const std::string once = join_lines(ga::watch::render_once_lines({c}));
   CHECK(once.find("tcp_bud 5.00 Mbps") != std::string::npos);
   CHECK(once.find("5.00M") != std::string::npos);
+}
+
+TEST_CASE("watch render: link usage and demand fields reach once and detail") {
+  Conn c = make_client("cli-budget");
+  SlotSnapshot& s = c.snap.slots[0];
+  s.critical_recent_bps = 750'000.0;
+  s.tcp_recent_bps = 3'250'000.0;
+  s.stream_demand_bps = 2'500'000.0;
+  const std::string once = join_lines(ga::watch::render_once_lines({c}));
+  CHECK(once.find("crit_tx 750.00 Kbps") != std::string::npos);
+  CHECK(once.find("tcp_wire 3.25 Mbps") != std::string::npos);
+  CHECK(once.find("udp_demand 2.50 Mbps") != std::string::npos);
+  for (const int cols : {118, 130, 160, 220}) {
+    const auto lines = render({c}, cols, 60);
+    CHECK(line_widths_ok(lines, cols));
+    const std::string all = join_lines(lines);
+    CHECK(all.find("DETAIL") != std::string::npos);
+    CHECK(all.find("crit_tx 750K") != std::string::npos);
+    CHECK(all.find("tcp_wire 3.25M") != std::string::npos);
+    CHECK(all.find("udp_demand 2.50M") != std::string::npos);
+  }
 }
 
 TEST_CASE("watch render: HBLOSS uses heartbeat loss, not TCP floss") {

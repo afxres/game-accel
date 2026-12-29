@@ -83,6 +83,9 @@ ga::monitor::SlotSnapshot make_monitor_slot(
     s.link_rate_bps = lb.rate_bps;
     s.udp_cap_bps = lb.udp_cap_bps;
     s.udp_recent_bps = lb.udp_recent_bps;
+    s.critical_recent_bps = lb.critical_recent_bps;
+    s.tcp_recent_bps = lb.tcp_recent_bps;
+    s.stream_demand_bps = lb.stream_demand_bps;
     s.tcp_budget_bps = lb.tcp_budget_bps;
     s.rtt_base_ms = lb.rtt_base_ms;
     s.rtt_thr_ms = lb.rtt_threshold_ms;

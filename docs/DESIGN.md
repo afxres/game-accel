@@ -645,7 +645,9 @@ UDP stream 活跃时沿用 0.70R 上限 (再留 20% R 的 critical/队列余量;
 按 stream 队列非空或最近 400ms 内真的发过 stream 帧判定活跃, 空闲 UDP 流没有帧自然不占预算.
 **实际出线字节统一记账**: `SendPacer` 按实际发出的片上/记录帧字节(含外层头, tag 与 FEC 副本)
 记入 `LinkBudget` 的 critical/stream 类, TCP 转发回调按封好的记录帧实际字节记入 TCP 类;
-三类各自维护 200ms 时间常数的 EWMA (`udp_tx` 只展示 stream 类, 快照另带 critical/tcp 用量).
+三类各自维护 200ms 时间常数的 EWMA (`udp_tx`/`crit_tx`/`tcp_wire` 分别展示 stream/critical/TCP
+实际出线, `udp_demand` 展示 stream 提供需求); 快照, `[link]` 日志, `ga watch --once` 与 DETAIL
+同源.
 **低需求份额借用**: 需求与容量分开记账: stream 侧在入队时记提供的线上字节需求
 (含随后因队列满/暂停被丢弃的帧), 实际出线字节单记 EWMA; 只有 TCP 有需求且 stream
 提供需求持续低于名义份额的 25% 时, 才把 UDP 上限收窄到名义份额的 25% 作为探针余量,
@@ -658,7 +660,7 @@ TCP 预算再按 `floss` (PING/PONG 对账出的本端出方向底层数据帧�
 watch 快照与 `budgets` 图共用一个值; `--probe-max-kbps` 为本端出方向的探测速率封顶, TCP 与 UDP
 stream 在这个方向共享预算, 两端独立探测. 探测与预算状态归自己的
 面板行: 有整形器 (FEC 或直通中继) 或 TCP 消费方时每周期打 `[link]` (`rate`/`bo`/`rtt_base`/`thr`/`jit`/
-`udp_cap`/`udp_tx`/`tcp`/`paused`/`cong`, 启用 `--tcp` 时另含 `floss`, 直通中继行尾另有 `drop` stream/critical), 快照由 `LinkBudget::stats()` 统一产出,
+`udp_cap`/`udp_tx`/`crit_tx`/`tcp_wire`/`udp_demand`/`tcp`/`paused`/`cong`, 启用 `--tcp` 时另含 `floss`, 直通中继行尾另有 `drop` stream/critical), 快照由 `LinkBudget::stats()` 统一产出,
 不在 `CABLE` 行里混入估计值, 也不让 `[tcp]`/`[FEC]` 两处各自猜一份.
 
 **窗口, RTT 与重传**: TCP 每流窗口 = TCP 预算速率 x 2 x (srtt + min(4*rttvar, srtt)),

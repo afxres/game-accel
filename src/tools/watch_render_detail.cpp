@@ -473,6 +473,12 @@ Column make_link_tokens(const Styles& st, const monitor::SlotSnapshot& s) {
       kv_token(st, "udp_cap", fmt_rate_short(s.udp_cap_bps / 1e6), st.value));
   col.push_back(
       kv_token(st, "udp_tx", fmt_rate_short(s.udp_recent_bps / 1e6), st.value));
+  col.push_back(kv_token(
+      st, "crit_tx", fmt_rate_short(s.critical_recent_bps / 1e6), st.value));
+  col.push_back(kv_token(st, "tcp_wire", fmt_rate_short(s.tcp_recent_bps / 1e6),
+                         st.value));
+  col.push_back(kv_token(st, "udp_demand",
+                         fmt_rate_short(s.stream_demand_bps / 1e6), st.value));
   col.push_back(
       kv_token(st, "tcp", fmt_rate_short(s.tcp_budget_bps / 1e6), st.value));
   col.push_back(loss_token(st, "floss", s.floss_pct));

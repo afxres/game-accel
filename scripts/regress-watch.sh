@@ -77,7 +77,7 @@ if [ $? -ne 0 ]; then
 fi
 for pat in "GA WATCH once" "HBLOSS" "server" "client" "link rate" "jit" \
   "mdev" "floss" "relay flows" "pin 0/16" "tcp open" "active 0/64" \
-  "tcp_bud 1.02 Mbps"; do
+  "tcp_bud 1.02 Mbps" "crit_tx" "tcp_wire" "udp_demand"; do
   case "$OUT" in
     *"$pat"*) ;;
     *)
@@ -91,8 +91,8 @@ for log in "$TMP/srv.log" "$TMP/cli.log"; do
     echo "regress-watch: $(basename "$log") missing capped [tcp] rate" >&2
     fail=1
   fi
-  if ! grep -Eq '\[link\] rate .* tcp 1\.02Mbps' "$log"; then
-    echo "regress-watch: $(basename "$log") missing capped [link] tcp" >&2
+  if ! grep -Eq '\[link\] rate .* crit_tx .* tcp_wire .* udp_demand .* tcp 1\.02Mbps' "$log"; then
+    echo "regress-watch: $(basename "$log") missing capped [link] fields" >&2
     fail=1
   fi
 done

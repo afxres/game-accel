@@ -211,13 +211,16 @@ std::vector<std::string> render_once_lines(const std::vector<Conn>& conns,
       std::snprintf(
           l2, sizeof(l2),
           "  link rate %s  udp_cap %s  tcp_bud %s  tcp_tx %s  tcp_rx %s  "
-          "udp_tx %s  udp_rx %s  rtt_base %s  thr %s  jit %s%s  "
-          "paused %lldms  cong %lldms",
+          "udp_tx %s  udp_rx %s  crit_tx %s  tcp_wire %s  udp_demand %s  "
+          "rtt_base %s  thr %s  jit %s%s  paused %lldms  cong %lldms",
           fmt_rate_long(s.link_rate_bps / 1e6).c_str(),
           fmt_rate_long(s.udp_cap_bps / 1e6).c_str(),
           fmt_rate_long(s.tcp_budget_bps / 1e6).c_str(),
           fmt_rate_long(tcp_up).c_str(), fmt_rate_long(tcp_down).c_str(),
           fmt_rate_long(udp_up).c_str(), fmt_rate_long(udp_down).c_str(),
+          fmt_rate_long(s.critical_recent_bps / 1e6).c_str(),
+          fmt_rate_long(s.tcp_recent_bps / 1e6).c_str(),
+          fmt_rate_long(s.stream_demand_bps / 1e6).c_str(),
           fmt_rtt_long(s.rtt_base_ms).c_str(),
           fmt_rtt_long(s.rtt_thr_ms).c_str(),
           fmt_rtt_long(s.rtt_jitter_ms).c_str(), floss_buf,

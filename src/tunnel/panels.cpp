@@ -236,10 +236,18 @@ void print_link_panel(const char* who, const ga::wire::LinkBudget& budget,
   char rate_buf[24];
   char udp_cap_buf[24];
   char udp_tx_buf[24];
+  char crit_tx_buf[24];
+  char tcp_wire_buf[24];
+  char udp_demand_buf[24];
   char tcp_buf[24];
   ga::fmt::bitrate(s.rate_bps / 1e6, rate_buf, sizeof(rate_buf));
   ga::fmt::bitrate(s.udp_cap_bps / 1e6, udp_cap_buf, sizeof(udp_cap_buf));
   ga::fmt::bitrate(s.udp_recent_bps / 1e6, udp_tx_buf, sizeof(udp_tx_buf));
+  ga::fmt::bitrate(s.critical_recent_bps / 1e6, crit_tx_buf,
+                   sizeof(crit_tx_buf));
+  ga::fmt::bitrate(s.tcp_recent_bps / 1e6, tcp_wire_buf, sizeof(tcp_wire_buf));
+  ga::fmt::bitrate(s.stream_demand_bps / 1e6, udp_demand_buf,
+                   sizeof(udp_demand_buf));
   ga::fmt::bitrate(s.tcp_budget_bps / 1e6, tcp_buf, sizeof(tcp_buf));
   char drop_buf[64] = "";
   if (pace != nullptr) {
@@ -249,11 +257,12 @@ void print_link_panel(const char* who, const ga::wire::LinkBudget& budget,
   }
   std::printf(
       "[%s][link] rate %s  bo %llu  rtt_base %s  thr %s  jit %s  "
-      "udp_cap %s  udp_tx %s  tcp %s%s  paused %lldms  cong %lldms%s\n",
+      "udp_cap %s  udp_tx %s  crit_tx %s  tcp_wire %s  udp_demand %s  "
+      "tcp %s%s  paused %lldms  cong %lldms%s\n",
       who, rate_buf, static_cast<unsigned long long>(s.backed_off), rtt_base,
-      thr, jit, udp_cap_buf, udp_tx_buf, tcp_buf, floss_buf,
-      static_cast<long long>(paused_ms), static_cast<long long>(cong_ms),
-      drop_buf);
+      thr, jit, udp_cap_buf, udp_tx_buf, crit_tx_buf, tcp_wire_buf,
+      udp_demand_buf, tcp_buf, floss_buf, static_cast<long long>(paused_ms),
+      static_cast<long long>(cong_ms), drop_buf);
   std::fflush(stdout);
 }
 

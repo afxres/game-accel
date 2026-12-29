@@ -65,6 +65,9 @@ TEST_SUITE("monitor_slot") {
     CHECK(s.floss_pct == doctest::Approx(-1.0));
     CHECK(s.floss_scale == doctest::Approx(1.0));
     CHECK(s.udp_recent_bps == doctest::Approx(0.0));
+    CHECK(s.critical_recent_bps == doctest::Approx(0.0));
+    CHECK(s.tcp_recent_bps == doctest::Approx(0.0));
+    CHECK(s.stream_demand_bps == doctest::Approx(0.0));
     CHECK(s.fec_blocks == 0);
     CHECK(s.fec_loss_pct == doctest::Approx(-1.0));
     CHECK(s.cable_tx_retx == 0);
@@ -144,6 +147,32 @@ TEST_SUITE("monitor_slot") {
         *cable, LinkMetrics{}, nullptr, false, 64, budget.get(), nullptr,
         nullptr, proto, 1'000'000);
     CHECK(s.tcp_budget_bps == doctest::Approx(160'000.0));
+  }
+
+  TEST_CASE("make_monitor_slot maps actual wire usage and stream demand") {
+    auto cable = ga::net::make_cable(ga::net::CableKind::kUdp);
+    REQUIRE(cable != nullptr);
+    auto budget = std::make_shared<ga::wire::LinkBudget>();
+    budget->configure(ga::wire::LinkBudget::default_config(), 0);
+    budget->note_wire_bytes(ga::wire::LinkTrafficClass::kStream, 1000);
+    budget->note_wire_bytes(ga::wire::LinkTrafficClass::kCritical, 2000);
+    budget->note_wire_bytes(ga::wire::LinkTrafficClass::kTcp, 3000);
+    budget->note_stream_demand(4000);
+    budget->tick(100'000'000);
+    ProtoRates proto;
+    const ga::monitor::SlotSnapshot s = make_monitor_slot(
+        *cable, LinkMetrics{}, nullptr, false, 64, budget.get(), nullptr,
+        nullptr, proto, 100'000'000);
+    CHECK(s.udp_recent_bps ==
+          doctest::Approx(budget->udp_recent_bps()));
+    CHECK(s.critical_recent_bps ==
+          doctest::Approx(budget->critical_recent_bps()));
+    CHECK(s.tcp_recent_bps == doctest::Approx(budget->tcp_recent_bps()));
+    CHECK(s.stream_demand_bps ==
+          doctest::Approx(budget->stream_demand_bps()));
+    CHECK(s.critical_recent_bps > 0.0);
+    CHECK(s.tcp_recent_bps > 0.0);
+    CHECK(s.stream_demand_bps > 0.0);
   }
 
   TEST_CASE("make_monitor_slot maps floss scale and long RTT sigma") {

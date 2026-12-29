@@ -35,6 +35,9 @@ TEST_CASE("monitor: snapshot encode/decode roundtrip and validation") {
   s.slots[0].floss_scale = 0.75;
   s.slots[0].tcp_budget_bps = 2.5e6;
   s.slots[0].udp_recent_bps = 1.25e6;
+  s.slots[0].critical_recent_bps = 0.75e6;
+  s.slots[0].tcp_recent_bps = 3.25e6;
+  s.slots[0].stream_demand_bps = 1.75e6;
   s.slots[0].cable_tx_retx = 4;
   s.slots[0].cable_tx_retx_bytes = 512;
   s.slots[0].cable_rx_dups = 3;
@@ -106,6 +109,9 @@ TEST_CASE("monitor: snapshot encode/decode roundtrip and validation") {
   CHECK(out.slots[0].floss_scale == doctest::Approx(0.75));
   CHECK(out.slots[0].tcp_budget_bps == doctest::Approx(2.5e6));
   CHECK(out.slots[0].udp_recent_bps == doctest::Approx(1.25e6));
+  CHECK(out.slots[0].critical_recent_bps == doctest::Approx(0.75e6));
+  CHECK(out.slots[0].tcp_recent_bps == doctest::Approx(3.25e6));
+  CHECK(out.slots[0].stream_demand_bps == doctest::Approx(1.75e6));
   CHECK(out.slots[0].cable_tx_retx == 4);
   CHECK(out.slots[0].cable_tx_retx_bytes == 512);
   CHECK(out.slots[0].cable_rx_dups == 3);
