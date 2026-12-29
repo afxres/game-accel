@@ -565,17 +565,10 @@ fwd_pat = re.compile(
     r"\[tcp-forward\] maps (\d+)\s+accepted (\d+)\s+acceptfail (\d+)")
 
 
-def read_panel(path):
-    lines = []
-    with open(path, "r", errors="replace") as f:
-        for line in f:
-            if "[tcp] streams " in line:
-                lines.append(line)
-    if not lines:
-        raise SystemExit("no [tcp] panel in " + path)
-    m = pat.search(lines[-1])
+def parse_panel(line):
+    m = pat.search(line)
     if not m:
-        raise SystemExit("bad [tcp] panel in %s: %s" % (path, lines[-1].strip()))
+        return None
     def kbps(text):
         v = float(text[:-4])
         return v * 1000.0 if text[-4] in "Mm" else v
@@ -594,7 +587,36 @@ def read_panel(path):
     p["wlim"] = int(next(groups))
     p["ka_ok"] = int(next(groups))
     p["ka_fail"] = int(next(groups))
+    return p
+
+
+def read_panel(path):
+    lines = []
+    with open(path, "r", errors="replace") as f:
+        for line in f:
+            if "[tcp] streams " in line:
+                lines.append(line)
+    if not lines:
+        raise SystemExit("no [tcp] panel in " + path)
+    p = parse_panel(lines[-1])
+    if p is None:
+        raise SystemExit("bad [tcp] panel in %s: %s" % (path, lines[-1].strip()))
     return p, lines[-1].strip()
+
+
+def discounted_while_active(path):
+    # 末帧面板可能已在流量排空后只剩 10Hz PING, 短窗口 floss 样本跌破 3%;
+    # 看整段日志里是否出现过丢包折扣 (rate <= 0.82*g).
+    with open(path, "r", errors="replace") as f:
+        for line in f:
+            if "[tcp] streams " not in line:
+                continue
+            p = parse_panel(line)
+            if p is None:
+                continue
+            if p["g"] > 0.0 and p["rate"] <= p["g"] * 0.82:
+                return True
+    return False
 
 
 def read_fwd(path):
@@ -653,8 +675,8 @@ for who, path in (("client", cli_log), ("server", srv_log)):
     elif name in ("loss10", "loss20"):
         if p["g"] <= 0.0:
             errs.append("%s g=%.0fkbps missing probe rate" % (who, p["g"]))
-        if p["rate"] > p["g"] * 0.82:
-            errs.append("%s rate=%.0fkbps not discounted on loss (g=%.0fkbps)" %
+        if not discounted_while_active(path):
+            errs.append("%s never discounted while active (last rate=%.0fkbps g=%.0fkbps)" %
                         (who, p["rate"], p["g"]))
     if who == "client":
         fwd, fline = read_fwd(path)
