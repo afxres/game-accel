@@ -215,16 +215,10 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
       if (s->relay_max > 0) {
         udp_v += "/" + std::to_string(s->relay_max);
       }
-      const std::string pin_v = s->relay_pinned_max > 0
-                                    ? std::to_string(s->relay_pinned) + "/" +
-                                          std::to_string(s->relay_pinned_max)
-                                    : std::to_string(s->relay_pinned);
-      // 固定顺序 TCP / UDP / PIN; TCP 未启用也保留占位, 后两项位置不漂.
-      const std::string l_full =
-          "TCP " + tcp_v + "  UDP " + udp_v + "  PIN " + pin_v;
-      const std::string l_mid =
-          "TCP " + tcp_v + " UDP " + udp_v + " PIN " + pin_v;
-      const std::string l_short = "T" + tcp_v + " U" + udp_v + " P" + pin_v;
+      // 固定顺序 TCP / UDP; TCP 未启用也保留占位, 后一项位置不漂.
+      const std::string l_full = "TCP " + tcp_v + "  UDP " + udp_v;
+      const std::string l_mid = "TCP " + tcp_v + " UDP " + udp_v;
+      const std::string l_short = "T" + tcp_v + " U" + udp_v;
       std::string streams;
       std::string vol;
       const std::string vol_full = "TX VOL " + up_vol + "  RX VOL " + down_vol;
@@ -256,8 +250,7 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
       }
       const bool saturated =
           (s->tcp_max > 0 && s->tcp_active >= s->tcp_max) ||
-          (s->relay_max > 0 && s->relay_flows >= s->relay_max) ||
-          (s->relay_pinned_max > 0 && s->relay_pinned >= s->relay_pinned_max);
+          (s->relay_max > 0 && s->relay_flows >= s->relay_max);
       if (!vol.empty()) {
         T.add("  ", st.value, th.panel);
         T.add(vol, st.value_strong, th.panel);

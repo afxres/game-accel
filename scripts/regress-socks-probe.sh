@@ -1,13 +1,15 @@
 #!/bin/bash
 #
-# 回归: 两条客户端 UDP 入口 + 流表空闲回收.
+# 回归: 两条客户端 UDP 入口 + 流表空闲回收与 LRU.
 #
 # 1. socks-probe probe 真的走一遍 SOCKS5 UDP ASSOCIATE: TCP 控制连接 -> BND 口
 #    -> 隧道 -> 出口 relay -> 目标 echo, 再逐包校验回程地址与载荷.
 # 2. 静态 --udp-forward 发一发收一发; 空闲超过 --flow-ttl-ms 后再发, 两端的
 #    expired 必须涨, 且新包仍然收得到 (流被回收后能重建, 不是永久坏掉).
-# 3. 从 65 个不同的本地源发 SOCKS5 UDP: 两端的流表上限都是 64, 第 65 条必须
-#    淘汰最久没用的动态流 (pinned 流不许动), 而且 65 发仍然全部回得来.
+# 3. 单个 --udp-forward 映射由 20 个不同本地源端口使用: 每个本地源各占一条
+#    普通流, 不再有静态流 16 条上限拒绝 (旧设计第 17 个本地源会丢包并计 over).
+# 4. 从 97 个不同的本地源发 SOCKS5 UDP: 两端流表上限默认 96, 第 97 条必须淘汰
+#    最久没用的流 (静态映射与动态流一视同仁), 而且 97 发仍然全部回得来.
 #
 # 这些路径的失效大多没有症状: 回程地址错了只是"偶尔抽一下", 流不回收则是
 # 随机端口长期对全网可写. 所以必须真有回归盯着.
@@ -34,10 +36,11 @@ SOCKS_PORT=${GA_SP_SOCKS:-15613}
 ECHO_PORT=${GA_SP_ECHO:-9097}
 FWD_PORT=${GA_SP_FWD:-27018}
 # 1500ms: 一方面静态流要能在 4 倍 TTL 的空闲后确实过期; 另一方面淘汰断言读
-# 面板时 (最后一条流之后 0.5s), 65 条流必须都还活着, 否则看到的是 TTL 回收
-# 后的 63 条而不是表满淘汰后的 64 条.
+# 面板时 (最后一条流之后 0.5s), 97 条流必须都还活着, 否则看到的是 TTL 回收
+# 后的较少条数而不是表满淘汰后的 96.
 TTL_MS=${GA_SP_TTL_MS:-1500}
-FLOWS=${GA_SP_FLOWS:-65}
+MAX_FLOWS=${GA_SP_MAX_FLOWS:-96}
+FLOWS=${GA_SP_FLOWS:-$((MAX_FLOWS + 1))}
 IP_SRV=${IP_SRV:-10.99.0.1}
 IP_CLI=${IP_CLI:-10.99.0.2}
 NS_SRV=${GA_NS_SRV:-ga-srv}
@@ -146,6 +149,47 @@ else
   bad "服务端回收了空闲流" "$SPANEL"
 fi
 
+# ── 单个静态映射: 20 个本地源, 不再有 16 条静态流上限拒绝 ─────────────────
+read -r MULTI_OK < <(
+  ip netns exec "$NS_CLI" python3 - "$FWD_PORT" <<'PY'
+import socket
+import sys
+
+port = int(sys.argv[1])
+socks = []
+ok = 0
+for i in range(20):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(2.0)
+    socks.append(s)
+    payload = b"multi-%02d" % i
+    s.sendto(payload, ("127.0.0.1", port))
+    try:
+        data, _ = s.recvfrom(2048)
+        if data == payload:
+            ok += 1
+    except (socket.timeout, OSError):
+        pass
+for s in socks:
+    s.close()
+print(ok)
+PY
+)
+if [ "${MULTI_OK:-0}" = "20" ]; then
+  ok "单个 --udp-forward 的 20 个本地源全部回包 (无 16 条静态流限制)"
+else
+  bad "单个 --udp-forward 的 20 个本地源全部回包 (无 16 条静态流限制)" \
+    "echoed=${MULTI_OK:-0}/20"
+fi
+
+sleep 0.5
+FPANEL=$(grep -E '^\[forward\]' "$RUNDIR/client.log" | tail -1)
+if [ -n "$FPANEL" ] && ! grep -q "over" <<<"$FPANEL"; then
+  ok "入口面板不再输出静态流超限 over 字段"
+else
+  bad "入口面板不再输出静态流超限 over 字段" "$FPANEL"
+fi
+
 # ── SOCKS5 UDP 探针 ────────────────────────────────────────────────────────
 ip netns exec "$NS_CLI" "$BIN" socks-probe probe --proxy "$IP_CLI:$SOCKS_PORT" \
   --target "$IP_SRV:$ECHO_PORT" --count 5 --interval 0.02 --payload 64 \
@@ -165,14 +209,14 @@ grep -q "wrong return addr 0  bad payload 0" "$RUNDIR/probe.log" &&
 grep -q "RESULT OK" "$RUNDIR/probe.log" &&
   ok "探针判据 RESULT OK" || bad "探针判据 RESULT OK"
 
-# 让静态映射阶段重建的那条 pinned 流先按 TTL 过期, 下面 65 条动态流挤流表时
-# 只保留新建立的一条 pinned 流, 面板断言才是确定的 1/16.
+# 让静态映射阶段的流先按 TTL 过期, 下面 97 条动态流挤流表时面板断言才是
+# 确定的 96/96, 而不是叠加前面的静态映射流.
 sleep 2
 
-# ── 流表满: 65 个源, 两端都必须淘汰而不是拒绝 ─────────────────────────────
-read -r NFLOWS PINOK < <(
+# ── 流表满: 97 个源, 两端都必须淘汰而不是拒绝 ─────────────────────────────
+read -r NFLOWS < <(
   ip netns exec "$NS_CLI" python3 - "$IP_CLI" "$SOCKS_PORT" "$IP_SRV" \
-    "$ECHO_PORT" "$FLOWS" "$FWD_PORT" <<'PY'
+    "$ECHO_PORT" "$FLOWS" <<'PY'
 import socket
 import struct
 import sys
@@ -182,7 +226,6 @@ proxy_port = int(sys.argv[2])
 target_host = sys.argv[3]
 target_port = int(sys.argv[4])
 n = int(sys.argv[5])
-fwd_port = int(sys.argv[6])
 
 ctl = socket.create_connection((proxy_host, proxy_port), timeout=6)
 ctl.sendall(b"\x05\x01\x00")
@@ -196,19 +239,6 @@ bnd = (socket.inet_ntoa(rep[4:8]), struct.unpack("!H", rep[8:10])[0])
 if bnd[0] == "0.0.0.0":
     bnd = (proxy_host, bnd[1])
 
-pin = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-pin.settimeout(2.0)
-
-
-def ping_pinned(tag):
-    pin.sendto(tag, ("127.0.0.1", fwd_port))
-    data, _ = pin.recvfrom(2048)
-    return data == tag
-
-
-# 先建立一条 pinned 静态映射流; 在 65 条动态流挤流表期间定期续命并最终
-# 验证它没有被 LRU 淘汰 (服务端面板同时应报 pinned 1/16).
-pin_ok = ping_pinned(b"pin-start")
 hdr = b"\x00\x00\x00\x01" + socket.inet_aton(target_host) + \
     struct.pack("!H", target_port)
 ok = 0
@@ -224,11 +254,7 @@ for i in range(n):
             ok += 1
     finally:
         s.close()
-    if i % 8 == 7:
-        pin_ok = pin_ok and ping_pinned(b"pin-%04d" % i)
-pin_ok = pin_ok and ping_pinned(b"pin-end")
-pin.close()
-print(ok, 1 if pin_ok else 0)
+print(ok)
 PY
 )
 if [ "${NFLOWS:-0}" = "$FLOWS" ]; then
@@ -236,20 +262,21 @@ if [ "${NFLOWS:-0}" = "$FLOWS" ]; then
 else
   bad "第 $FLOWS 条流触发淘汰后仍有 $NFLOWS 发回程" "want=$FLOWS"
 fi
-[ "${PINOK:-0}" = "1" ] &&
-  ok "65 条流淘汰期间 pinned 静态映射流持续可通" ||
-  bad "65 条流淘汰期间 pinned 静态映射流持续可通" "pin=$PINOK"
 
 sleep 0.5
 CPANEL=$(grep -E '^\[socks5\]' "$RUNDIR/client.log" | tail -1)
 SPANEL=$(grep -E '^\[srv[0-9]+\]\[relay\]' "$RUNDIR/server.log" | tail -1)
-grep -q "flows 64 " <<<"$CPANEL" &&
-  ok "客户端流表稳定在上限 64" || bad "客户端流表稳定在上限 64" "$CPANEL"
-grep -q "flows 64/64" <<<"$SPANEL" &&
-  ok "服务端流表稳定在上限 64" || bad "服务端流表稳定在上限 64" "$SPANEL"
-grep -q "pinned 1/16" <<<"$SPANEL" &&
-  ok "服务端流表保留了 pinned 静态映射流" ||
-  bad "服务端流表保留了 pinned 静态映射流" "$SPANEL"
+grep -q "flows $MAX_FLOWS " <<<"$CPANEL" &&
+  ok "客户端流表稳定在上限 $MAX_FLOWS" ||
+  bad "客户端流表稳定在上限 $MAX_FLOWS" "$CPANEL"
+grep -q "flows $MAX_FLOWS/$MAX_FLOWS" <<<"$SPANEL" &&
+  ok "服务端流表稳定在上限 $MAX_FLOWS" ||
+  bad "服务端流表稳定在上限 $MAX_FLOWS" "$SPANEL"
+if ! grep -q "pinned" <<<"$SPANEL"; then
+  ok "服务端面板不再输出 pinned 字段"
+else
+  bad "服务端面板不再输出 pinned 字段" "$SPANEL"
+fi
 
 echo "--- socks-probe (tail) ---"
 tail -3 "$RUNDIR/probe.log"

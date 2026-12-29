@@ -78,6 +78,7 @@ ARGS=()
 if [[ -n "$(get STATS_MS)" ]]; then ARGS+=(--stats-ms "$(get STATS_MS)"); fi
 if [[ -n "$(get LOG_MS)" ]]; then ARGS+=(--log-ms "$(get LOG_MS)"); fi
 if [[ -n "$(get IDLE_MS)" ]]; then ARGS+=(--idle-ms "$(get IDLE_MS)"); fi
+if [[ -n "$(get UDP_MAX_FLOWS)" ]]; then ARGS+=(--udp-max-flows "$(get UDP_MAX_FLOWS)"); fi
 if [[ -n "$(get FLOW_TTL_MS)" ]]; then ARGS+=(--flow-ttl-ms "$(get FLOW_TTL_MS)"); fi
 # TCP 流代理 (两端都开; 服务端还需 RELAY=1). TCP_FORWARD_N 只在客户端出现,
 # 它隐含客户端 --tcp, 但服务端仍必须显式 TCP=1 才会在握手里接受 TCP 能力.

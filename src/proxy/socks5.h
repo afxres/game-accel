@@ -65,29 +65,12 @@ struct Envelope {
 // 多个本机游戏进程共用同一个 BND 端口, 同一条隧道, 同一个 SOCKS5 控制监听.
 // 客户端按"本地 UDP 源地址"分配 flow id, 服务端回包原样带回. 对外部观察者
 // 线上仍然只有一个五元组, 一条 fakeTCP 会话 — 多路复用全在载荷里.
-// flow_id 的最高位是"静态映射"标记, 见下面的 kFlowIdPinned.
-//
 // 0 保留给"没有流": 收到就是畸形. 这样一张表就能用 0 表示空槽, 不必再带
-// 一个额外的 bool.
+// 一个额外的 bool. 其余 32 位都是普通流 ID, 不再区分静态/动态.
 inline constexpr std::size_t kFlowIdSize = 4;
 
-// 最高位是"静态映射"标记: 这条流不参与 LRU 淘汰, 否则游戏服会看到新的源
-// 端口. 流 ID 从 1 递增且最高位永远空着, 所以标记不占额外字节.
-// 两端必须同版本升级 (见 AGENTS.md): 标记位不是兼容层. 细节见 docs/DESIGN.md
-// 的"静态端口映射复用同一套信封"一节.
-inline constexpr std::uint32_t kFlowIdPinned = 0x80000000u;
-inline constexpr std::uint32_t kFlowIdBaseMask = 0x7fffffffu;
-
-// 去掉标记后的流 ID 才是流表的键, 也是回程要写回的 ID.
-inline constexpr std::uint32_t flow_id_base(std::uint32_t id) {
-  return id & kFlowIdBaseMask;
-}
-inline constexpr bool flow_id_is_pinned(std::uint32_t id) {
-  return (id & kFlowIdPinned) != 0;
-}
-
-// 流表上限 (64) 不属于线上格式, 放在 tunnel/exit_relay.* 一侧: 两端各自淘汰,
-// 但格式本身对上限无感 — 把它写在这里会诱使别人以为它是协议常量.
+// 流表上限默认值 (96) 不属于线上格式, 放在 tunnel/exit_relay.* 一侧并由
+// --udp-max-flows 配置: 两端各自淘汰, 但格式本身对上限无感.
 
 struct FlowEnvelope {
   std::uint32_t flow_id = 0;

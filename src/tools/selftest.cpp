@@ -701,21 +701,15 @@ int selftest_crypto() {
           !ga::proxy::parse_flow_envelope(
               std::span<const uint8_t>(fenv.data(), fenv.size() - 3), &fe));
 
-    // 最高位是"静态映射"标记: ID 本身必须能原样取回, 否则服务端会把它当成
-    // 另一条流 (回程投错). 只有标记, 没有基 ID 的包仍是畸形.
-    check("pinned flow id keeps its base",
-          ga::proxy::flow_id_base(ga::proxy::kFlowIdPinned | 7u) == 7 &&
-              ga::proxy::flow_id_is_pinned(ga::proxy::kFlowIdPinned | 7u) &&
-              !ga::proxy::flow_id_is_pinned(7));
-    check("pinned flow envelope round-trips",
-          ga::proxy::write_flow_envelope(ga::proxy::kFlowIdPinned | 7u, s4,
-                                         body, &fenv) &&
+    // 完整 32 位非零 ID 都是普通流 ID, 必须能原样往返.
+    check("high-bit flow envelope round-trips",
+          ga::proxy::write_flow_envelope(0x80000007u, s4, body, &fenv) &&
               ga::proxy::parse_flow_envelope(fenv, &fe) &&
-              fe.flow_id == (ga::proxy::kFlowIdPinned | 7u) &&
-              ga::proxy::flow_id_base(fe.flow_id) == 7);
-    check("pinned-only flow id rejected",
-          !ga::proxy::write_flow_envelope(ga::proxy::kFlowIdPinned, s4, body,
-                                          &fenv));
+              fe.flow_id == 0x80000007u);
+    check("max flow id round-trips",
+          ga::proxy::write_flow_envelope(0xffffffffu, s4, body, &fenv) &&
+              ga::proxy::parse_flow_envelope(fenv, &fe) &&
+              fe.flow_id == 0xffffffffu);
 
     // 前缀函数在**已是信封**的缓冲上工作, 不能再把域名重新编码一遍.
     std::vector<uint8_t> fdenv;

@@ -72,8 +72,6 @@ using ga::cli::parse_tunnel_args;
 using ga::cli::TunnelArgs;
 using ga::cli::validate_tunnel_args;
 using ga::net::kMaxDatagram;
-using ga::net::kMaxPinnedFlows;
-using ga::tunnel::kMaxRelayFlows;
 using ga::util::steady_ns;
 
 namespace {
@@ -784,15 +782,7 @@ void ServerSession::sample_stats(std::int64_t tns) {
           record_pacer != nullptr ? &record_pacer->stats() : nullptr);
       if (relay != nullptr) {
         ms.relay_flows = static_cast<std::uint32_t>(relay->flows.size());
-        std::size_t pinned = 0;
-        for (const auto& entry : relay->flows) {
-          if (entry.second->pinned) {
-            ++pinned;
-          }
-        }
-        ms.relay_pinned = static_cast<std::uint32_t>(pinned);
-        ms.relay_max = kMaxRelayFlows;
-        ms.relay_pinned_max = static_cast<std::uint32_t>(kMaxPinnedFlows);
+        ms.relay_max = relay->max_flows;
         ms.relay_up = relay->up;
         ms.relay_down = relay->down;
         ms.relay_bad = relay->malformed;
@@ -836,20 +826,13 @@ void ServerSession::print_panels(std::int64_t tns) {
     // 上下行分开报: 上行有, 下行 0 是目标没回; 两个都停但流数不降
     // 是客户端已经不发而流表还没被 TTL 收掉. 后面几个数各自对应一条
     // 失败路径: 解不开信封, 目标回包超长, 域名解析失败, 出口 send 失败,
-    // 出口 socket 建不出来. 静态流有 16 条硬上限, 超了直接断会话,
-    // 不是"表满"这种可优雅拒绝的状态.
-    std::size_t pinned = 0;
-    for (const auto& entry : relay->flows) {
-      if (entry.second->pinned) {
-        ++pinned;
-      }
-    }
+    // 出口 socket 建不出来.
     std::printf(
-        "[%s][relay] flows %zu/%u  pinned %zu/%zu  up %llu  down %llu  "
+        "[%s][relay] flows %zu/%u  up %llu  down %llu  "
         "bad %llu  trunc %llu  unresolved %llu  sendfail %llu  "
         "bindfail %llu  expired %llu\n",
-        tag.c_str(), relay->flows.size(), kMaxRelayFlows, pinned,
-        kMaxPinnedFlows, static_cast<unsigned long long>(relay->up),
+        tag.c_str(), relay->flows.size(), relay->max_flows,
+        static_cast<unsigned long long>(relay->up),
         static_cast<unsigned long long>(relay->down),
         static_cast<unsigned long long>(relay->malformed),
         static_cast<unsigned long long>(relay->truncated),
@@ -1102,14 +1085,6 @@ bool ServerSession::on_shard(const ga::crypto::OuterHeader& oh,
         ++fp->up;
         local_udp_rx_bytes += fe.env.data.size();
       });
-      if (relay->pinned_limit_exceeded) {
-        std::printf(
-            "[%s] peer sent more than %zu static flows, dropping the "
-            "session\n",
-            tag.c_str(), kMaxPinnedFlows);
-        std::fflush(stdout);
-        return false;
-      }
       return true;
     }
     // 整块出来了就原样回显, **类别照搬片头**. 回显成连续流会让对端把
@@ -1229,14 +1204,6 @@ bool ServerSession::on_record(const ga::crypto::OuterHeader& oh,
     }
     ExitRelay::Flow* fp = relay_flow(relay.get(), fe.flow_id, &target, tns);
     if (fp == nullptr) {
-      if (relay->pinned_limit_exceeded) {
-        std::printf(
-            "[%s] peer sent more than %zu static flows, dropping the "
-            "session\n",
-            tag.c_str(), kMaxPinnedFlows);
-        std::fflush(stdout);
-        return false;
-      }
       return true;
     }
     if (fp->sock.send(fe.env.data, target) < 0) {
@@ -1319,8 +1286,9 @@ ServeResult ServerSession::run() {
   if (args.relay) {
     relay = std::make_unique<ExitRelay>();
     relay->bind_addr = args.relay_bind;
-    std::printf("  exit relay: %s  flows<=%u  class=negotiated\n",
-                args.relay_bind.c_str(), kMaxRelayFlows);
+    relay->max_flows = static_cast<std::uint32_t>(args.udp_max_flows);
+    std::printf("  exit relay: %s  flows<=%d  class=negotiated\n",
+                args.relay_bind.c_str(), args.udp_max_flows);
     std::fflush(stdout);
   }
   init_tcp_manager();

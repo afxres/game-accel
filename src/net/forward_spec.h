@@ -30,9 +30,10 @@ struct ForwardSpec {
 using UdpForwardSpec = ForwardSpec;
 using TcpForwardSpec = ForwardSpec;
 
-// 客户端最多配多少条静态 TCP 映射. 每条映射一个常驻监听 fd; 16 与 UDP
-// 静态映射的条数上限同量级 (够用且把 fd/poll 集合/配置行数钉在可读范围).
-// TCP 映射条数不参与线上协议 (每条连接各自拿流 ID), 这是本地资源上限.
+// 每条静态映射占一个本地常驻 socket/fd. 16 把 fd/poll 集合/配置行数钉在
+// 可读范围; UDP 与 TCP 各自独立计数, 都不进入线上协议 (UDP 每条本地源各自
+// 占一条普通流, TCP 每条连接各自拿流 ID).
+inline constexpr std::size_t kMaxUdpForwards = 16;
 inline constexpr std::size_t kMaxTcpForwards = 16;
 
 // 解析 "[本地 IPv4:]本地端口=IPv4:端口". 省略本地地址即 127.0.0.1.

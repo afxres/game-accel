@@ -38,13 +38,11 @@ SlotSnapshot make_active_slot() {
   s.hbloss_pct = 0.0;
   s.rx_frames = 12345;
   s.tx_frames = 23456;
-  s.relay_max = 64;
+  s.relay_max = 96;
   s.relay_flows = 3;
-  s.relay_pinned_max = 16;
-  s.relay_pinned = 1;
   s.relay_up = 1000;
   s.relay_down = 2000;
-  s.tcp_max = 64;
+  s.tcp_max = 96;
   s.tcp_active = 10;
   s.tcp_win = 32768;
   s.tcp_open = 4;
@@ -134,18 +132,14 @@ Conn make_server_multi(const std::string& name) {
   c.snap.slots[0].udp_cap_bps = 94.5e6;
   c.snap.slots[0].tcp_budget_bps = 121.5e6;
   c.snap.slots[0].tcp_active = 10;
-  c.snap.slots[0].tcp_max = 64;
+  c.snap.slots[0].tcp_max = 96;
   c.snap.slots[0].relay_flows = 3;
-  c.snap.slots[0].relay_pinned = 1;
   c.snap.slots[1].tcp_active = 5;
   c.snap.slots[1].relay_flows = 2;
-  c.snap.slots[1].relay_pinned = 0;
   c.snap.slots[3].tcp_active = 7;
-  c.snap.slots[3].tcp_max = 64;
+  c.snap.slots[3].tcp_max = 96;
   c.snap.slots[3].relay_flows = 4;
-  c.snap.slots[3].relay_max = 64;
-  c.snap.slots[3].relay_pinned = 2;
-  c.snap.slots[3].relay_pinned_max = 16;
+  c.snap.slots[3].relay_max = 96;
   fill_history(&c, 0, 16);
   fill_history(&c, 3, 8);
   return c;
@@ -1021,9 +1015,9 @@ TEST_CASE("watch render: multi-worker selection and idle hint") {
   const auto last = render(conns, 118, 40, 0, 3);
   const std::string last_all = join_lines(last);
   CHECK(last_all.find("worker 4/4") != std::string::npos);
-  CHECK(last_all.find("TCP 7/64") != std::string::npos);
-  CHECK(last_all.find("UDP 4/64") != std::string::npos);
-  CHECK(last_all.find("PIN 2/16") != std::string::npos);
+  CHECK(last_all.find("TCP 7/96") != std::string::npos);
+  CHECK(last_all.find("UDP 4/96") != std::string::npos);
+  CHECK(last_all.find("PIN") == std::string::npos);
   CHECK(line_widths_ok(last, 118));
 }
 
@@ -1054,8 +1048,8 @@ TEST_CASE("watch render: size breakpoints degrade deterministically") {
     CHECK(line_widths_ok(lines, cols));
     CHECK(lines.size() <= 40);
     const std::string all = join_lines(lines);
-    // DETAIL 最小宽度由内容测量决定 (当前夹具下 111 列刚好放下 4 行紧凑列).
-    if (cols >= 111) {
+    // DETAIL 最小宽度由内容测量决定 (当前夹具下 110 列刚好放下 4 行紧凑列).
+    if (cols >= 110) {
       CHECK(all.find("DETAIL") != std::string::npos);
     } else {
       CHECK(all.find("DETAIL") == std::string::npos);
@@ -1097,12 +1091,12 @@ TEST_CASE("watch render: size breakpoints degrade deterministically") {
   CHECK(narrow_all.find("LINK BUDGET") != std::string::npos);
   CHECK(narrow_all.find("probe R") != std::string::npos);
 
-  // DETAIL 最小宽度由内容自适应: 110 列紧凑列放不下, 111 列完整显示.
+  // DETAIL 最小宽度由内容自适应: 109 列紧凑列放不下, 110 列完整显示.
+  const auto detail109 = render(conns, 109, 34);
+  CHECK(join_lines(detail109).find("DETAIL") == std::string::npos);
   const auto detail110 = render(conns, 110, 34);
-  CHECK(join_lines(detail110).find("DETAIL") == std::string::npos);
-  const auto detail111 = render(conns, 111, 34);
-  CHECK(line_widths_ok(detail111, 111));
-  const std::string detail_all = join_lines(detail111);
+  CHECK(line_widths_ok(detail110, 110));
+  const std::string detail_all = join_lines(detail110);
   CHECK(detail_all.find("DETAIL") != std::string::npos);
   for (const char* kv : {"wlim 0", "fderr 0", "txsfail 0", "throttle 0",
                          "connfail 0", "timeout 0"}) {
@@ -1293,7 +1287,7 @@ TEST_CASE("watch render: detail field colors follow threshold semantics") {
     }
     FAIL("missing styled text: ", needle);
   };
-  check_kv_color("64/64", 0, 220, true);
+  check_kv_color("96/96", 0, 220, true);
   check_kv_color("auth 1", 5, 203, true);
   check_kv_color("bko 1", 4, 220, true);
   check_kv_color("hbloss 12.5%", 7, 203, false);
@@ -1305,11 +1299,9 @@ TEST_CASE("watch render: detail normal values are not bold except carrier kind")
   conns.push_back(make_client("cli-weight"));
   SlotSnapshot& s = conns[0].snap.slots[0];
   s.relay_flows = 0;
-  s.relay_max = 64;
-  s.relay_pinned = 0;
-  s.relay_pinned_max = 16;
+  s.relay_max = 96;
   s.tcp_active = 0;
-  s.tcp_max = 64;
+  s.tcp_max = 96;
   s.cable_kind = 1;
   const auto lines = render(conns, 120, 60, 0, 0, 0, false, true, false);
   auto check_detail_cell = [&](const char* needle, std::size_t value_off,
@@ -1338,9 +1330,8 @@ TEST_CASE("watch render: detail normal values are not bold except carrier kind")
     }
     FAIL("missing detail text: ", needle);
   };
-  check_detail_cell("flows 0/64", 6, 255, false);
-  check_detail_cell("pin 0/16", 4, 255, false);
-  check_detail_cell("active 0/64", 7, 255, false);
+  check_detail_cell("flows 0/96", 6, 255, false);
+  check_detail_cell("active 0/96", 7, 255, false);
   check_detail_cell("faketcp", 0, 255, true);
 }
 
@@ -1476,9 +1467,9 @@ TEST_CASE("watch render: short rtt chart keeps thr dots in shared cell") {
     cs.rtt_base_ms = 139.4;
     cs.rtt_thr_ms = 160.2;
   }
-  // 118x41 的画图高为 3 行 (12 个 Braille 点行), RTT/base 与 thr 落在同一个
+  // 118x45 的画图高为 3 行 (12 个 Braille 点行), RTT/base 与 thr 落在同一个
   // 终端格的相邻点行 (thr 优先级 2 低于 RTT 的 3); thr 的点迹仍必须保留.
-  const auto lines = render(conns, 118, 41, 0, 0, 4, false, true, true);
+  const auto lines = render(conns, 118, 45, 0, 0, 4, false, true, true);
   std::string plot;
   std::string first_row;
   bool in_rtt = false;
@@ -2248,7 +2239,7 @@ TEST_CASE("watch render: HBLOSS uses heartbeat loss, not TCP floss") {
 
 TEST_CASE("watch render: once shows floss only when TCP is enabled") {
   Conn c = make_client("cli-game");
-  c.snap.slots[0].tcp_max = 64;
+  c.snap.slots[0].tcp_max = 96;
   c.snap.slots[0].floss_pct = 12.5;
   c.snap.slots[0].hbloss_pct = 3.5;
   const std::string all = join_lines(ga::watch::render_once_lines({c}));
@@ -2273,7 +2264,7 @@ TEST_CASE("watch render: once text renderer still reports both ends") {
   CHECK(all.find("GA WATCH once (recent-average)") == std::string::npos);
   CHECK(all.find("eq-srv-multi") != std::string::npos);
   CHECK(all.find("cli-game") != std::string::npos);
-  CHECK(all.find("relay flows 3/64 pin 1/16") != std::string::npos);
+  CHECK(all.find("relay flows 3/96") != std::string::npos);
   CHECK(all.find("tcp open 4") != std::string::npos);
   CHECK(all.find("jit 3.5 ms") != std::string::npos);
   CHECK(all.find("rtt 12ms  mdev 4.3ms") != std::string::npos);

@@ -18,13 +18,12 @@ using ga::proxy::Envelope;
 using ga::proxy::kAtypDomain;
 using ga::proxy::kAtypIpv4;
 using ga::proxy::kAtypIpv6;
-using ga::proxy::kFlowIdPinned;
 using ga::tunnel::dns_cache_store;
 using ga::tunnel::ExitRelay;
 using ga::tunnel::expire_flows;
+using ga::tunnel::kDefaultMaxUdpFlows;
 using ga::tunnel::kDnsTtlNs;
 using ga::tunnel::kMaxDnsCacheEntries;
-using ga::tunnel::kMaxRelayFlows;
 using ga::tunnel::relay_flow;
 using ga::tunnel::relay_target;
 
@@ -176,72 +175,90 @@ TEST_CASE("exit relay: dns_cache_store 过期清理、满员淘汰与原地更�
   CHECK(relay.dns.contains("new"));
 }
 
-TEST_CASE("exit relay: relay_flow 准入、pinned 上限与 LRU 淘汰") {
+TEST_CASE("exit relay: relay_flow 准入、全表 LRU 与上限可配") {
+  CHECK(kDefaultMaxUdpFlows == 96);
   ExitRelay relay;
   relay.bind_addr = "127.0.0.1";
+  const sockaddr_storage pub = v4_addr(0xc0000201u, 5000);
+  const sockaddr_storage loop = v4_addr(0x7f000001u, 5000);
 
-  // base id 0 (含带 pinned 标记的 0) 是畸形.
-  CHECK(relay_flow(&relay, 0, nullptr, 1) == nullptr);
-  CHECK(relay_flow(&relay, kFlowIdPinned, nullptr, 1) == nullptr);
-  CHECK(relay.malformed == 2);
+  // 0 是"没有流"的哨兵.
+  CHECK(relay_flow(&relay, 0, &pub, 1) == nullptr);
+  CHECK(relay.malformed == 1);
   CHECK(relay.flows.empty());
 
-  // 新建流; 再次访问更新 last_ns; 带 pinned 标记访问同一行会升级为 pinned.
-  ExitRelay::Flow* f = relay_flow(&relay, 7, nullptr, 100);
+  // 新建流; 再次访问刷新 last_ns, 不换流对象.
+  ExitRelay::Flow* f = relay_flow(&relay, 7, &pub, 100);
   REQUIRE(f != nullptr);
   CHECK(relay.flows.size() == 1);
   CHECK(f->last_ns == 100);
-  CHECK_FALSE(f->pinned);
-  ExitRelay::Flow* same = relay_flow(&relay, kFlowIdPinned | 7, nullptr, 200);
+  ExitRelay::Flow* same = relay_flow(&relay, 7, &pub, 200);
   REQUIRE(same == f);
   CHECK(same->last_ns == 200);
-  CHECK(same->pinned);
 
   // 绑定失败只计数, 不留下半条流.
   ExitRelay bad;
   bad.bind_addr = "not-an-ip";
-  CHECK(relay_flow(&bad, 1, nullptr, 1) == nullptr);
+  CHECK(relay_flow(&bad, 1, &pub, 1) == nullptr);
   CHECK(bad.bind_failed == 1);
   CHECK(bad.flows.empty());
 
-  // 静态流上限: 16 条 pinned 后再来第 17 条置位协议违规标记.
-  ExitRelay capped;
-  capped.bind_addr = "127.0.0.1";
-  for (std::uint32_t i = 1; i <= 16; ++i) {
-    auto flow = std::make_unique<ExitRelay::Flow>();
-    flow->pinned = true;
-    flow->last_ns = i;
-    capped.flows.emplace(i, std::move(flow));
-  }
-  CHECK(relay_flow(&capped, kFlowIdPinned | 17, nullptr, 100) == nullptr);
-  CHECK(capped.pinned_limit_exceeded);
-  CHECK(capped.flows.size() == 16);
-  CHECK(capped.bind_failed == 0);
-
-  // 64 条满员时淘汰最久未用的动态流, 且不淘汰更老的 pinned 流.
+  // 表满时静态映射流与动态流一样参与 LRU 淘汰.
   ExitRelay full;
   full.bind_addr = "127.0.0.1";
-  REQUIRE(relay_flow(&full, kFlowIdPinned | 2, nullptr, 0) != nullptr);
-  for (std::uint32_t i = 1; i <= 63; ++i) {
-    REQUIRE(relay_flow(&full, i == 2 ? 64 : i, nullptr, i) != nullptr);
-  }
-  REQUIRE(full.flows.size() == kMaxRelayFlows);
-  REQUIRE(full.flows.contains(2));
-  CHECK(full.flows.at(2)->pinned);
-  ExitRelay::Flow* added = relay_flow(&full, 100, nullptr, 500);
+  full.max_flows = 3;
+  REQUIRE(relay_flow(&full, 2, &loop, 0) != nullptr);
+  REQUIRE(relay_flow(&full, 1, &pub, 10) != nullptr);
+  REQUIRE(relay_flow(&full, 3, &pub, 20) != nullptr);
+  REQUIRE(full.flows.size() == 3);
+  ExitRelay::Flow* added = relay_flow(&full, 100, &pub, 500);
   REQUIRE(added != nullptr);
-  CHECK(full.flows.size() == kMaxRelayFlows);
+  CHECK(full.flows.size() == 3);
   CHECK(full.flows.contains(100));
-  CHECK(full.flows.contains(2));
-  CHECK_FALSE(full.flows.contains(1));
+  CHECK(full.flows.contains(1));
+  CHECK(full.flows.contains(3));
+  CHECK_FALSE(full.flows.contains(2));
+}
+
+TEST_CASE("exit relay: 回环目标只绑 127.0.0.1, 目标切换时重绑") {
+  ExitRelay relay;
+  relay.bind_addr = "0.0.0.0";
+  const sockaddr_storage pub = v4_addr(0xc0000201u, 5000);
+  const sockaddr_storage loop = v4_addr(0x7f000001u, 5000);
+  auto bound_v4 = [](const ExitRelay::Flow& f) {
+    sockaddr_in in{};
+    socklen_t len = sizeof(in);
+    const int rc = ::getsockname(f.sock.fd(), reinterpret_cast<sockaddr*>(&in),
+                                 &len);
+    CHECK(rc == 0);
+    return in;
+  };
+
+  ExitRelay::Flow* f = relay_flow(&relay, 7, &loop, 100);
+  REQUIRE(f != nullptr);
+  CHECK(f->loopback_bound);
+  CHECK(ntohl(bound_v4(*f).sin_addr.s_addr) == 0x7f000001u);
+
+  // SOCKS5 动态流同一 flow 切到公网目标: 必须重建为 --relay-bind 绑定.
+  ExitRelay::Flow* same = relay_flow(&relay, 7, &pub, 200);
+  REQUIRE(same == f);
+  CHECK_FALSE(f->loopback_bound);
+  CHECK(bound_v4(*f).sin_addr.s_addr == htonl(INADDR_ANY));
+
+  // 再切回回环目标: 重新收窄到 127.0.0.1, 不能沿用通配绑定的 socket.
+  ExitRelay::Flow* back = relay_flow(&relay, 7, &loop, 300);
+  REQUIRE(back == f);
+  CHECK(f->loopback_bound);
+  CHECK(ntohl(bound_v4(*f).sin_addr.s_addr) == 0x7f000001u);
 }
 
 TEST_CASE("exit relay: expire_flows 只回收严格超过 TTL 的流") {
   ExitRelay relay;
   relay.bind_addr = "127.0.0.1";
-  REQUIRE(relay_flow(&relay, 1, nullptr, 100) != nullptr);
-  REQUIRE(relay_flow(&relay, 2, nullptr, 200) != nullptr);
-  REQUIRE(relay_flow(&relay, 3, nullptr, 300) != nullptr);
+  const sockaddr_storage pub = v4_addr(0xc0000201u, 5000);
+  REQUIRE(relay_flow(&relay, 1, &pub, 100) != nullptr);
+  REQUIRE(relay_flow(&relay, 2, &pub, 200) != nullptr);
+  REQUIRE(relay_flow(&relay, 3, &pub, 300) != nullptr);
   // 恰好等于 TTL (300 - 200 = 100) 不回收; 严格大于才回收.
   const std::size_t dropped = expire_flows(&relay, 400, 100);
   CHECK(dropped == 2);

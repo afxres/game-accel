@@ -19,70 +19,61 @@ namespace ga::tunnel {
 // 目标: sendto (目标), 回包按 recvfrom 的源地址写回信封 — 单进程能对, 两个
 // 游戏进程打同一个服务器必然串包, 因为源地址一模一样, 没有任何信息能区分.
 // 分开之后"回包从哪个 socket 进来就属于哪条流", 什么都不用猜. 代价是每条流
-// 一个 fd, 由 kMaxRelayFlows 的 LRU 兜住 (见 relay_flow()).
-// 目标是回环时出口 socket 的绑定地址. 静态映射的目标由配置固定, 常见的就是
-// 127.0.0.1, 而绑 0.0.0.0 会让这个随机端口对整个网络可写: 任何外来包都会被
-// 当成"目标的回包"塞回隧道. 目标既然只在 lo 上, 收窄到回环是零代价的.
+// 一个 fd, 由流表上限的 LRU 兜住 (见 relay_flow()).
+// 目标是回环时出口 socket 的绑定地址. 绑 0.0.0.0 会让这个随机端口对整个
+// 网络可写: 任何外来包都会被当成"目标的回包"塞回隧道. 目标既然只在 lo 上,
+// 收窄到回环是零代价的.
 constexpr const char* kRelayLoopbackBind = "127.0.0.1";
 
-// target 只在新建流时用到: 静态流 (pinned) 的目标由映射固定, 可以据此把
-// 绑定地址收窄到回环; 动态流的目标会随同一个客户端来源地址变 (SOCKS5 UDP
-// 一条流可能先后打多个目标), 绑死回环会让后续的公网包发不出去, 所以照旧
-// 绑 --relay-bind. 已存在的流不重绑, 见下面的 find 分支.
+// target 是当前包的投递目标, 用来决定出口 socket 的绑定地址: 回环目标必须
+// 只绑 127.0.0.1, 其余绑 --relay-bind. 同一流后续包如果在回环/非回环之间
+// 切换 (SOCKS5 动态流允许每包带不同目标), 重建出口 socket 以维持这个不变量;
+// 静态 --udp-forward 目标固定, 正常不会触发重建.
 ExitRelay::Flow* relay_flow(ExitRelay* r, std::uint32_t id,
                             const sockaddr_storage* target,
                             std::int64_t now_ns) {
-  // 最高位是"静态映射"标记, 不属于流 ID 本身: 键, 回程 ID 都用去掉标记的值.
-  const bool pinned = ga::proxy::flow_id_is_pinned(id);
-  const std::uint32_t base = ga::proxy::flow_id_base(id);
-  if (base == 0) {
+  if (id == 0) {
     ++r->malformed;
     return nullptr;
   }
-  auto it = r->flows.find(base);
+  const bool want_loopback =
+      target != nullptr && ga::net::is_loopback_addr(*target);
+  auto it = r->flows.find(id);
   if (it != r->flows.end()) {
-    it->second->last_ns = now_ns;
-    if (pinned) {
-      it->second->pinned = true;
-    }
-    return it->second.get();
-  }
-  if (pinned) {
-    // 静态流硬上限. 到了还来新的 = 客户端违约 (它自己不该产生), 不是可以
-    // 优雅拒绝的"表满": 置位让调用方断开这条会话.
-    std::size_t pinned_flows = 0;
-    for (const auto& entry : r->flows) {
-      if (entry.second->pinned) {
-        ++pinned_flows;
+    ExitRelay::Flow* f = it->second.get();
+    f->last_ns = now_ns;
+    if (want_loopback != f->loopback_bound) {
+      ga::net::UdpSocket replacement;
+      if (!replacement.bind(
+              0, want_loopback ? kRelayLoopbackBind : r->bind_addr)) {
+        ++r->bind_failed;
+        return nullptr;
       }
+      replacement.set_buffers(1 << 20, 1 << 20);
+      f->sock = std::move(replacement);
+      f->loopback_bound = want_loopback;
     }
-    if (!ga::net::pinned_admissible(pinned_flows)) {
-      r->pinned_limit_exceeded = true;
-      return nullptr;
-    }
+    return f;
   }
-  if (r->flows.size() >= kMaxRelayFlows) {
-    // 静态映射的流不参与淘汰: 换掉它等于让游戏服看到一个全新的源端口,
-    // 而客户端那条流还钉在原位. 静态流有 16 条硬上限, 所以动态流总能找到
-    // 淘汰对象.
+  if (r->flows.size() >= r->max_flows) {
+    // 所有流一视同仁按最近使用时间淘汰; 静态映射流没有豁免.
     auto victim = ga::net::lru_victim(
         r->flows.begin(), r->flows.end(),
-        [](const auto& entry) { return entry.second->pinned; },
         [](const auto& entry) { return entry.second->last_ns; });
-    r->flows.erase(victim);
+    if (victim != r->flows.end()) {
+      r->flows.erase(victim);
+    }
   }
   auto f = std::make_unique<ExitRelay::Flow>();
-  const bool loopback_target =
-      pinned && target != nullptr && ga::net::is_loopback_addr(*target);
-  if (!f->sock.bind(0, loopback_target ? kRelayLoopbackBind : r->bind_addr)) {
+  if (!f->sock.bind(0, want_loopback ? kRelayLoopbackBind : r->bind_addr)) {
     ++r->bind_failed;
     return nullptr;
   }
   f->sock.set_buffers(1 << 20, 1 << 20);
   f->last_ns = now_ns;
-  f->pinned = pinned;
+  f->loopback_bound = want_loopback;
   auto* out = f.get();
-  r->flows.emplace(base, std::move(f));
+  r->flows.emplace(id, std::move(f));
   return out;
 }
 
@@ -93,7 +84,7 @@ ExitRelay::Flow* relay_flow(ExitRelay* r, std::uint32_t id,
 // 代价会以"游戏卡一下"的形式出现: 静默超过 TTL 的流被删后, 下一个包重建的是
 // 一条新流 (新出口端口, 新源地址), 游戏服看到的是新连接. 所以 TTL 只能当清理,
 // 不能当安全边界 — 窗口内的包仍然可以被伪造 (见 docs/DESIGN.md 的
-// "流表用 LRU 64, 空闲流另有 TTL"一节).
+// "流表按 LRU 淘汰, 空闲流另有 TTL"一节).
 std::size_t expire_flows(ExitRelay* r, std::int64_t now_ns,
                          std::int64_t ttl_ns) {
   std::size_t dropped = 0;

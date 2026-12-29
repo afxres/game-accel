@@ -21,7 +21,7 @@ RELAY=1
 # 打开 --tcp (需 RELAY=1): 接受客户端 SOCKS5 CONNECT 与 --tcp-forward 的
 # TCP 流帧, 出口连真实 TCP 目标; 流帧走记录层, 不经过 FEC.
 # TCP=1
-# TCP_MAX_STREAMS=64
+# TCP_MAX_STREAMS=96
 # TCP_IDLE_MS=1200000
 # TCP_RATE_KBPS=0
 
@@ -38,10 +38,13 @@ RELAY=1
 # `ga watch` monitor socket; default /run/ga-server/monitor.sock; off disables.
 # WATCH_SOCKET=off
 
+# UDP 流表上限 (默认 96, 两端各自限制, 建议两端配同值). 超过后所有流
+# (含客户端 UDP_FORWARD_N 产生的) 按 LRU 淘汰; 与 TCP_MAX_STREAMS 各自独立.
+# UDP_MAX_FLOWS=96
 # 流表的空闲回收 (默认 600s). 两端各扫自己那张表, 判定规则必须一致:
 # 一端先回收就会出现"我还在用, 你已经删了"的重建, 源端口随之改变.
-# 服务端 LRU 只在表满 64 时挤掉旧流, 没有新流时出口 socket 会挂在 RELAY_BIND 上,
-# TTL 收掉的是这种残留; 别把它当安全边界, 也别调到秒级.
+# 服务端 LRU 只在表满 96 时挤掉旧流, 没有新流时出口 socket 会挂在 RELAY_BIND
+# (回环目标为 127.0.0.1) 上, TTL 收掉的是这种残留; 别把它当安全边界, 也别调到秒级.
 # FLOW_TTL_MS=600000
 
 # 并发客户端上限 (1..64). 服务完一个客户端会回池子复用, 不是累计上限.

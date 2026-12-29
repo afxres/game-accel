@@ -395,12 +395,10 @@ TEST_CASE("socks5: 流前缀 isolate 内层信封") {
   CHECK(fe.env.port == 53);
   CHECK(fe.env.data.size() == 2);
 
-  // 静态映射标记位不影响解析, 只影响淘汰策略
-  REQUIRE(write_flow_envelope(ga::proxy::kFlowIdPinned | 3, loopback_addr(53),
-                              payload, &buf));
+  // 完整 32 位非零 ID 都是普通流 ID, 最高位不再有特殊含义.
+  REQUIRE(write_flow_envelope(0x80000003u, loopback_addr(53), payload, &buf));
   REQUIRE(parse_flow_envelope(buf, &fe));
-  CHECK(ga::proxy::flow_id_is_pinned(fe.flow_id));
-  CHECK(ga::proxy::flow_id_base(fe.flow_id) == 3);
+  CHECK(fe.flow_id == 0x80000003u);
 
   // flow_id 0 是"没有流"的哨兵: 写和读都必须拒绝
   CHECK_FALSE(write_flow_envelope(0, loopback_addr(53), payload, &buf));

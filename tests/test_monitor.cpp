@@ -76,9 +76,7 @@ TEST_CASE("monitor: snapshot encode/decode roundtrip and validation") {
   s.slots[0].relay_pace_drop_stream = 3;
   s.slots[0].relay_pace_drop_critical = 4;
   s.slots[0].relay_flows = 3;
-  s.slots[0].relay_pinned = 1;
-  s.slots[0].relay_max = 64;
-  s.slots[0].relay_pinned_max = 16;
+  s.slots[0].relay_max = 96;
   s.slots[1].active = 0;
 
   const std::vector<std::uint8_t> wire = ga::monitor::encode_snapshot(s);
@@ -151,9 +149,7 @@ TEST_CASE("monitor: snapshot encode/decode roundtrip and validation") {
   CHECK(out.slots[0].relay_pace_drop_stream == 3);
   CHECK(out.slots[0].relay_pace_drop_critical == 4);
   CHECK(out.slots[0].relay_flows == 3);
-  CHECK(out.slots[0].relay_pinned == 1);
-  CHECK(out.slots[0].relay_max == 64);
-  CHECK(out.slots[0].relay_pinned_max == 16);
+  CHECK(out.slots[0].relay_max == 96);
   CHECK(out.slots[1].active == 0);
 
   // 长度, magic, 协议版本, worker 数任何一项错都必须拒绝.

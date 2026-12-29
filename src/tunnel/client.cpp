@@ -74,8 +74,6 @@ using ga::cli::parse_tunnel_args;
 using ga::cli::TunnelArgs;
 using ga::cli::validate_tunnel_args;
 using ga::net::kMaxDatagram;
-using ga::net::kMaxPinnedFlows;
-using ga::tunnel::kMaxRelayFlows;
 using ga::util::steady_ms;
 using ga::util::steady_ns;
 
@@ -190,7 +188,6 @@ class TunnelClient {
   std::uint64_t fwd_up = 0;
   std::uint64_t fwd_down = 0;
   std::uint64_t fwd_truncated = 0;
-  std::uint64_t fwd_over = 0;
   std::uint64_t flow_expired = 0;
   std::vector<uint8_t> flow_env;
   std::vector<uint8_t> game_out;
@@ -439,32 +436,18 @@ std::uint32_t TunnelClient::flow_for(std::uint32_t ingress,
     game_flows[it->second].last_ns = static_cast<std::uint64_t>(tns);
     return it->second;
   }
-  if (ingress != 0) {
-    // 静态流硬上限是两端共同约束: 客户端不允许建第 17 条 (发出去服务端
-    // 会断开整条会话), 本地这包直接丢并计 `over`.
-    std::size_t pinned_flows = 0;
-    for (const auto& entry : game_flows) {
-      if (entry.second.ingress != 0) {
-        ++pinned_flows;
-      }
-    }
-    if (!ga::net::pinned_admissible(pinned_flows)) {
-      return 0;
-    }
-  }
-  if (game_flows.size() >= kMaxRelayFlows) {
-    // 静态映射的流不参与淘汰: 换掉它等于让游戏服看到一个全新的源端口.
-    // 静态流有 16 条硬上限, 所以动态流总能找到淘汰对象.
+  if (game_flows.size() >= static_cast<std::size_t>(args.udp_max_flows)) {
+    // 所有流 (含静态映射) 一视同仁按 LRU 淘汰; 被淘汰后同一本地源的下个包
+    // 会重建新流, 出口源端口随之变化.
     auto victim = ga::net::lru_victim(
         game_flows.begin(), game_flows.end(),
-        [](const auto& entry) { return entry.second.ingress != 0; },
         [](const auto& entry) { return entry.second.last_ns; });
     game_src_to_id.erase(flow_key(victim->second.ingress, victim->second.src));
     game_flows.erase(victim);
   }
-  // 0 保留, 最高位留给静态映射标记 (kFlowIdPinned), 所以 ID 空间只有
-  // 31 位. 长时间高频换源把计数推过 2^31 时必须回绕, 不能悄悄撞上标记.
-  std::uint32_t id = ga::proxy::flow_id_base(next_flow_id);
+  // 0 保留给"没有流"; 其余 32 位都是普通流 ID. 长时间高频换源把计数推过
+  // 2^32 时回绕, 跳过 0 和仍在表里的 ID.
+  std::uint32_t id = next_flow_id;
   for (;;) {
     if (id == 0) {
       id = 1;
@@ -472,7 +455,7 @@ std::uint32_t TunnelClient::flow_for(std::uint32_t ingress,
     if (game_flows.find(id) == game_flows.end()) {
       break;
     }
-    id = ga::proxy::flow_id_base(id + 1);
+    ++id;
   }
   next_flow_id = id + 1;
   game_flows.emplace(id,
@@ -1156,21 +1139,13 @@ void TunnelClient::poll_udp_forwards(std::int64_t tns) {
         const auto payload = std::span<const uint8_t>(
             relay_buf.data(), static_cast<std::size_t>(n));
         const std::uint32_t fid = flow_for(ingress_id, src, tns);
-        if (fid == 0) {
-          ++fwd_over;
-          continue;
-        }
-        // 目标由映射固定. 流 ID 打上"静态映射"标记,
-        // 服务端的出口中继据此不淘汰这条流 — 淘汰等于让游戏服看到全新的源端口
-        // (见 kFlowIdPinned).
-        if (!ga::proxy::write_flow_envelope(fid | ga::proxy::kFlowIdPinned,
-                                            forwards[mi].target, payload,
+        // 目标由映射固定; 静态映射流与动态流使用同一套流 ID 与 LRU 规则.
+        if (!ga::proxy::write_flow_envelope(fid, forwards[mi].target, payload,
                                             &flow_env)) {
           ++relay_bad;
           continue;
         }
-        const UpStatus st =
-            forward_up(flow_env, tns, fid | ga::proxy::kFlowIdPinned);
+        const UpStatus st = forward_up(flow_env, tns, fid);
         if (st == UpStatus::kSent) {
           ++fwd_up;
           local_udp_tx_bytes += payload.size();
@@ -1316,7 +1291,7 @@ void TunnelClient::sample_stats(std::int64_t tns) {
   }
   cable->set_outbound_loss(outbound_loss);
   link_metrics = m;
-  // 空闲回收留在采样周期 (理由见 kMaxRelayFlows 与 flow_expired).
+  // 空闲回收留在采样周期 (理由见 flow_expired).
   // 删条目时必须同时删反向索引: 只删 game_flows 的话,
   // 下一次同源查表会命中一个不存在的 ID, operator[] 又会静默补一条全零的空条目.
   for (auto it = game_flows.begin(); it != game_flows.end();) {
@@ -1337,21 +1312,12 @@ void TunnelClient::sample_stats(std::int64_t tns) {
         proto_rates, tns,
         record_pacer != nullptr ? &record_pacer->stats() : nullptr);
     ms.relay_flows = static_cast<std::uint32_t>(game_flows.size());
-    std::size_t pinned = 0;
-    for (const auto& entry : game_flows) {
-      if (entry.second.ingress != 0) {
-        ++pinned;
-      }
-    }
-    ms.relay_pinned = static_cast<std::uint32_t>(pinned);
-    ms.relay_max = kMaxRelayFlows;
-    ms.relay_pinned_max = static_cast<std::uint32_t>(kMaxPinnedFlows);
+    ms.relay_max = static_cast<std::uint32_t>(args.udp_max_flows);
     ms.relay_up = relay_up;
     ms.relay_down = relay_down;
     ms.relay_bad = relay_bad;
     ms.relay_trunc = relay_truncated;
     ms.relay_expired = flow_expired;
-    ms.relay_over = fwd_over;
     ms.relay_maps = static_cast<std::uint64_t>(forwards.size());
     ms.socks_assoc = socks5 != nullptr
                          ? static_cast<std::uint64_t>(socks5->associations())
@@ -1412,19 +1378,16 @@ void TunnelClient::print_panels(std::int64_t tns) {
   }
   if (!forwards.empty()) {
     // 静态映射单独一行: 和 SOCKS5 混在一起时,
-    // "哪条入口在丢包"答不了. `over` 是第 17
-    // 个本地源被丢 (静态流 16 条硬上限),
-    // 不是正常的满载.
+    // "哪条入口在丢包"答不了.
     std::printf(
         "[forward] maps %zu  flows %zu  up "
         "%llu  down %llu  trunc %llu  "
-        "over %llu  bad %llu  noflow %llu  "
+        "bad %llu  noflow %llu  "
         "expired %llu\n",
         forwards.size(), game_flows.size(),
         static_cast<unsigned long long>(fwd_up),
         static_cast<unsigned long long>(fwd_down),
         static_cast<unsigned long long>(fwd_truncated),
-        static_cast<unsigned long long>(fwd_over),
         static_cast<unsigned long long>(relay_bad),
         static_cast<unsigned long long>(relay_unknown),
         static_cast<unsigned long long>(flow_expired));
@@ -1881,8 +1844,7 @@ void TunnelClient::cleanup_and_report() {
   if (local_ingress) {
     // 代理/映射模式没有"发了几包回了几包"— 包是别人给的.
     // 上下行转发量与被拒的畸形包才是它的账. SOCKS5 的 bad 不为 0 通常说明有人把
-    // HTTP 代理流量发到了 UDP relay 端口; 静态映射的 over 不为 0
-    // 说明本地源超过了 16 条静态流上限 (第 17 个源被丢, 服务端不会看到它).
+    // HTTP 代理流量发到了 UDP relay 端口.
     if (socks5 != nullptr) {
       std::printf(
           "socks5: flows %zu  up %llu  down "
@@ -1901,13 +1863,12 @@ void TunnelClient::cleanup_and_report() {
       std::printf(
           "forward: maps %zu  flows %zu  up "
           "%llu  down %llu  trunc %llu  "
-          "over %llu  bad %llu  noflow %llu  "
+          "bad %llu  noflow %llu  "
           "expired %llu\n",
           forwards.size(), game_flows.size(),
           static_cast<unsigned long long>(fwd_up),
           static_cast<unsigned long long>(fwd_down),
           static_cast<unsigned long long>(fwd_truncated),
-          static_cast<unsigned long long>(fwd_over),
           static_cast<unsigned long long>(relay_bad),
           static_cast<unsigned long long>(relay_unknown),
           static_cast<unsigned long long>(flow_expired));

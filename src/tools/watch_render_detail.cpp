@@ -177,14 +177,6 @@ void add_relay_tokens(Column* col, const Styles& st,
   const bool flow_full = s.relay_max > 0 && s.relay_flows >= s.relay_max;
   col->push_back(kv_token(st, "flows", flow_v,
                           flow_full ? st.warn_strong : st.primary_soft));
-  std::string pin_v = std::to_string(s.relay_pinned);
-  if (s.relay_pinned_max > 0) {
-    pin_v += "/" + std::to_string(s.relay_pinned_max);
-  }
-  const bool pin_full =
-      s.relay_pinned_max > 0 && s.relay_pinned >= s.relay_pinned_max;
-  col->push_back(
-      kv_token(st, "pin", pin_v, pin_full ? st.warn_strong : st.primary_soft));
   col->push_back(kv_token(st, "up", fmt_count(s.relay_up), st.value));
   col->push_back(kv_token(st, "down", fmt_count(s.relay_down), st.value));
   col->push_back(
@@ -210,8 +202,6 @@ void add_entry_tokens(Column* col, const Styles& st,
   col->push_back(
       kv_token(st, "assoc", std::to_string(s.socks_assoc), st.value));
   col->push_back(kv_token(st, "maps", std::to_string(s.relay_maps), st.value));
-  col->push_back(kv_token(st, "over", std::to_string(s.relay_over),
-                          cnt_style(s.relay_over)));
   col->push_back(kv_token(st, "noflow", std::to_string(s.relay_unknown),
                           cnt_style(s.relay_unknown)));
   col->push_back(kv_token(st, "outer", std::to_string(s.rx_outer_bad),

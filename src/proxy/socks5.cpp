@@ -135,7 +135,7 @@ void write_flow_prefix(std::uint32_t flow_id,
 bool write_flow_envelope(std::uint32_t flow_id, const sockaddr_storage& dst,
                          std::span<const std::uint8_t> data,
                          std::vector<std::uint8_t>* out) {
-  if (flow_id_base(flow_id) == 0) {
+  if (flow_id == 0) {
     return false;
   }
   std::vector<std::uint8_t> inner;
@@ -154,7 +154,7 @@ bool parse_flow_envelope(std::span<const std::uint8_t> in, FlowEnvelope* out) {
   std::uint32_t be = 0;
   std::memcpy(&be, in.data(), kFlowIdSize);
   const std::uint32_t id = ntohl(be);
-  if (flow_id_base(id) == 0) {
+  if (id == 0) {
     return false;
   }
   Envelope env;

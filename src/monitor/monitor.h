@@ -13,7 +13,7 @@
 namespace ga::monitor {
 
 constexpr std::uint32_t kMagic = 0x47415731u;  // "GAW1"
-constexpr std::uint32_t kProtoVersion = 12;
+constexpr std::uint32_t kProtoVersion = 13;
 constexpr std::size_t kMaxWorkers = 64;
 constexpr std::size_t kBuildMax = 32;
 
@@ -73,9 +73,7 @@ struct SlotSnapshot {
 
   // Exit relay / local forward / socks5.
   std::uint32_t relay_flows = 0;
-  std::uint32_t relay_pinned = 0;
   std::uint32_t relay_max = 0;
-  std::uint32_t relay_pinned_max = 0;
   std::uint64_t relay_up = 0;
   std::uint64_t relay_down = 0;
   std::uint64_t relay_bad = 0;
@@ -84,7 +82,6 @@ struct SlotSnapshot {
   std::uint64_t relay_sendfail = 0;
   std::uint64_t relay_bindfail = 0;
   std::uint64_t relay_expired = 0;
-  std::uint64_t relay_over = 0;
   std::uint64_t relay_maps = 0;
   std::uint64_t socks_assoc = 0;
   std::uint64_t relay_unknown = 0;

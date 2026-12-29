@@ -49,8 +49,8 @@ inline constexpr int64_t kConnectTimeoutNs = 8'000 * kMs;
 inline constexpr int64_t kTombstoneNs = 10'000 * kMs;
 inline constexpr int64_t kDefaultIdleNs = 20 * 60 * 1000 * kMs;
 
-// 服务端容量上限默认值. 16 太小: 浏览器/启动器很容易同时打开几十条 TCP.
-inline constexpr int kDefaultMaxStreams = 64;
+// 每会话并发 TCP 流上限默认值. 16 太小: 浏览器/启动器很容易同时打开几十条 TCP.
+inline constexpr int kDefaultMaxStreams = 96;
 inline constexpr int kHardMaxStreams = 1024;
 
 struct SackRange {

@@ -70,6 +70,7 @@ TEST_CASE("tunnel cli: defaults") {
   CHECK(a.fb_ms == 200);
   CHECK(a.stats_ms == 2000);
   CHECK(a.rekey_ms == 600000);
+  CHECK(a.udp_max_flows == 96);
   CHECK(a.flow_ttl_ms == 600000);
   CHECK(a.sim_loss == 0.0);
   CHECK_FALSE(a.relay);
@@ -79,7 +80,7 @@ TEST_CASE("tunnel cli: defaults") {
   CHECK(a.socks5_port == 0);
   CHECK(a.socks5_bind == "127.0.0.1");
   CHECK_FALSE(a.tcp);
-  CHECK(a.tcp_max_streams == 64);
+  CHECK(a.tcp_max_streams == 96);
   CHECK(a.tcp_idle_ms == 1200000);
   CHECK(a.tcp_rate_kbps == 0);
   CHECK(a.probe_max_kbps == 200000);
@@ -100,6 +101,7 @@ TEST_CASE("tunnel cli: help is rendered from the same table") {
       "--fec-k",       "--fec-m",      "--fec-target",  "--crit-gap-ms",
       "--shard-max",   "--interleave",
       "--critical",    "--fb-ms",      "--stats-ms",    "--flow-ttl-ms",
+      "--udp-max-flows",
       "--sim-loss",    "--workers",    "--relay",       "--relay-bind",
       "--relay-class", "--socks5",     "--udp-forward", "--tcp-forward",
       "--rekey-ms",
@@ -115,7 +117,7 @@ TEST_CASE("tunnel cli: help is rendered from the same table") {
   CHECK(help.find("(default 15000)") != std::string::npos);
   CHECK(help.find("(default 600000)") != std::string::npos);
   CHECK(help.find("(default adaptive)") != std::string::npos);
-  CHECK(help.find("(default 64)") != std::string::npos);
+  CHECK(help.find("(default 96)") != std::string::npos);
   CHECK(help.find("(default 1200000)") != std::string::npos);
   CHECK(help.find("(default 0)") != std::string::npos);
 }
@@ -145,7 +147,8 @@ TEST_CASE("tunnel cli: numeric options") {
        "--fec-k",       "8",    "--fec-m",      "2",    "--shard-max", "900",
        "--interleave",  "4",    "--fb-ms",      "20",   "--stats-ms",  "500",
        "--crit-gap-ms", "2",
-       "--flow-ttl-ms", "1000", "--sim-loss",   "0.05", "--workers",   "2",
+       "--udp-max-flows", "128", "--flow-ttl-ms", "1000", "--sim-loss", "0.05",
+       "--workers", "2",
        "--rekey-ms",     "5000", "--business-idle-ms", "60000",
        "--tcp", "--tcp-max-streams", "128", "--tcp-idle-ms", "300000",
        "--tcp-rate-kbps", "256", "--probe-max-kbps", "1000000"},
@@ -164,6 +167,7 @@ TEST_CASE("tunnel cli: numeric options") {
   CHECK(a.fb_ms == 20);
   CHECK(a.stats_ms == 500);
   CHECK(a.crit_gap_ms == 2);
+  CHECK(a.udp_max_flows == 128);
   CHECK(a.flow_ttl_ms == 1000);
   CHECK(a.sim_loss == 0.05);
   CHECK(a.workers == 2);
@@ -174,6 +178,24 @@ TEST_CASE("tunnel cli: numeric options") {
   CHECK(a.tcp_idle_ms == 300000);
   CHECK(a.tcp_rate_kbps == 256);
   CHECK(a.probe_max_kbps == 1000000);
+}
+
+TEST_CASE("tunnel cli: udp-max-flows range") {
+  TunnelArgs a;
+  std::string err;
+  REQUIRE(parse({"--udp-max-flows", "1"}, &a, &err));
+  CHECK(ga::cli::validate_tunnel_args(a, &err));
+
+  TunnelArgs bad;
+  REQUIRE(parse({"--udp-max-flows", "0"}, &bad, &err));
+  CHECK_FALSE(ga::cli::validate_tunnel_args(bad, &err));
+  CHECK(err == "--udp-max-flows must be in 1..1024");
+  REQUIRE(parse({"--udp-max-flows", "1025"}, &bad, &err));
+  CHECK_FALSE(ga::cli::validate_tunnel_args(bad, &err));
+  CHECK(err == "--udp-max-flows must be in 1..1024");
+  REQUIRE(parse({"--udp-max-flows", "-1"}, &bad, &err));
+  CHECK_FALSE(ga::cli::validate_tunnel_args(bad, &err));
+  CHECK(err == "--udp-max-flows must be in 1..1024");
 }
 
 TEST_CASE("tunnel cli: tcp ranges and 0 closes idle / auto-probes rate") {

@@ -197,7 +197,7 @@ SPANEL=$(grep -E '^\[srv[0-9]+\]\[relay\]' "$SRV_LOG" | tail -1)
 grep -q "flows 1 " <<<"$CPANEL" &&
   ok "客户端流表: 同一本地源只占 1 条流" ||
   bad "客户端流表: 同一本地源只占 1 条流" "$CPANEL"
-grep -q "flows 1/64" <<<"$SPANEL" &&
+grep -q "flows 1/96" <<<"$SPANEL" &&
   ok "服务端流表: 同一本地源只占 1 条出口流" ||
   bad "服务端流表: 同一本地源只占 1 条出口流" "$SPANEL"
 

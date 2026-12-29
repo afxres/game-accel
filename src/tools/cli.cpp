@@ -15,7 +15,6 @@
 #include "crypto/record.h"
 #include "fec/block_codec.h"
 #include "net/cable.h"
-#include "net/flow_table.h"
 #include "net/udp_socket.h"
 #include "wire/block_link.h"
 #include "wire/fec_negotiation.h"
@@ -239,6 +238,10 @@ bool apply_rekey(TunnelArgs* a, const char* v, std::string* e) {
   return parse_int_value("--rekey-ms", v, &a->rekey_ms, e);
 }
 
+bool apply_udp_max_flows(TunnelArgs* a, const char* v, std::string* e) {
+  return parse_int_value("--udp-max-flows", v, &a->udp_max_flows, e);
+}
+
 bool apply_flow_ttl(TunnelArgs* a, const char* v, std::string* e) {
   return parse_int_value("--flow-ttl-ms", v, &a->flow_ttl_ms, e);
 }
@@ -422,6 +425,9 @@ const OptDef kOptions[] = {
      "seamless rekey period, 0 = off; when non-zero >= 1000",
      [](const TunnelArgs& a) { return std::to_string(a.rekey_ms); },
      apply_rekey, OptScope::kBoth},
+    {"--udp-max-flows", "<n>", "max UDP relay flows per session 1..1024",
+     [](const TunnelArgs& a) { return std::to_string(a.udp_max_flows); },
+     apply_udp_max_flows, OptScope::kBoth},
     {"--flow-ttl-ms", "<ms>", "relay idle flow reclaim window, must be > 0",
      [](const TunnelArgs& a) { return std::to_string(a.flow_ttl_ms); },
      apply_flow_ttl, OptScope::kBoth},
@@ -637,10 +643,10 @@ bool validate_tunnel_args(const TunnelArgs& args, std::string* err) {
     *err = "--rekey-ms must be 0 or >= 1000";
     return false;
   }
-  if (args.udp_forwards.size() > ga::net::kMaxPinnedFlows) {
+  if (args.udp_forwards.size() > ga::net::kMaxUdpForwards) {
     std::snprintf(buf, sizeof(buf),
                   "--udp-forward can be repeated at most %zu times",
-                  ga::net::kMaxPinnedFlows);
+                  ga::net::kMaxUdpForwards);
     *err = buf;
     return false;
   }
@@ -772,6 +778,10 @@ bool validate_tunnel_args(const TunnelArgs& args, std::string* err) {
   }
   if (args.sim_loss < 0.0 || args.sim_loss > 0.5) {
     *err = "--sim-loss must be in 0..0.5";
+    return false;
+  }
+  if (args.udp_max_flows < 1 || args.udp_max_flows > 1024) {
+    *err = "--udp-max-flows must be in 1..1024";
     return false;
   }
   if (args.tcp_max_streams < 1 || args.tcp_max_streams > 1024) {

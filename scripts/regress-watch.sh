@@ -76,7 +76,7 @@ if [ $? -ne 0 ]; then
   fail=1
 fi
 for pat in "GA WATCH once" "HBLOSS" "server" "client" "link rate" "jit" \
-  "mdev" "floss" "relay flows" "pin 0/16" "tcp open" "active 0/64" \
+  "mdev" "floss" "relay flows" "tcp open" "active 0/96" \
   "tcp_bud 1.02 Mbps" "crit_tx" "tcp_wire" "udp_demand"; do
   case "$OUT" in
     *"$pat"*) ;;
@@ -240,7 +240,7 @@ s = Session()
 try:
     _, plain = s.wait("link + TX/RX (Mbps)")
     for needle in ("GA WATCH", "OVERVIEW", "FOCUS", "TRAFFIC", "LINK BUDGET",
-                   "HBLOSS", "CHART", "DETAIL", "TCP", "UDP", "PIN",
+                   "HBLOSS", "CHART", "DETAIL", "TCP", "UDP",
                    "server", "client"):
         if needle not in plain:
             raise SystemExit("tui missing " + needle)

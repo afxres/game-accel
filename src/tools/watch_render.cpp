@@ -176,10 +176,10 @@ std::vector<std::string> render_once_lines(const std::vector<Conn>& conns,
       char l1[320];
       std::snprintf(
           l1, sizeof(l1),
-          "  relay flows %u/%u pin %u/%u up %llu down %llu bad %llu trunc %llu "
+          "  relay flows %u/%u up %llu down %llu bad %llu trunc %llu "
           "exp %llu | tcp open %llu fail %llu timeout %llu full %llu idle "
           "%llu retx %llu/%llu wlim %llu thr %llu",
-          s.relay_flows, s.relay_max, s.relay_pinned, s.relay_pinned_max,
+          s.relay_flows, s.relay_max,
           static_cast<unsigned long long>(s.relay_up),
           static_cast<unsigned long long>(s.relay_down),
           static_cast<unsigned long long>(s.relay_bad),

@@ -16,22 +16,29 @@ struct Envelope;
 
 namespace ga::tunnel {
 
+// 每会话 UDP 流表上限的默认值. 可用 --udp-max-flows 配置, 两端各自限制;
+// 超过上限时所有流 (包括 --udp-forward 产生的) 一视同仁按 LRU 淘汰.
+inline constexpr std::uint32_t kDefaultMaxUdpFlows = 96;
+
 // 出口中继: 一条流一个独立 UDP socket. 第一版是一个 socket 服务所有目标:
 // sendto(目标), 回包按 recvfrom 源地址写回信封 — 单进程能对, 两个游戏进程
 // 打同一目标必然串包, 因为源地址一模一样. 分开之后"回包从哪个 socket 进来
-// 就属于哪条流", 什么都不用猜. 代价是每条流一个 fd, 由 kMaxRelayFlows 的
-// LRU 兜住 (见 relay_flow()).
+// 就属于哪条流", 什么都不用猜. 代价是每条流一个 fd, 由流表上限的 LRU 兜住
+// (见 relay_flow()).
 struct ExitRelay {
   struct Flow {
     ga::net::UdpSocket sock;
     std::uint64_t last_ns = 0;
     std::uint64_t up = 0;
     std::uint64_t down = 0;
-    bool pinned = false;  // 静态映射: 不参与 LRU 淘汰
+    // 当前出口 socket 是否绑在 127.0.0.1 (目标是回环地址时必须只绑回环,
+    // 避免随机端口泄漏到公网). 同一流目标在回环/非回环之间切换时重绑.
+    bool loopback_bound = false;
   };
 
   std::unordered_map<std::uint32_t, std::unique_ptr<Flow>> flows;
   std::string bind_addr;
+  std::uint32_t max_flows = kDefaultMaxUdpFlows;
   std::uint64_t up = 0;          // 客户端 → 目标
   std::uint64_t down = 0;        // 目标 → 客户端
   std::uint64_t malformed = 0;   // 信封解不开
@@ -40,8 +47,6 @@ struct ExitRelay {
   std::uint64_t send_failed = 0;
   std::uint64_t bind_failed = 0;  // 出口 socket 建不出来
   std::uint64_t expired = 0;      // 空闲超过 --flow-ttl-ms 被回收的流
-  // 客户端发了第 17 条静态流: 协议违规, 调用方断开这条会话 (见 relay_flow).
-  bool pinned_limit_exceeded = false;
 
   struct Dns {
     sockaddr_storage addr{};
@@ -55,8 +60,6 @@ struct ExitRelay {
 inline constexpr std::int64_t kDnsTtlNs = 60LL * 1'000'000'000LL;
 // 域名缓存上限. 满时先清过期项, 仍满就淘汰最早过期的一条.
 inline constexpr std::size_t kMaxDnsCacheEntries = 256;
-// 一条隧道同时承载的流数上限.
-inline constexpr std::uint32_t kMaxRelayFlows = 64;
 
 ExitRelay::Flow* relay_flow(ExitRelay* r, std::uint32_t id,
                             const sockaddr_storage* target,
