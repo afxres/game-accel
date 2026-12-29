@@ -216,35 +216,32 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
         udp_v += "/" + std::to_string(s->relay_max);
       }
       // 固定顺序 TCP / UDP; TCP 未启用也保留占位, 后一项位置不漂.
-      const std::string l_full = "TCP " + tcp_v + "  UDP " + udp_v;
-      const std::string l_mid = "TCP " + tcp_v + " UDP " + udp_v;
+      const std::string l_full = "TCP " + tcp_v + " UDP " + udp_v;
       const std::string l_short = "T" + tcp_v + " U" + udp_v;
       std::string streams;
+      bool vol_full_used = false;
       std::string vol;
-      const std::string vol_full = "TX VOL " + up_vol + "  RX VOL " + down_vol;
+      const std::string vol_full = "TX VOL " + up_vol + " RX VOL " + down_vol;
       const std::string vol_short = "TX/RX VOL " + up_vol + "/" + down_vol;
       auto fits = [&](const std::string& streams_txt,
                       const std::string& vol_txt) {
-        const int need = 7 + (vol_txt.empty() ? 0 : 2 + text_cols(vol_txt)) +
-                         2 + text_cols(streams_txt);
+        const int need = 7 + (vol_txt.empty() ? 0 : 1 + text_cols(vol_txt)) +
+                         1 + text_cols(streams_txt);
         return need <= traffic_w;
       };
       if (fits(l_full, vol_full)) {
         streams = l_full;
         vol = vol_full;
-      } else if (fits(l_mid, vol_full)) {
-        streams = l_mid;
-        vol = vol_full;
+        vol_full_used = true;
       } else if (fits(l_short, vol_full)) {
         streams = l_short;
         vol = vol_full;
+        vol_full_used = true;
       } else if (fits(l_short, vol_short)) {
         streams = l_short;
         vol = vol_short;
       } else if (text_cols(l_full) + 8 <= traffic_w) {
         streams = l_full;
-      } else if (text_cols(l_mid) + 8 <= traffic_w) {
-        streams = l_mid;
       } else {
         streams = l_short;
       }
@@ -252,8 +249,14 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
           (s->tcp_max > 0 && s->tcp_active >= s->tcp_max) ||
           (s->relay_max > 0 && s->relay_flows >= s->relay_max);
       if (!vol.empty()) {
-        T.add("  ", st.value, th.panel);
-        T.add(vol, st.value_strong, th.panel);
+        T.add(" ", st.value, th.panel);
+        if (vol_full_used) {
+          T.add("TX VOL " + up_vol, tx_style(st), th.panel);
+          T.add(" ", st.value, th.panel);
+          T.add("RX VOL " + down_vol, rx_style(st), th.panel);
+        } else {
+          T.add(vol, st.value_strong, th.panel);
+        }
       }
       right_align(&T, streams, saturated ? st.warn_strong : st.value_strong);
 
@@ -347,13 +350,13 @@ void build_focus(std::vector<std::string>* out, const RenderCtx& ctx) {
         L.add("HBLOSS ", st.label, th.panel);
         L.add(fmt_pct(hb_loss), strong_style(loss_style(hb_loss, st)),
               th.panel);
-        L.add(main_w < 39 ? " BO " : "  BO ", st.label, th.panel);
+        L.add(" BO ", st.label, th.panel);
         L.add(std::to_string(s->link_bo),
               s->link_bo > 0 ? st.warn_strong : st.value_strong, th.panel);
-        L.add(main_w < 39 ? " P " : "  paused ", st.label, th.panel);
+        L.add(main_w < 39 ? " P " : " paused ", st.label, th.panel);
         L.addf(s->paused_ms > 0 ? st.warn : st.value, th.panel, "%lldms",
                static_cast<long long>(s->paused_ms));
-        L.add(main_w < 39 ? " C " : "  cong ", st.label, th.panel);
+        L.add(main_w < 39 ? " C " : " cong ", st.label, th.panel);
         L.addf(s->cong_ms > 0 ? st.warn : st.value, th.panel, "%lldms",
                static_cast<long long>(s->cong_ms));
         if (split) {

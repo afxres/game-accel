@@ -218,6 +218,7 @@ std::string fmt_rate_long(double mbps);
 std::string fmt_rtt_short(double ms);
 std::string fmt_rtt_long(double ms);
 std::string fmt_pct(double pct);
+std::string fmt_cpu_pct(double pct);
 std::string fmt_count(std::uint64_t n);
 std::string fmt_bytes_short(std::uint64_t bytes);
 std::string fmt_volume(std::uint64_t bytes);

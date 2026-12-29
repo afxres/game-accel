@@ -94,8 +94,13 @@ Conn make_client(const std::string& name) {
   c.snap.header.role = static_cast<std::uint32_t>(Role::kClient);
   c.snap.header.workers = 1;
   c.snap.header.pid = 1001;
+  c.snap.header.sample_ms = 2000;
   c.snap.header.start_ns = 0;
   c.snap.header.sampled_ns = kNowNs;
+  c.snap.header.cpu_pct = 12.3;
+  c.snap.header.cpu_log_avg_pct = 9.8;
+  c.snap.header.rss_bytes = 134'742'016;       // 128.5M
+  c.snap.header.rss_log_avg_bytes = 131'072'000;  // 125.0M
   c.snap.slots.resize(1);
   c.snap.slots[0] = make_active_slot();
   c.snap.slots[0].tx_mbps = 2.0;
@@ -119,8 +124,13 @@ Conn make_server_multi(const std::string& name) {
   c.snap.header.role = static_cast<std::uint32_t>(Role::kServer);
   c.snap.header.workers = 4;
   c.snap.header.pid = 2002;
+  c.snap.header.sample_ms = 2000;
   c.snap.header.start_ns = 0;
   c.snap.header.sampled_ns = kNowNs;
+  c.snap.header.cpu_pct = 180.0;
+  c.snap.header.cpu_log_avg_pct = 150.0;
+  c.snap.header.rss_bytes = 67'108'864;        // 64.0M
+  c.snap.header.rss_log_avg_bytes = 62'914'560;  // 60.0M
   c.snap.slots.resize(4);
   for (std::size_t i = 0; i < c.snap.slots.size(); ++i) {
     c.snap.slots[i] = make_active_slot();
@@ -375,7 +385,7 @@ std::string strip_sgr(const std::string& s) {
 
 TEST_CASE("watch render: full 118x40 dashboard has aligned sections") {
   std::vector<Conn> conns;
-  conns.push_back(make_server_multi("eq-srv-multi"));
+  conns.push_back(make_server_multi("srv-multi"));
   conns.push_back(make_client("cli-game"));
   const auto lines = render(conns, 118, 40);
 
@@ -390,7 +400,17 @@ TEST_CASE("watch render: full 118x40 dashboard has aligned sections") {
   CHECK(all.find("CHART") != std::string::npos);
   CHECK(all.find("link + TX/RX (Mbps)") != std::string::npos);
   CHECK(all.find("* 3/4") != std::string::npos);
-  CHECK(all.find("118x40  refresh 300ms") != std::string::npos);
+  CHECK(all.find("118x40  redraw 300ms  data 2000ms") != std::string::npos);
+  // LIVE/PAUSED 前缀和时钟前都是单个空格.
+  CHECK(lines[0].find("LIVE  ") == std::string::npos);
+  // 顶栏标签只保留各自 1 格 margin: 品牌和编号, 状态点和编号之间都恰好 2 空格.
+  CHECK(lines[0].find("GA WATCH  1 srv-multi *  2 cli-game *") !=
+        std::string::npos);
+  CHECK(lines[0].find("GA WATCH   1") == std::string::npos);
+  CHECK(lines[0].find("*   2") == std::string::npos);
+  const auto paused_lines = render(conns, 118, 40, 0, 0, 0, true);
+  CHECK(paused_lines[0].find("LIVE  HH:") == std::string::npos);
+  CHECK(paused_lines[0].find("PAUSED  ") == std::string::npos);
   // 宽屏: TRAFFIC 右列有四个分协议行, LINK BUDGET 为纯文字三行.
   for (const char* label : {"TCP TX", "TCP RX", "UDP TX", "UDP RX"}) {
     CHECK(all.find(label) != std::string::npos);
@@ -406,12 +426,16 @@ TEST_CASE("watch render: full 118x40 dashboard has aligned sections") {
   const std::size_t p_rtt = head->find("RTT");
   const std::size_t p_hbloss = head->find("HBLOSS");
   const std::size_t p_link = head->find("LINK");
+  const std::size_t p_cpu = head->find("CPU");
+  const std::size_t p_mem = head->find("MEM");
   const std::size_t p_flows = head->find("FLOWS");
   const std::size_t p_win = head->find("WIN");
   REQUIRE(p_tx != std::string::npos);
   REQUIRE(p_rx != std::string::npos);
   REQUIRE(p_txvol != std::string::npos);
   REQUIRE(p_rxvol != std::string::npos);
+  REQUIRE(p_cpu != std::string::npos);
+  REQUIRE(p_mem != std::string::npos);
   REQUIRE(p_flows != std::string::npos);
   CHECK(p_tx < p_rx);
   CHECK(p_rx < p_txvol);
@@ -419,7 +443,9 @@ TEST_CASE("watch render: full 118x40 dashboard has aligned sections") {
   CHECK(p_rxvol < p_rtt);
   CHECK(p_rtt < p_hbloss);
   CHECK(p_hbloss < p_link);
-  CHECK(p_link < p_flows);
+  CHECK(p_link < p_cpu);
+  CHECK(p_cpu < p_mem);
+  CHECK(p_mem < p_flows);
   CHECK(p_flows < p_win);
   CHECK(head->find("TCP") == std::string::npos);
   CHECK(head->find("UDP") == std::string::npos);
@@ -427,7 +453,7 @@ TEST_CASE("watch render: full 118x40 dashboard has aligned sections") {
 
   const std::string* srv = nullptr;
   for (const auto& l : lines) {
-    if (l.find("eq-srv-multi") != std::string::npos &&
+    if (l.find("srv-multi") != std::string::npos &&
         l.find("3/4") != std::string::npos) {
       srv = &l;
       break;
@@ -436,6 +462,8 @@ TEST_CASE("watch render: full 118x40 dashboard has aligned sections") {
   REQUIRE(srv != nullptr);
   // 服务端选中 worker: 10 TCP + 3 UDP relay = 13; 上行=rx 字节 5GB, 下行=tx 3GB.
   CHECK(srv->find(" 13 ") != std::string::npos);
+  CHECK(srv->find("180.0%") != std::string::npos);
+  CHECK(srv->find("64.0M") != std::string::npos);
   const std::size_t v_up = srv->find("5.00GB");
   const std::size_t v_down = srv->find("3.00GB");
   REQUIRE(v_up != std::string::npos);
@@ -453,11 +481,37 @@ TEST_CASE("watch render: full 118x40 dashboard has aligned sections") {
   REQUIRE(cli != nullptr);
   // 客户端: 10 TCP + 3 UDP relay = 13; 上行=tx 3GB, 下行=rx 5GB.
   CHECK(cli->find(" 13 ") != std::string::npos);
+  CHECK(cli->find("12.3%") != std::string::npos);
+  CHECK(cli->find("128.5M") != std::string::npos);
   const std::size_t c_up = cli->find("3.00GB");
   const std::size_t c_down = cli->find("5.00GB");
   REQUIRE(c_up != std::string::npos);
   REQUIRE(c_down != std::string::npos);
   CHECK(c_up < c_down);
+}
+
+TEST_CASE("watch render: overview width floors for flows/rate/mem") {
+  Conn c = make_client("cli-edge");
+  c.snap.header.rss_bytes = 1023ULL * 1024ULL * 1024ULL;  // 1023M, 5 chars
+  c.snap.header.cpu_pct = 6400.0;                         // 6400%, 5 chars
+  SlotSnapshot& s = c.snap.slots[0];
+  s.tcp_active = 1024;
+  s.tcp_max = 1024;
+  s.relay_flows = 1024;
+  s.relay_max = 1024;
+  s.tx_mbps = 1500.0;          // 1.5G
+  s.rx_mbps = 999.9;           // 999.9M
+  s.link_rate_bps = 1500e6;    // 1.5G
+  const auto lines = render({c}, 120, 40);
+  CHECK(line_widths_ok(lines, 120));
+  const std::string row = join_lines(lines);
+  CHECK(row.find("1.5G") != std::string::npos);
+  CHECK(row.find("999.9M") != std::string::npos);
+  CHECK(row.find("6400%") != std::string::npos);
+  CHECK(row.find("1023M") != std::string::npos);
+  CHECK(row.find("2048") != std::string::npos);
+  CHECK(row.find("1000.0M") == std::string::npos);
+  CHECK(row.find("1023.0M") == std::string::npos);
 }
 
 TEST_CASE("watch render: rtt tail keeps unit suffix at 3-digit values") {
@@ -498,8 +552,8 @@ TEST_CASE("watch render: traffic header carries total bytes and rates keep bars"
   const auto wide = render(conns, 118, 40);
   const std::string* traffic = find_line(wide, "TRAFFIC");
   REQUIRE(traffic != nullptr);
-  const std::size_t vol_pos = traffic->find("TX VOL 1.5KB  RX VOL 2.00GB");
-  const std::size_t tcp_pos = traffic->find("TCP ");
+  const std::size_t vol_pos = traffic->find("TX VOL 1.5KB RX VOL 2.00GB");
+  const std::size_t tcp_pos = traffic->find("TCP 10/96 UDP 3/96");
   REQUIRE(vol_pos != std::string::npos);
   REQUIRE(tcp_pos != std::string::npos);
   CHECK(vol_pos < tcp_pos);
@@ -507,7 +561,18 @@ TEST_CASE("watch render: traffic header carries total bytes and rates keep bars"
   const auto narrow = render(conns, 64, 18);
   const std::string* traffic_n = find_line(narrow, "TRAFFIC");
   REQUIRE(traffic_n != nullptr);
-  CHECK(traffic_n->find("TX VOL 1.5KB  RX VOL 2.00GB") != std::string::npos);
+  CHECK(traffic_n->find("TX VOL 1.5KB RX VOL 2.00GB") != std::string::npos);
+
+  CellStyle st;
+  const auto colored = render(conns, 118, 40, 0, 0, 0, false, true, false);
+  const std::string* tcol = find_line(colored, "TRAFFIC");
+  REQUIRE(tcol != nullptr);
+  REQUIRE(style_at(*tcol, "TX VOL 1.5KB", 0, &st));
+  CHECK(st.fg == 141);
+  CHECK(st.bold);
+  REQUIRE(style_at(*tcol, "RX VOL 2.00GB", 0, &st));
+  CHECK(st.fg == 75);
+  CHECK(st.bold);
 }
 
 TEST_CASE("watch render: tx/rx percentage can exceed 100 percent") {
@@ -525,7 +590,7 @@ TEST_CASE("watch render: tx/rx percentage can exceed 100 percent") {
 
 TEST_CASE("watch render: focus rates keep 2 decimals and right-align") {
   std::vector<Conn> conns;
-  conns.push_back(make_server_multi("eq-srv-multi"));
+  conns.push_back(make_server_multi("srv-multi"));
   const auto lines = render(conns, 118, 40, 0, 0);
   const std::string all = join_lines(lines);
 
@@ -554,6 +619,8 @@ TEST_CASE("watch render: focus rates keep 2 decimals and right-align") {
   CHECK(all.find("RTT    12ms base 2.0ms +-4.3ms thr 22ms") != std::string::npos);
   CHECK(all.find("CARRIER") != std::string::npos);
   CHECK(all.find("jit 3.5ms") != std::string::npos);
+  // HBLOSS 宽档单个空格分隔 BO/paused/cong.
+  CHECK(all.find("HBLOSS 0.0% BO 0 paused 0ms cong 0ms") != std::string::npos);
 
   // TX/RX 只带相对 probe R 的占比 (真实占比可超过 100%); vol 在标题/OVERVIEW.
   const std::string* tx_row = find_line(lines, "3.00 Mbps");
@@ -764,7 +831,7 @@ TEST_CASE("watch render: link budget discount and long sigma colors") {
 
 TEST_CASE("watch render: semantic colors and weights follow TUI language") {
   std::vector<Conn> conns;
-  conns.push_back(make_server_multi("eq-srv-multi"));
+  conns.push_back(make_server_multi("srv-multi"));
   conns.push_back(make_client("cli-game"));
   const auto lines = render(conns, 118, 40, 0, 0, 0, false, true, false);
 
@@ -820,7 +887,7 @@ TEST_CASE("watch render: semantic colors and weights follow TUI language") {
   const std::string* cli_row = nullptr;
   for (const auto& l : lines) {
     if (srv_row == nullptr &&
-        l.find("eq-srv-multi") != std::string::npos &&
+        l.find("srv-multi") != std::string::npos &&
         l.find("server") != std::string::npos) {
       srv_row = &l;
     }
@@ -831,23 +898,36 @@ TEST_CASE("watch render: semantic colors and weights follow TUI language") {
   }
   REQUIRE(srv_row != nullptr);
   REQUIRE(cli_row != nullptr);
-  REQUIRE(style_at(*srv_row, "eq-srv-multi", 0, &st));
+  REQUIRE(style_at(*srv_row, "srv-multi", 0, &st));
   CHECK(st.fg == 255);
   CHECK(st.bold);
   REQUIRE(style_at(*cli_row, "cli-game", 0, &st));
   CHECK(st.fg == 252);
   CHECK_FALSE(st.bold);
+  // 未选中行的方向配色与 FOCUS 一致: TX/TX VOL 紫色, RX/RX VOL 蓝色.
+  REQUIRE(style_at(*cli_row, "2.00M", 0, &st));
+  CHECK(st.fg == 141);
+  CHECK_FALSE(st.bold);
+  REQUIRE(style_at(*cli_row, "3.00GB", 0, &st));
+  CHECK(st.fg == 141);
+  CHECK_FALSE(st.bold);
+  REQUIRE(style_at(*cli_row, "8.00M", 0, &st));
+  CHECK(st.fg == 75);
+  CHECK_FALSE(st.bold);
+  REQUIRE(style_at(*cli_row, "5.00GB", 0, &st));
+  CHECK(st.fg == 75);
+  CHECK_FALSE(st.bold);
 
   // 顶栏选中标签: sel_bg 深色底 + accent 粗体, 状态点保留语义色.
   const std::string& top = lines[0];
-  REQUIRE(style_at(top, "eq-srv-multi", 0, &st));
+  REQUIRE(style_at(top, "srv-multi", 0, &st));
   CHECK(st.fg == 45);
   CHECK(st.bold);
   CHECK(st.bg == 24);
   REQUIRE(style_at(top, "cli-game", 0, &st));
   CHECK(st.fg == 252);
   CHECK_FALSE(st.bold);
-  const std::size_t sel_name = top.find("eq-srv-multi");
+  const std::size_t sel_name = top.find("srv-multi");
   REQUIRE(sel_name != std::string::npos);
   REQUIRE(style_at(top, "*", sel_name + 12, &st));
   CHECK(st.ch == '*');
@@ -882,7 +962,7 @@ TEST_CASE("watch render: semantic colors and weights follow TUI language") {
 
 TEST_CASE("watch render: focus RX and TX bars use swapped colors") {
   std::vector<Conn> conns;
-  conns.push_back(make_server_multi("eq-srv-multi"));
+  conns.push_back(make_server_multi("srv-multi"));
   const auto lines = render(conns, 118, 40, 0, 0, 0, false, true, false);
   const struct {
     const char* needle;
@@ -914,7 +994,7 @@ TEST_CASE("watch render: focus RX and TX bars use swapped colors") {
 
 TEST_CASE("watch render: all sizes use theme palette and non-bold structural lines") {
   std::vector<Conn> conns;
-  conns.push_back(make_server_multi("eq-srv-multi"));
+  conns.push_back(make_server_multi("srv-multi"));
   conns.push_back(make_client("cli-game"));
   const int palette[] = {45, 75, 78, 141, 203, 220, 232,
                          238, 240, 242, 244, 252, 255};
@@ -1002,7 +1082,7 @@ TEST_CASE("watch render: selected tab keeps warning status dot color") {
 
 TEST_CASE("watch render: multi-worker selection and idle hint") {
   std::vector<Conn> conns;
-  conns.push_back(make_server_multi("eq-srv-multi"));
+  conns.push_back(make_server_multi("srv-multi"));
 
   const auto idle = render(conns, 118, 40, 0, 2);
   const std::string idle_all = join_lines(idle);
@@ -1023,7 +1103,7 @@ TEST_CASE("watch render: multi-worker selection and idle hint") {
 
 TEST_CASE("watch render: size breakpoints degrade deterministically") {
   std::vector<Conn> conns;
-  conns.push_back(make_server_multi("eq-srv-multi"));
+  conns.push_back(make_server_multi("srv-multi"));
   conns.push_back(make_client("cli-game"));
 
   for (const int cols : {63, 64}) {
@@ -1042,8 +1122,9 @@ TEST_CASE("watch render: size breakpoints degrade deterministically") {
   CHECK(join_lines(min_ok).find("DETAIL") == std::string::npos);
 
   // 宽度断点扫一遍: 所有输出行都必须恰好是 cols 列.
-  for (const int cols : {64, 73, 74, 75, 83, 84, 85, 96, 103, 104, 107, 108,
-                         109, 110, 112, 113, 114, 118, 130}) {
+  for (const int cols : {64, 73, 74, 75, 76, 80, 81, 83, 84, 85, 87, 88, 89,
+                         90, 96, 101, 102, 103, 104, 107, 108, 109, 110, 111,
+                         112, 113, 114, 115, 116, 117, 118, 120, 130}) {
     const auto lines = render(conns, cols, 40);
     CHECK(line_widths_ok(lines, cols));
     CHECK(lines.size() <= 40);
@@ -1062,12 +1143,18 @@ TEST_CASE("watch render: size breakpoints degrade deterministically") {
     REQUIRE(chart != nullptr);
     CHECK(chart->find("probe R") != std::string::npos);
     CHECK(chart->find(" max ") == std::string::npos);
-    // OVERVIEW: 新列变宽后 WIN 在 >=115 才保留; 窄屏按顺序收起.
+    // OVERVIEW: 1 空格间距 + B 优先级; 窄屏按 WIN -> ROLE -> CPU/MEM ->
+    // HBLOSS -> RTT -> FLOWS -> TX/RX VOL 顺序收起.
     const std::string* head = find_line(lines, "INSTANCE");
     REQUIRE(head != nullptr);
     CHECK((head->find("WIN") != std::string::npos) == (cols >= 115));
-    CHECK((head->find("FLOWS") != std::string::npos) == (cols >= 84));
-    CHECK((head->find("TX VOL") != std::string::npos) == (cols >= 75));
+    CHECK((head->find("ROLE") != std::string::npos) == (cols >= 109));
+    CHECK((head->find("CPU") != std::string::npos) == (cols >= 102));
+    CHECK((head->find("MEM") != std::string::npos) == (cols >= 102));
+    CHECK((head->find("HBLOSS") != std::string::npos) == (cols >= 88));
+    CHECK((head->find("RTT") != std::string::npos) == (cols >= 81));
+    CHECK((head->find("FLOWS") != std::string::npos) == (cols >= 74));
+    CHECK((head->find("TX VOL") != std::string::npos) == (cols >= 68));
     // 64 列最窄时仍保留核心 TX/RX/LINK 与 FLOWS? 按降级顺序 FLOWS 先于 VOL 收起.
     CHECK(head->find("LINK") != std::string::npos);
     CHECK(head->find("TX") != std::string::npos);
@@ -1114,7 +1201,7 @@ TEST_CASE("watch render: size breakpoints degrade deterministically") {
 
 TEST_CASE("watch render: detail keeps 6 lines at 120x30 and covers log fields") {
   std::vector<Conn> two;
-  two.push_back(make_server_multi("eq-srv-multi"));
+  two.push_back(make_server_multi("srv-multi"));
   two.push_back(make_client("cli-game"));
   const auto compact = render(two, 120, 30);
   CHECK(line_widths_ok(compact, 120));
@@ -1126,7 +1213,7 @@ TEST_CASE("watch render: detail keeps 6 lines at 120x30 and covers log fields") 
         std::string::npos) {
       detail_top = i;
     }
-    if (compact[static_cast<std::size_t>(i)].find("120x30  refresh 300ms") !=
+    if (compact[static_cast<std::size_t>(i)].find("120x30  redraw 300ms  data 2000ms") !=
         std::string::npos) {
       footer = i;
     }
@@ -1337,7 +1424,7 @@ TEST_CASE("watch render: detail normal values are not bold except carrier kind")
 
 TEST_CASE("watch render: ascii and color fallbacks") {
   std::vector<Conn> conns;
-  conns.push_back(make_server_multi("eq-srv-multi"));
+  conns.push_back(make_server_multi("srv-multi"));
 
   const auto plain = render(conns, 118, 40, 0, 0, 0, false, false, false);
   const std::string ascii = join_lines(plain);
@@ -1444,7 +1531,7 @@ TEST_CASE("watch render: utf8 budgets and rtt charts draw three series") {
   CHECK(budgets.second.find("38;5;75") != std::string::npos);   // UDP cap
   const std::string budgets_plain = strip_sgr(budgets.second);
   CHECK(budgets_plain.find(
-            "probe R 20.00 20.00 20.00  TCP bud 18.00 18.00 18.00  UDP cap "
+            "probe R 20.00 20.00 20.00 TCP bud 18.00 18.00 18.00 UDP cap "
             "14.00 14.00 14.00") != std::string::npos);
   const auto rtt = panel("RTT (ms)");
   REQUIRE(rtt.first);
@@ -1453,7 +1540,7 @@ TEST_CASE("watch render: utf8 budgets and rtt charts draw three series") {
   CHECK(rtt.second.find("38;5;78") != std::string::npos);   // base
   const std::string rtt_plain = strip_sgr(rtt.second);
   CHECK(rtt_plain.find(
-            "RTT 12.0 12.0 12.0  thr 22.0 22.0 22.0  base 2.0 2.0 2.0") !=
+            "RTT 12.0 12.0 12.0 thr 22.0 22.0 22.0 base 2.0 2.0 2.0") !=
         std::string::npos);
 }
 
@@ -1527,7 +1614,7 @@ TEST_CASE("watch render: utf8 link chart reports per-series stats in order") {
   const auto lines = render(conns, 118, 60, 0, 0, 0, false, false, true);
   const std::string* head = find_line(lines, "CHART ");
   REQUIRE(head != nullptr);
-  CHECK(head->find("probe R 20.00 20.00 20.00  RX 8.00 10.75 10.75  TX 2.00 "
+  CHECK(head->find("probe R 20.00 20.00 20.00 RX 8.00 10.75 10.75 TX 2.00 "
                    "2.55 2.55") != std::string::npos);
   const std::string* axis = find_line(lines, "now");
   REQUIRE(axis != nullptr);
@@ -1541,7 +1628,7 @@ TEST_CASE("watch render: utf8 link chart reports per-series stats in order") {
   const auto narrow = render(conns, 90, 60, 0, 0, 0, false, false, true);
   const std::string* narrow_head = find_line(narrow, "CHART ");
   REQUIRE(narrow_head != nullptr);
-  CHECK(narrow_head->find("probe R 20.00  RX 10.75  TX 2.55") !=
+  CHECK(narrow_head->find("probe R 20.00 RX 10.75 TX 2.55") !=
         std::string::npos);
   CHECK(narrow_head->find("probe R 20.00 20.00") == std::string::npos);
 }
@@ -1584,12 +1671,12 @@ TEST_CASE("watch render: ascii chart header stats align with utf8") {
   const auto lines = render(conns, 118, 60, 0, 0, 0, false, false, false);
   const std::string* head = find_line(lines, "CHART ");
   REQUIRE(head != nullptr);
-  CHECK(head->find("probe R 20.00 20.00 20.00  RX 8.00 10.75 10.75  TX 2.00 "
+  CHECK(head->find("probe R 20.00 20.00 20.00 RX 8.00 10.75 10.75 TX 2.00 "
                    "2.55 2.55") != std::string::npos);
   const std::string all = join_lines(lines);
-  CHECK(all.find("probe R 20.00 20.00 20.00  TCP bud 18.00 18.00 18.00  UDP "
+  CHECK(all.find("probe R 20.00 20.00 20.00 TCP bud 18.00 18.00 18.00 UDP "
                  "cap 14.00 14.00 14.00") != std::string::npos);
-  CHECK(all.find("RTT 12.0 12.0 12.0  thr 22.0 22.0 22.0  base 2.0 2.0 2.0") !=
+  CHECK(all.find("RTT 12.0 12.0 12.0 thr 22.0 22.0 22.0 base 2.0 2.0 2.0") !=
         std::string::npos);
   const std::string* axis = find_line(lines, "now");
   REQUIRE(axis != nullptr);
@@ -1600,7 +1687,7 @@ TEST_CASE("watch render: ascii chart header stats align with utf8") {
   const auto narrow = render(conns, 90, 60, 0, 0, 0, false, false, false);
   const std::string* narrow_head = find_line(narrow, "CHART ");
   REQUIRE(narrow_head != nullptr);
-  CHECK(narrow_head->find("probe R 20.00  RX 10.75  TX 2.55") !=
+  CHECK(narrow_head->find("probe R 20.00 RX 10.75 TX 2.55") !=
         std::string::npos);
 }
 
@@ -1898,9 +1985,9 @@ TEST_CASE("watch render: loss and peer loss charts switch series by FEC") {
     REQUIRE(local != nullptr);
     REQUIRE(peer != nullptr);
     if (fec) {
-      CHECK(local->find("ploss 10.0 10.0 10.0  closs 1.0 1.0 1.0  hbloss "
+      CHECK(local->find("ploss 10.0 10.0 10.0 closs 1.0 1.0 1.0 hbloss "
                         "2.0 2.0 2.0") != std::string::npos);
-      CHECK(peer->find("ploss 20.0 20.0 20.0  closs 3.0 3.0 3.0  hbloss "
+      CHECK(peer->find("ploss 20.0 20.0 20.0 closs 3.0 3.0 3.0 hbloss "
                        "4.0 4.0 4.0") != std::string::npos);
     } else {
       CHECK(local->find("hbloss 2.0 2.0 2.0") != std::string::npos);
@@ -1928,7 +2015,7 @@ TEST_CASE("watch render: wide tall terminal fills available rows") {
     }
   }
   CHECK(last_content >= 70);
-  CHECK(strip_sgr(lines.back()).find("270x72  refresh 300ms") !=
+  CHECK(strip_sgr(lines.back()).find("270x72  redraw 300ms  data 2000ms") !=
         std::string::npos);
   // 两个实例时 rem=57, DETAIL 与页脚之间曾被图表余数留下 2 行空白; 现在余量
   // 按行分给平铺图表, DETAIL 底边紧贴页脚.
@@ -1946,7 +2033,7 @@ TEST_CASE("watch render: wide tall terminal fills available rows") {
     if (plain.find("DETAIL") != std::string::npos) {
       detail_top = i;
     }
-    if (plain.find("270x72  refresh 300ms") != std::string::npos) {
+    if (plain.find("270x72  redraw 300ms  data 2000ms") != std::string::npos) {
       footer = i;
     }
   }
@@ -2157,11 +2244,11 @@ TEST_CASE("watch render: disconnected and waiting instances render safely") {
   std::vector<Conn> conns;
   for (int i = 0; i < 4; ++i) {
     Conn c;
-    c.name = i == 0 ? "eq-srv-multi" : "cli-" + std::to_string(i);
+    c.name = i == 0 ? "srv-multi" : "cli-" + std::to_string(i);
     c.have = false;
     c.fd = i == 1 ? 7 : -1;
     if (i == 0) {
-      c.err = "connect /tmp/ga-watch-demo/eq-srv-multi/monitor.sock: "
+      c.err = "connect /tmp/ga-watch-demo/srv-multi/monitor.sock: "
               "No such file or directory";
     }
     conns.push_back(std::move(c));
@@ -2273,15 +2360,32 @@ TEST_CASE("watch render: once shows floss only when TCP is enabled") {
   CHECK(no_tcp.find("HBLOSS") != std::string::npos);
 }
 
+TEST_CASE("watch render: once shows cpu/mem and recent-average uses log-ms") {
+  Conn c = make_client("cli-game");
+  const std::string once = join_lines(ga::watch::render_once_lines({c}));
+  CHECK(once.find("cpu 12.3%") != std::string::npos);
+  CHECK(once.find("mem 128.5M") != std::string::npos);
+
+  const std::string avg = join_lines(ga::watch::render_once_lines({c}, true));
+  CHECK(avg.find("cpu 9.8%") != std::string::npos);
+  CHECK(avg.find("mem 125.0M") != std::string::npos);
+
+  c.snap.header.cpu_pct = -1.0;
+  c.snap.header.rss_bytes = 0;
+  const std::string unknown = join_lines(ga::watch::render_once_lines({c}));
+  CHECK(unknown.find("cpu -") != std::string::npos);
+  CHECK(unknown.find("mem -") != std::string::npos);
+}
+
 TEST_CASE("watch render: once text renderer still reports both ends") {
   std::vector<Conn> conns;
-  conns.push_back(make_server_multi("eq-srv-multi"));
+  conns.push_back(make_server_multi("srv-multi"));
   conns.push_back(make_client("cli-game"));
   const auto lines = ga::watch::render_once_lines(conns);
   const std::string all = join_lines(lines);
   CHECK(all.find("GA WATCH once") != std::string::npos);
   CHECK(all.find("GA WATCH once (recent-average)") == std::string::npos);
-  CHECK(all.find("eq-srv-multi") != std::string::npos);
+  CHECK(all.find("srv-multi") != std::string::npos);
   CHECK(all.find("cli-game") != std::string::npos);
   CHECK(all.find("relay flows 3/96") != std::string::npos);
   CHECK(all.find("tcp open 4") != std::string::npos);

@@ -207,6 +207,22 @@ void print_cable_panel(const char* who, const ga::net::Cable& cable,
   std::fflush(stdout);
 }
 
+void print_proc_panel(const char* who, double cpu_pct,
+                      std::uint64_t rss_bytes) {
+  char mem[32];
+  if (rss_bytes == 0) {
+    std::snprintf(mem, sizeof(mem), "-");
+  } else {
+    ga::fmt::bytes(rss_bytes, mem, sizeof(mem));
+  }
+  if (cpu_pct >= 0.0) {
+    std::printf("[%s PROC] cpu %.1f%%  mem %s\n", who, cpu_pct, mem);
+  } else {
+    std::printf("[%s PROC] cpu -  mem %s\n", who, mem);
+  }
+  std::fflush(stdout);
+}
+
 // 共享预算自己的面板: `g` 只在 `[tcp]` 出现, `pace` 只在 `[FEC]` 出现, 且
 // 两者命名与单位不同, "这条路径探测到多少, 分给谁"没有一个统一的家. 这行只
 // 在确实有消费方 (FEC/直通中继整形或 --tcp) 时打印, 避免纯探测/回显的直通

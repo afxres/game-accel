@@ -38,7 +38,8 @@ bool send_all(int fd, const std::vector<std::uint8_t>& data) {
 
 }  // namespace
 
-MonitorHub::MonitorHub(Role role, std::uint32_t workers, const char* build) {
+MonitorHub::MonitorHub(Role role, std::uint32_t workers, const char* build,
+                       int sample_ms, int log_ms) {
   if (workers < 1) {
     workers = 1;
   }
@@ -48,12 +49,51 @@ MonitorHub::MonitorHub(Role role, std::uint32_t workers, const char* build) {
   header_.role = static_cast<std::uint32_t>(role);
   header_.workers = workers;
   header_.pid = static_cast<std::int32_t>(::getpid());
+  header_.sample_ms = sample_ms > 0 ? static_cast<std::uint32_t>(sample_ms) : 0;
   header_.start_ns = ga::util::steady_ns();
   header_.sampled_ns = header_.start_ns;
   if (build != nullptr) {
     std::snprintf(header_.build, sizeof(header_.build), "%s", build);
   }
   slots_.assign(workers, SlotSnapshot{});
+  proc_.configure(log_ms);
+  sample_resources(header_.start_ns);
+}
+
+void MonitorHub::sample_resources(std::int64_t now_ns) {
+  if (!proc_.sample(now_ns)) {
+    return;
+  }
+  const double instant_cpu = proc_.instant_cpu_pct(now_ns);
+  const std::uint64_t rss = proc_.current_rss_bytes();
+  const double log_cpu = proc_.log_avg_cpu_pct(now_ns);
+  const std::uint64_t log_rss = proc_.log_avg_rss_bytes(now_ns);
+  std::lock_guard<std::mutex> lock(mu_);
+  header_.cpu_pct = instant_cpu;
+  header_.rss_bytes = rss;
+  header_.cpu_log_avg_pct = log_cpu;
+  header_.rss_log_avg_bytes = log_rss;
+}
+
+bool MonitorHub::claim_proc_log(std::int64_t now_ns,
+                                std::int64_t log_period_ns) {
+  const std::int64_t period = log_period_ns > 0 ? log_period_ns : 1;
+  std::int64_t prev = last_proc_log_ns_.load(std::memory_order_relaxed);
+  if (prev != 0 && now_ns - prev < period * 3 / 4) {
+    return false;
+  }
+  return last_proc_log_ns_.compare_exchange_strong(prev, now_ns,
+                                                   std::memory_order_relaxed);
+}
+
+void MonitorHub::proc_log_window(std::int64_t now_ns, double* cpu_pct,
+                                 std::uint64_t* rss_bytes) const {
+  if (cpu_pct != nullptr) {
+    *cpu_pct = proc_.log_avg_cpu_pct(now_ns);
+  }
+  if (rss_bytes != nullptr) {
+    *rss_bytes = proc_.log_avg_rss_bytes(now_ns);
+  }
 }
 
 void MonitorHub::publish(std::uint32_t slot,
@@ -153,8 +193,14 @@ void WatchServer::run() {
   std::vector<int> clients;
   std::vector<std::uint8_t> wire;
   std::uint32_t sent_epoch = std::numeric_limits<std::uint32_t>::max();
+  std::int64_t last_proc_sample_ns = 0;
 
   while (!stop_.load()) {
+    const std::int64_t now_ns = ga::util::steady_ns();
+    if (now_ns - last_proc_sample_ns >= 500'000'000LL) {
+      hub_->sample_resources(now_ns);
+      last_proc_sample_ns = now_ns;
+    }
     const Snapshot snap = hub_->snapshot();
     bool broadcast = false;
     if (snap.header.epoch != sent_epoch) {

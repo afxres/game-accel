@@ -25,6 +25,10 @@ void print_block_panel(const char* who, double elapsed_s,
 void print_cable_panel(const char* who, const ga::net::Cable& cable,
                        const LinkMetrics& m, bool client_side);
 
+// 进程级 CPU/RSS 周期日志 (单独一行, 每进程每个 --log-ms 周期只打一次).
+// 两个值都是 --log-ms 窗口平均值; cpu 100% = 1 个核, 多线程可超过 100%.
+void print_proc_panel(const char* who, double cpu_pct, std::uint64_t rss_bytes);
+
 // 共享预算自己的面板: 只在确实有消费方 (FEC/直通中继整形或 --tcp) 时打印.
 // pace 非空时追加直通中继整形器的队列丢弃计数 (直通模式没有 [FEC] 行);
 // show_floss 仅在启用 TCP 消费方时为真, 否则不输出 floss 字段.

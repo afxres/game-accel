@@ -759,9 +759,21 @@ void build_footer(std::vector<std::string>* out, const RenderCtx& ctx) {
       {"c", "chart"}, {"p", "pause"},      {"r", "reset"},
   };
   l.add(" ", st.value, th.header);
-  // 右下角: 终端尺寸 + 刷新周期; 方便确认当前布局落在哪个宽高断点.
+  // 右下角: 终端尺寸 + TUI 重绘周期 + daemon 快照周期; 区分界面重绘与
+  // 数据真正刷新的周期, 方便确认当前布局落在哪个宽高断点.
   std::string tail = std::to_string(ctx.cols) + "x" + std::to_string(ctx.rows) +
-                     "  refresh " + std::to_string(ctx.refresh_ms) + "ms";
+                     "  redraw " + std::to_string(ctx.refresh_ms) + "ms";
+  int data_ms = 0;
+  if (ctx.conns != nullptr && !ctx.conns->empty()) {
+    const Conn& sel =
+        (*ctx.conns)[std::min(ctx.sel_inst, ctx.conns->size() - 1)];
+    if (sel.have) {
+      data_ms = static_cast<int>(sel.snap.header.sample_ms);
+    }
+  }
+  if (data_ms > 0) {
+    tail += "  data " + std::to_string(data_ms) + "ms";
+  }
   const int tail_w = text_cols(tail);
   for (const Key& k : kKeys) {
     if (l.remaining() < 12 + tail_w + 2) {

@@ -6,9 +6,11 @@
 
 #include "doctest.h"
 #include "monitor/monitor.h"
+#include "monitor/process_stats.h"
 
 // 快照线格式与结构校验. 长度, magic, 协议版本, worker 数任何一项错都必须拒绝.
 
+using ga::monitor::ProcessStats;
 using ga::monitor::Role;
 using ga::monitor::Snapshot;
 
@@ -16,8 +18,13 @@ TEST_CASE("monitor: snapshot encode/decode roundtrip and validation") {
   Snapshot s;
   s.header.role = static_cast<std::uint32_t>(Role::kServer);
   s.header.pid = 1234;
+  s.header.sample_ms = 2000;
   s.header.start_ns = 10;
   s.header.sampled_ns = 20;
+  s.header.cpu_pct = 12.5;
+  s.header.cpu_log_avg_pct = 9.5;
+  s.header.rss_bytes = 128'000'000;
+  s.header.rss_log_avg_bytes = 120'000'000;
   std::snprintf(s.header.build, sizeof(s.header.build), "abc123");
   s.slots.resize(2);
   s.slots[0].active = 1;
@@ -95,6 +102,11 @@ TEST_CASE("monitor: snapshot encode/decode roundtrip and validation") {
   CHECK(out.header.proto == ga::monitor::kProtoVersion);
   CHECK(out.header.workers == 2);
   CHECK(out.header.pid == 1234);
+  CHECK(out.header.sample_ms == 2000);
+  CHECK(out.header.cpu_pct == doctest::Approx(12.5));
+  CHECK(out.header.cpu_log_avg_pct == doctest::Approx(9.5));
+  CHECK(out.header.rss_bytes == 128'000'000);
+  CHECK(out.header.rss_log_avg_bytes == 120'000'000);
   CHECK(std::string(out.header.build) == "abc123");
   REQUIRE(out.slots.size() == 2);
   CHECK(out.slots[0].active == 1);
@@ -239,3 +251,26 @@ TEST_CASE("monitor: decode validation guards and bad header fields") {
   std::memcpy(tiny.data(), &huge, sizeof(huge));
   CHECK(ga::monitor::peek_frame_total(tiny) == -1);
 }
+
+TEST_CASE("monitor: process stats keeps instant and log-window averages") {
+  ProcessStats ps;
+  ps.configure(10000);
+  CHECK(ps.instant_cpu_pct(0) == doctest::Approx(-1.0));
+  CHECK(ps.current_rss_bytes() == 0);
+  REQUIRE(ps.add_sample(0, 0, 100'000'000));
+  CHECK(ps.current_rss_bytes() == 100'000'000);
+  CHECK(ps.instant_cpu_pct(0) == doctest::Approx(-1.0));
+  CHECK_FALSE(ps.add_sample(20'000'000, 1, 200'000'000));  // < 50ms ignored
+
+  REQUIRE(ps.add_sample(1'000'000'000, 500'000'000, 200'000'000));
+  CHECK(ps.instant_cpu_pct(1'000'000'000) == doctest::Approx(50.0));
+  CHECK(ps.log_avg_cpu_pct(1'000'000'000) == doctest::Approx(50.0));
+  CHECK(ps.log_avg_rss_bytes(1'000'000'000) == 150'000'000);
+
+  REQUIRE(ps.add_sample(2'000'000'000, 1'500'000'000, 300'000'000));
+  CHECK(ps.instant_cpu_pct(2'000'000'000) == doctest::Approx(100.0));
+  CHECK(ps.log_avg_cpu_pct(2'000'000'000) == doctest::Approx(75.0));
+  CHECK(ps.log_avg_rss_bytes(2'000'000'000) == 200'000'000);
+  CHECK(ps.current_rss_bytes() == 300'000'000);
+}
+

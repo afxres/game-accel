@@ -579,7 +579,7 @@ void build_chart_panel(std::vector<std::string>* out, const RenderCtx& ctx,
       std::vector<PanelSpan> parts;
       for (int i = 0; i < count; ++i) {
         if (i > 0) {
-          parts.push_back({"  ", st.subtitle});
+          parts.push_back({" ", st.subtitle});
         }
         parts.push_back({series[static_cast<std::size_t>(i)].label,
                          series[static_cast<std::size_t>(i)].style});

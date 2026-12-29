@@ -1231,6 +1231,9 @@ void TunnelClient::poll_tcp_and_budget(std::int64_t tns) {
 }
 
 void TunnelClient::sample_stats(std::int64_t tns) {
+  if (monitor_hub != nullptr) {
+    monitor_hub->sample_resources(tns);
+  }
   // 面板与块层解耦. 以前整段挂在 if (tx !=
   // nullptr) 里, 直通模式 (不开
   // --fec) 一句话都不打 — 那和"进程卡住"在
@@ -1350,6 +1353,13 @@ void TunnelClient::print_panels(std::int64_t tns) {
   }  // tx != nullptr: 块面板到此为止,
      // 下面两种模式共用
   print_cable_panel("client", *cable, link_metrics, true);
+  if (monitor_hub != nullptr &&
+      monitor_hub->claim_proc_log(tns, log_period_ns)) {
+    double cpu_pct = -1.0;
+    std::uint64_t rss_bytes = 0;
+    monitor_hub->proc_log_window(tns, &cpu_pct, &rss_bytes);
+    print_proc_panel("client", cpu_pct, rss_bytes);
+  }
   if (args.rekey_ms > 0) {
     std::printf(
         "[rekey] started %llu  promoted %llu  "
@@ -2094,7 +2104,8 @@ int TunnelClient::run(int argc, char** argv, const char* build_rev) {
   // 才退出; 运行期握手超时/PSK 不符会按退避重试.
   // (仅本地入口模式如此; 纯探测模式握手超时直接退出失败.)
   monitor_hub = std::make_unique<ga::monitor::MonitorHub>(
-      ga::monitor::Role::kClient, 1, build_rev);
+      ga::monitor::Role::kClient, 1, build_rev,
+      std::min(args.stats_ms, args.log_ms), args.log_ms);
   start_watch_socket(args, monitor_hub.get(), &watch_server);
 
   reconnect_backoff_ms = 0;

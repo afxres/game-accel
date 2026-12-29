@@ -77,6 +77,24 @@ else
   bad "up/down 仍按自动单位输出" "$LAST"
 fi
 
+NPROC=$(grep -cE '^\[client PROC\]' "$TMP/c1.log")
+if [ "$NPROC" -ge 2 ] && [ "$NPROC" -le 5 ]; then
+  ok "[PROC] 每日志周期一行 (${NPROC} 行)"
+else
+  bad "[PROC] 每日志周期一行 (${NPROC} 行)" "want 2..5"
+fi
+LASTPROC=$(grep -E '^\[client PROC\]' "$TMP/c1.log" | tail -1)
+if printf '%s' "$LASTPROC" | grep -qE '^\[client PROC\] cpu ([0-9.]+%|-)  mem ([0-9.]+(B|KB|MB|GB)|-)$'; then
+  ok "[PROC] cpu/mem 字段格式"
+else
+  bad "[PROC] cpu/mem 字段格式" "$LASTPROC"
+fi
+if grep -qE '^\[server PROC\] cpu ([0-9.]+%|-)  mem ([0-9.]+(B|KB|MB|GB)|-)$' "$TMP/s1.log"; then
+  ok "[server PROC] 单独进程级日志行"
+else
+  bad "[server PROC] 单独进程级日志行" "$(grep -E '^\[server PROC\]' "$TMP/s1.log" | tail -1)"
+fi
+
 # 阶段 2: 默认 log-ms (10000) + stats-ms 200. 前 2.5 秒无 CABLE 周期面板,
 # 但 watch 仍能读到采样快照.
 PORT_SRV=$((PORT_SRV + 1))
@@ -105,7 +123,9 @@ fi
 
 if "$BIN" watch --socket "$TMP/c.sock" --once >"$TMP/once.txt" 2>"$TMP/once.err" &&
   grep -q "GA WATCH once" "$TMP/once.txt" &&
-  grep -q "client" "$TMP/once.txt"; then
+  grep -q "client" "$TMP/once.txt" &&
+  grep -q "cpu " "$TMP/once.txt" &&
+  grep -q "mem " "$TMP/once.txt"; then
   ok "日志静默时 watch 快照仍可用"
 else
   bad "日志静默时 watch 快照仍可用" "$(cat "$TMP/once.err")"

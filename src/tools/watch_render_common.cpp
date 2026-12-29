@@ -257,6 +257,21 @@ std::string fmt_rate_short(double mbps) {
   if (!(mbps > 0.0)) {
     return "0";
   }
+  if (mbps >= 999.95) {
+    // 接近/超过 1000 Mbps 用 G/T 兜底, 避免 1000.0M 撑破宽度 6.
+    double v = mbps / 1000.0;
+    const char* unit = "G";
+    if (v >= 1000.0) {
+      v /= 1000.0;
+      unit = "T";
+    }
+    if (v >= 999.95) {
+      std::snprintf(buf, sizeof(buf), "%.0f%s", v, unit);
+    } else {
+      std::snprintf(buf, sizeof(buf), "%.1f%s", v, unit);
+    }
+    return buf;
+  }
   if (mbps >= 10.0) {
     std::snprintf(buf, sizeof(buf), "%.1fM", mbps);
   } else if (mbps >= 1.0) {
@@ -319,6 +334,19 @@ std::string fmt_pct(double pct) {
   return buf;
 }
 
+std::string fmt_cpu_pct(double pct) {
+  char buf[24];
+  if (!(pct >= 0.0)) {
+    return "-";
+  }
+  if (pct < 999.95) {
+    std::snprintf(buf, sizeof(buf), "%.1f%%", pct);
+  } else {
+    std::snprintf(buf, sizeof(buf), "%.0f%%", pct);
+  }
+  return buf;
+}
+
 std::string fmt_count(std::uint64_t n) {
   char buf[24];
   if (n < 1000) {
@@ -336,18 +364,29 @@ std::string fmt_count(std::uint64_t n) {
 
 std::string fmt_bytes_short(std::uint64_t bytes) {
   char buf[24];
-  if (bytes >= 1024ULL * 1024ULL * 1024ULL) {
-    std::snprintf(buf, sizeof(buf), "%.1fG",
-                  static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0));
-  } else if (bytes >= 1024ULL * 1024ULL) {
-    std::snprintf(buf, sizeof(buf), "%.1fM",
-                  static_cast<double>(bytes) / (1024.0 * 1024.0));
-  } else if (bytes >= 1024ULL) {
-    std::snprintf(buf, sizeof(buf), "%.0fK",
-                  static_cast<double>(bytes) / 1024.0);
-  } else {
+  if (bytes < 1024ULL) {
     std::snprintf(buf, sizeof(buf), "%llu",
                   static_cast<unsigned long long>(bytes));
+    return buf;
+  }
+  if (bytes < 1024ULL * 1024ULL) {
+    std::snprintf(buf, sizeof(buf), "%.0fK",
+                  static_cast<double>(bytes) / 1024.0);
+    return buf;
+  }
+  // M/G/T/P 自动缩放; 接近下一档时改整数, 避免 1000.0M 这类 7 字符
+  // 撑破 OVERVIEW 的 6 列宽度.
+  static const char kUnits[] = {'M', 'G', 'T', 'P'};
+  double v = static_cast<double>(bytes) / (1024.0 * 1024.0);
+  std::size_t unit = 0;
+  while (v >= 1024.0 && unit + 1 < sizeof(kUnits)) {
+    v /= 1024.0;
+    ++unit;
+  }
+  if (v >= 999.95) {
+    std::snprintf(buf, sizeof(buf), "%.0f%c", v, kUnits[unit]);
+  } else {
+    std::snprintf(buf, sizeof(buf), "%.1f%c", v, kUnits[unit]);
   }
   return buf;
 }

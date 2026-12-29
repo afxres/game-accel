@@ -13,7 +13,7 @@
 namespace ga::monitor {
 
 constexpr std::uint32_t kMagic = 0x47415731u;  // "GAW1"
-constexpr std::uint32_t kProtoVersion = 14;
+constexpr std::uint32_t kProtoVersion = 15;
 constexpr std::size_t kMaxWorkers = 64;
 constexpr std::size_t kBuildMax = 32;
 
@@ -30,10 +30,15 @@ struct SnapshotHeader {
   std::uint32_t epoch = 0;    // bumps on every publish/clear
   std::uint32_t reserved = 0;
   std::int32_t pid = 0;
-  std::uint32_t reserved2 = 0;
+  std::uint32_t sample_ms = 0;  // daemon snapshot period min(stats-ms, log-ms)
   std::int64_t start_ns = 0;    // monotonic process start
   std::int64_t sampled_ns = 0;  // monotonic last publish
-  char build[kBuildMax] = {};   // GA_BUILD_ID: short commit @ ISO build time
+  // Process-wide resources (100% CPU = one core); -1 / 0 means not sampled yet.
+  double cpu_pct = -1.0;          // ~1s window, for live overview / --once
+  double cpu_log_avg_pct = -1.0;  // --log-ms window average
+  std::uint64_t rss_bytes = 0;    // current RSS, for live overview / --once
+  std::uint64_t rss_log_avg_bytes = 0;  // --log-ms window average
+  char build[kBuildMax] = {};  // GA_BUILD_ID: short commit @ ISO build time
 };
 
 struct SlotSnapshot {

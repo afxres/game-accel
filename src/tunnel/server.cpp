@@ -711,6 +711,9 @@ void ServerSession::maybe_send_ping(std::int64_t tns, bool ping_due) {
 }
 
 void ServerSession::sample_stats(std::int64_t tns) {
+  if (monitor != nullptr) {
+    monitor->sample_resources(tns);
+  }
   // 分协议速率: 窗口 = 采样周期. 计数器只增不减, 用无符号差.
   {
     const std::uint64_t tcp_tx_now =
@@ -812,6 +815,12 @@ void ServerSession::print_panels(std::int64_t tns) {
     }
   }  // tx != nullptr: 块面板到此为止, 下面两种模式共用
   print_cable_panel(tag.c_str(), *cable, link_metrics, false);
+  if (monitor != nullptr && monitor->claim_proc_log(tns, log_period_ns)) {
+    double cpu_pct = -1.0;
+    std::uint64_t rss_bytes = 0;
+    monitor->proc_log_window(tns, &cpu_pct, &rss_bytes);
+    print_proc_panel("server", cpu_pct, rss_bytes);
+  }
   // rekey 只在会话活着且开启时才有意义. seen/promoted/failed 三个数分开:
   // "看到了 INIT 但没提升"和"根本没收到 INIT"是完全不同的故障.
   if (args.rekey_ms > 0) {
@@ -1470,9 +1479,9 @@ int cmd_tunnel_server(int argc, char** argv, const char* build_rev) {
   // 每个 worker 一根线缆, 一条会话; 对端 idle 或 RST 后回池子里接下一个.
   // 线程不是"一条连接一个线程"的永久占用: worker 数就是并发客户端数上限,
   // 而总客户端数没有上限.
-  ga::monitor::MonitorHub monitor_hub(ga::monitor::Role::kServer,
-                                      static_cast<std::uint32_t>(args.workers),
-                                      build_rev);
+  ga::monitor::MonitorHub monitor_hub(
+      ga::monitor::Role::kServer, static_cast<std::uint32_t>(args.workers),
+      build_rev, std::min(args.stats_ms, args.log_ms), args.log_ms);
   ga::monitor::WatchServer watch_server;
   start_watch_socket(args, &monitor_hub, &watch_server);
 

@@ -521,7 +521,8 @@ void usage() {
       "  --socket <path>  monitor socket to connect (repeatable)\n"
       "  --once           print one real-time plain-text snapshot and exit\n"
       "  --recent-average with --once, use --log-ms window averages\n"
-      "  --refresh-ms     TUI refresh period in 100..5000 (default 500)\n"
+      "  --refresh-ms     TUI redraw period in 100..5000 (default 500; data\n"
+      "                   cadence follows daemon --stats-ms)\n"
       "  --chart-window   chart time window in 10..600 seconds (default 300)\n"
       "  --ascii          use ASCII glyphs instead of UTF-8 box drawing\n");
 }

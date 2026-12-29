@@ -156,6 +156,12 @@ std::vector<std::string> render_once_lines(const std::vector<Conn>& conns,
                    : "client");
       head += "  pid " + std::to_string(h.pid) + "  up " +
               fmt_uptime(h.sampled_ns - h.start_ns);
+      const double cpu_pct = recent_average ? h.cpu_log_avg_pct : h.cpu_pct;
+      const std::uint64_t rss_bytes =
+          recent_average ? h.rss_log_avg_bytes : h.rss_bytes;
+      head += "  cpu " + fmt_cpu_pct(cpu_pct);
+      head += "  mem " +
+              (rss_bytes > 0 ? fmt_bytes_short(rss_bytes) : std::string("-"));
     } else {
       head += std::string("  ") +
               (c.fd >= 0 ? "waiting for snapshot" : "disconnected");

@@ -80,11 +80,17 @@ int connect_test_unix(const std::string& path) {
 }  // namespace
 
 TEST_CASE("monitor: hub publish/clear and epoch") {
-  MonitorHub hub(Role::kServer, 2, "build-x");
+  MonitorHub hub(Role::kServer, 2, "build-x", 2000, 10000);
   Snapshot s = hub.snapshot();
   CHECK(s.header.workers == 2);
   CHECK(s.header.role == static_cast<std::uint32_t>(Role::kServer));
+  CHECK(s.header.sample_ms == 2000);
+  CHECK(s.header.rss_bytes > 0);
   CHECK(std::string(s.header.build) == "build-x");
+  // [PROC] 日志抢占: 同一周期只有一个线程成功, 满一个周期后再次放行.
+  CHECK(hub.claim_proc_log(10'000'000'000LL, 10'000'000'000LL));
+  CHECK_FALSE(hub.claim_proc_log(11'000'000'000LL, 10'000'000'000LL));
+  CHECK(hub.claim_proc_log(20'000'000'000LL, 10'000'000'000LL));
   CHECK(s.slots.size() == 2);
   CHECK(s.slots[0].active == 0);
   const std::uint32_t e0 = s.header.epoch;

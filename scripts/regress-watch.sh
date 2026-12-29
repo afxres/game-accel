@@ -75,9 +75,9 @@ if [ $? -ne 0 ]; then
   echo "regress-watch: --once failed" >&2
   fail=1
 fi
-for pat in "GA WATCH once" "HBLOSS" "server" "client" "link rate" "jit" \
-  "mdev" "floss" "relay flows" "tcp open" "ka 0/0" "active 0/96" \
-  "tcp_bud 1.02 Mbps" "crit_tx" "tcp_wire" "udp_demand"; do
+for pat in "GA WATCH once" "HBLOSS" "server" "client" "cpu " "mem " \
+  "link rate" "jit" "mdev" "floss" "relay flows" "tcp open" "ka 0/0" \
+  "active 0/96" "tcp_bud 1.02 Mbps" "crit_tx" "tcp_wire" "udp_demand"; do
   case "$OUT" in
     *"$pat"*) ;;
     *)
@@ -104,8 +104,8 @@ if [ $? -ne 0 ]; then
   echo "regress-watch: --once --recent-average failed" >&2
   fail=1
 fi
-for pat in "GA WATCH once (recent-average)" "HBLOSS" "link rate" "jit" \
-  "mdev" "floss" "relay flows"; do
+for pat in "GA WATCH once (recent-average)" "HBLOSS" "cpu " "mem " \
+  "link rate" "jit" "mdev" "floss" "relay flows"; do
   case "$OUT_AVG" in
     *"$pat"*) ;;
     *)
@@ -240,7 +240,7 @@ s = Session()
 try:
     _, plain = s.wait("link + TX/RX (Mbps)")
     for needle in ("GA WATCH", "OVERVIEW", "FOCUS", "TRAFFIC", "LINK BUDGET",
-                   "HBLOSS", "CHART", "DETAIL", "TCP", "UDP",
+                   "HBLOSS", "CPU", "MEM", "CHART", "DETAIL", "TCP", "UDP",
                    "server", "client"):
         if needle not in plain:
             raise SystemExit("tui missing " + needle)

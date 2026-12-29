@@ -58,7 +58,7 @@ Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-
 中文双宽字符反而更难对齐. README 是这些缩写的唯一出处; 运行时面板按下面分组, 离线工具与
 自检的缩写单列在最后一节.
 
-按输出行查: `[CABLE]` → 线缆, `[FEC]` → 块层, `[link]` → 共享预算,
+按输出行查: `[CABLE]` → 线缆, `[PROC]` → 进程, `[FEC]` → 块层, `[link]` → 共享预算,
 `[socks5]` / `[forward]` / `[tcp-forward]` → 本地入口, `[tcp]` → TCP 代理,
 离线工具与 `selftest` → 最后一节. `bad` / `trunc` / `dlv` 等共享字段在各行含义相同,
 在对应小节各有一行说明.
@@ -119,6 +119,20 @@ Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-
 上行/下行的累计底层 IP 包字节 (重连/重建会话清零), 按 1024 进制自动换算 `B/KB/MB/GB/TB/PB`.
 UDP 线缆没有 `rx` / `bad` / `gso` 三个字段 (没有 raw socket 层); `trunc` 只在 UDP 的 `[CABLE]` 行出现,
 fakeTCP 的 CABLE 行不打印 `trunc`; `retx`/`retxB`/`dup` 仅非零时出现.
+
+### 进程 `[PROC]`
+
+`[client PROC]` / `[server PROC]` 是进程级单独一行, 每个 `--log-ms` 周期每个进程只打一次;
+服务端多个 worker 共享同一份进程级数字, 不会按 `[srvN CABLE]` 重复打印.
+
+| 缩写 | 含义 | 时点 | 数据来源 |
+|---|---|---|---|
+| `cpu` | 进程 CPU 使用率, 100% = 1 个核, 多线程可超过 100% | `--log-ms` 窗口平均 | `CLOCK_PROCESS_CPUTIME_ID` 差分 |
+| `mem` | 进程常驻内存 RSS (1024 进制自动换算 B/KB/MB/GB) | `--log-ms` 窗口平均 | `/proc/self/statm` |
+
+窗口未满或样本不足时写 `-`; 进程刚启动的第一份 CPU 样本没有差分基线也写 `-`.
+`ga watch` 的 `OVERVIEW` 默认展示实时值 (CPU 约 1 秒窗口, MEM 当前 RSS),
+`--once --recent-average` 展示同一份 `--log-ms` 窗口平均值, 与 `[PROC]` 同口径.
 
 ### 块层 `[FEC]`
 
@@ -284,28 +298,34 @@ ga watch                                                # 自动发现 /run/ga-*
 ga watch --socket /tmp/ga.sock                          # 手动/开发机
 ga watch --once --socket /tmp/ga.sock                   # 一次实时纯文本快照, 适合脚本
 ga watch --once --recent-average --socket /tmp/ga.sock  # --log-ms 窗口平均值, 同周期日志
-ga watch --refresh-ms 1000                              # 刷新周期 100..5000, 默认 500
+ga watch --refresh-ms 1000                              # TUI 重绘周期 100..5000, 默认 500
 ga watch --chart-window 300                             # 图表时间窗 10..600 秒, 默认 300
 ```
 
 `ga watch` 连上后会立刻收到完整快照, 之后每次守护进程采样周期 (`min(--stats-ms, --log-ms)`,
-默认 2000) 推送一帧; 周期日志的 `--log-ms` 默认 10000, 两者解耦, 实时面板不会因此变慢. 界面是四区仪表盘, 窄终端/矮终端自动收列或隐藏 `DETAIL`:
+默认 2000) 推送一帧; 周期日志的 `--log-ms` 默认 10000, 两者解耦, 实时面板不会因此变慢.
+`--refresh-ms` 只控制 TUI 重绘周期, 不改变数据刷新周期; 页脚同时显示两者, 如
+`118x40  redraw 500ms  data 2000ms`. 要更快的数据刷新需在 daemon 侧调整 `--stats-ms`
+(例如 `--stats-ms 500`), `--refresh-ms` 不会加快采样. 界面是四区仪表盘, 窄终端/矮终端自动收列或隐藏 `DETAIL`:
 
 - **顶栏**: 监控实例的标签页窗口 (高亮当前实例, 后缀状态点; 装不下时以省略号截断), 右侧
   `LIVE`/`PAUSED` 与本地时钟 (宽度 <76 列时省略时钟).
-- **`OVERVIEW`**: 每个实例一行, `# INSTANCE ROLE STATE TX RX TX VOL RX VOL RTT HBLOSS LINK FLOWS WIN`;
+- **`OVERVIEW`**: 每个实例一行, `# INSTANCE ROLE STATE TX RX TX VOL RX VOL RTT HBLOSS LINK CPU MEM FLOWS WIN`;
+  字段间统一 1 个空格, 15 列全部显示需要 115 列 (`120` 列下 `INSTANCE` 宽 15).
   选中行高亮, 数字右对齐, 按阈值着色 (RTT/丢包/表满等). `TX`/`RX` 是实测速率, `TX VOL`/`RX VOL`
   是连接内按逻辑方向累计的底层 IP 字节数 (1024 进制自动换算 `B/KB/MB/GB/TB/PB`, 含外层
-  IP/UDP/TCP 头); `HBLOSS` 固定是心跳丢包 `hbloss`; `LINK` 是探测速率 R; `FLOWS` 是 TCP 活跃流
-  与 UDP relay 流之和 (只显示总数), 各协议上限看 `FOCUS` 的
-  `TRAFFIC` 标题行. 终端过窄时按 `WIN → ROLE → HBLOSS → RTT → FLOWS → TX/RX VOL` 顺序收列;
+  IP/UDP/TCP 头); `HBLOSS` 固定是心跳丢包 `hbloss`; `LINK` 是探测速率 R; `CPU` 是进程级
+  CPU 使用率 (约 1 秒窗口, 100% = 1 个核, 多线程可超过 100%); `MEM` 是进程常驻内存 RSS
+  (自动换算 `K/M/G`); `FLOWS` 是 TCP 活跃流与 UDP relay 流之和 (只显示总数), 各协议上限看
+  `FOCUS` 的 `TRAFFIC` 标题行. 终端过窄时按
+  `WIN → ROLE → CPU/MEM → HBLOSS → RTT → FLOWS → TX/RX VOL` 顺序收列;
   终端够宽时 `INSTANCE` 列吃满剩余宽度, `ROLE` 起的字段全部右对齐贴住右边框.
 - **`FOCUS`**: 当前实例/worker 的 `TRAFFIC` 与 `LINK BUDGET` 两张卡.
-  `TRAFFIC` 标题行按 `TCP 2/96  UDP 3/96` 展示连接数 (TCP 活跃流/上限,
-  UDP 流表/上限), 左侧带 `TX VOL <累计>  RX VOL <累计>` 显示两个方向
+  `TRAFFIC` 标题行按 `TCP 2/96 UDP 3/96` 展示连接数 (TCP 活跃流/上限,
+  UDP 流表/上限), 左侧带 `TX VOL <累计> RX VOL <累计>` 显示两个方向
   连接内累计的底层 IP 字节数 (1024 进制自动换算 `B/KB/MB/GB/TB/PB`, 命名与 `OVERVIEW` 一致,
-  宽度不够时先缩成 `TX/RX VOL <up>/<down>`, 再不够则省略); TCP 未启用时写 `TCP -`, 后一项位置不变;
-  窄终端降级为 `T<n/m> U<n/m>`.
+  `TX VOL` 紫色 / `RX VOL` 蓝色; 宽度不够时先缩成 `TX/RX VOL <up>/<down>`, 再不够则省略);
+  TCP 未启用时写 `TCP -`, 后一项位置不变; 窄终端降级为 `T<n/m> U<n/m>`.
   宽屏下 `TRAFFIC` 内部再分两列: 左列 `TX`/`RX` 保留条形 (相对探测速率; `RTT`/`HBLOSS` 为纯文字,
   `HBLOSS` 行带 BO/暂停/拥塞), `TX`/`RX` 末尾是相对探测速率 R 的占比 (条形最多画满,
   真实值可超过 100%, 此时百分比标黄), 宽度足够时左右两列平分宽度, 右列是本地→隧道逐协议实测吞吐 `TCP TX`/`TCP RX`/`UDP TX`/
@@ -324,9 +344,10 @@ ga watch --chart-window 300                             # 图表时间窗 10..60
   与 `[link]` 同源; 至少两个连续合格 RTT 样本才显示, 未知时显示 `-`), `LINK` 列显示
   `crit_tx`/`tcp_wire`/`udp_demand` 实际出线与需求, `FEC` 列显示 `clamp`; `TCP` / `ENTRY` 列
   在 keepalive 计数非零时显示 `ka ok/fail` (失败标黄). `ga watch --once`
-  是实时快照: `rtt` 用瞬时值, `mdev` 用 16 样本
-  `rtt_mdev_ms`; `--once --recent-average` 改打 `--log-ms` 窗口平均值 (`rtt` 窗口平均,
-  `mdev` 窗口标准差, UP/DOWN 窗口平均, 与 journalctl 周期日志同口径); 表格的 `HBLOSS` 列固定为
+  是实时快照: 实例头行带 `cpu` / `mem` (CPU 约 1 秒窗口, MEM 当前 RSS), `rtt` 用瞬时值,
+  `mdev` 用 16 样本 `rtt_mdev_ms`; `--once --recent-average` 改打 `--log-ms` 窗口平均值
+  (`rtt` 窗口平均, `mdev` 窗口标准差, UP/DOWN 窗口平均, `cpu`/`mem` 窗口平均,
+  与 journalctl 周期日志同口径); 表格的 `HBLOSS` 列固定为
   `hbloss`; `link` 行另外打印 `crit_tx`/`tcp_wire`/`udp_demand` 实际出线三类字节与 stream
   需求 EWMA, `floss` 字段仅启用 `--tcp` 时出现; 表格的 TCP 列与 link 行的 `tcp_bud`
   取同一个 TCP 生效预算 (含 `--tcp-rate-kbps` 硬上限).
@@ -341,8 +362,8 @@ ga watch --chart-window 300                             # 图表时间窗 10..60
   默认 UTF-8 模式下用 Braille 点阵折线 (每个终端格 2x4 点), 一个终端格只能显示一种前景色:
   同格内多序列按优先级顺序每个终端格轮换, 每格只画其中一个序列的点迹和颜色: 不因优先级
   丢线 (矮图里低优先级折线也能看到), 也不把高度不同的线合并成同格双行导致分不清高低.
-  多折线图的标题右侧按覆盖顺序逐序列报可见窗口的 `min cur max` (组内一个空格,
-  组间两个空格; 放不下时退化为只报 `cur`, 再窄只留首序列), 序列标签与折线同色并沿用 `FOCUS` 的
+  多折线图的标题右侧按覆盖顺序逐序列报可见窗口的 `min cur max` (组内, 组间都用一个空格;
+  放不下时退化为只报 `cur`, 再窄只留首序列), 序列标签与折线同色并沿用 `FOCUS` 的
   短名 (`probe R` / `RX` / `TX`, `TCP bud` / `UDP cap`, `thr` / `base`); 图下方 `-Ns` 与 `now`
   之间按时间四等分补额外时间标记 (如 `-90s` / `-60s` / `-30s`).
   第一个指标 `link + TX/RX` 画三条线, 黄色是探测速率 R (上限), 蓝色是 RX, 紫色是 TX (与 `FOCUS`
@@ -377,7 +398,8 @@ ga watch --chart-window 300                             # 图表时间窗 10..60
   `loss_style` (<=0.05% 绿, >=3% 黄, >=10% 红), `rtt` 按 `rtt_style` (>=0.75 thr 黄,
   >=thr 红), 非零失败/丢弃计数黄, `auth > 0` 红粗体, `bo`/`bko > 0` 黄粗体,
   `paused`/`cong > 0` 黄, 方向字段 `up`/`down` 分别紫/蓝, 未知 `-`/`n/a` 灰.
-- **页脚**: 左侧按键提示, 右下角显示当前终端尺寸与刷新周期 (如 `118x40  refresh 500ms`).
+- **页脚**: 左侧按键提示, 右下角显示当前终端尺寸, TUI 重绘周期与 daemon 快照周期
+  (如 `118x40  redraw 500ms  data 2000ms`).
 
 | 键 | 作用 | 键 | 作用 |
 |---|---|---|---|
