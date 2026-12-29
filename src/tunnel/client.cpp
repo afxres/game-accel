@@ -1322,6 +1322,8 @@ void TunnelClient::sample_stats(std::int64_t tns) {
     ms.socks_assoc = socks5 != nullptr
                          ? static_cast<std::uint64_t>(socks5->associations())
                          : 0;
+    ms.socks_ka_ok = socks5 != nullptr ? socks5->keepalive_ok() : 0;
+    ms.socks_ka_fail = socks5 != nullptr ? socks5->keepalive_fail() : 0;
     ms.relay_unknown = relay_unknown;
     ms.rx_outer_bad = sessions.rx_outer_bad();
     ms.tx_outer_pad = sessions.tx_outer_pad();
@@ -1361,12 +1363,14 @@ void TunnelClient::print_panels(std::int64_t tns) {
     // 关联数是"有几个应用真的在通过我上网"的证据. 它掉到 0 而上下行还在涨,
     // 说明有程序在用旧的关联 — SOCKS5 客户端不一定会重连.
     std::printf(
-        "[socks5] assoc %d  flows %zu  up %llu "
+        "[socks5] assoc %d  ka %llu/%llu  flows %zu  up %llu "
         " down %llu  bad %llu  "
         "trunc %llu  noflow %llu  outer %llu  "
         "pad %llu  expired %llu\n",
-        socks5->associations(), game_flows.size(),
-        static_cast<unsigned long long>(relay_up),
+        socks5->associations(),
+        static_cast<unsigned long long>(socks5->keepalive_ok()),
+        static_cast<unsigned long long>(socks5->keepalive_fail()),
+        game_flows.size(), static_cast<unsigned long long>(relay_up),
         static_cast<unsigned long long>(relay_down),
         static_cast<unsigned long long>(relay_bad),
         static_cast<unsigned long long>(relay_truncated),

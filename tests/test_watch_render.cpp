@@ -2237,6 +2237,25 @@ TEST_CASE("watch render: HBLOSS uses heartbeat loss, not TCP floss") {
   CHECK(all.find("floss 12.5%") != std::string::npos);
 }
 
+TEST_CASE("watch render: TCP keepalive enable counters reach once and detail") {
+  Conn c = make_client("cli-ka");
+  SlotSnapshot& s = c.snap.slots[0];
+  s.tcp_ka_ok = 3;
+  s.tcp_ka_fail = 1;
+  s.socks_ka_ok = 2;
+  s.socks_ka_fail = 0;
+  const std::string once = join_lines(ga::watch::render_once_lines({c}));
+  CHECK(once.find("ka 3/1") != std::string::npos);
+  for (const int cols : {118, 130, 160, 220}) {
+    const auto lines = render({c}, cols, 60);
+    CHECK(line_widths_ok(lines, cols));
+    const std::string all = join_lines(lines);
+    CHECK(all.find("DETAIL") != std::string::npos);
+    CHECK(all.find("ka 3/1") != std::string::npos);
+    CHECK(all.find("ka 2/0") != std::string::npos);
+  }
+}
+
 TEST_CASE("watch render: once shows floss only when TCP is enabled") {
   Conn c = make_client("cli-game");
   c.snap.slots[0].tcp_max = 96;

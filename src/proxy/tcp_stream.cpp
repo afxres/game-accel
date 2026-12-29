@@ -14,6 +14,7 @@
 #include <limits>
 #include <utility>
 
+#include "net/tcp_keepalive.h"
 #include "proxy/socks5.h"
 
 namespace ga::proxy {
@@ -657,6 +658,13 @@ void TcpStreamManager::adopt_local(int fd, std::span<const std::uint8_t> target,
     ::close(fd);
     return;
   }
+  // 本地应用↔客户端这一段是真实 TCP: 对端静默消失 (无 FIN/RST) 时只能靠
+  // 内核 keepalive 发现, 超时后 recv 报错走 fd_errors + RST 回收.
+  if (net::enable_tcp_keepalive(fd)) {
+    ++stats_.keepalive_ok;
+  } else {
+    ++stats_.keepalive_fail;
+  }
   std::uint32_t id = 0;
   for (;;) {
     id = next_id_++;
@@ -786,6 +794,12 @@ bool TcpStreamManager::handle_open(const tcp::Frame& f, std::int64_t now_ns) {
   }
   const int one = 1;
   ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+  // 服务端↔出口目标这一段同样是真实 TCP, 与本地段同一套 keepalive 参数.
+  if (net::enable_tcp_keepalive(fd)) {
+    ++stats_.keepalive_ok;
+  } else {
+    ++stats_.keepalive_fail;
+  }
   const socklen_t dst_len = dst.ss_family == AF_INET6
                                 ? static_cast<socklen_t>(sizeof(sockaddr_in6))
                                 : static_cast<socklen_t>(sizeof(sockaddr_in));

@@ -1,8 +1,14 @@
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "doctest.h"
 #include "net/cable.h"
+#include "proxy/tcp_stream.h"
 #include "support/handshake.h"
 #include "tunnel/monitor_slot.h"
 #include "wire/block_link.h"
@@ -197,6 +203,50 @@ TEST_SUITE("monitor_slot") {
                                  rx.stats().config_clamped;
     CHECK(expect >= 1);
     CHECK(s.fec_config_clamped == expect);
+  }
+
+  TEST_CASE("make_monitor_slot maps TCP keepalive enable counters") {
+    auto cable = ga::net::make_cable(ga::net::CableKind::kUdp);
+    REQUIRE(cable != nullptr);
+    auto sender = [](std::span<const std::uint8_t>) { return true; };
+    ga::proxy::TcpStreamManager mgr(ga::proxy::TcpStreamManager::Config{},
+                                    sender);
+    const std::vector<std::uint8_t> target = {1, 127, 0, 0, 1, 0, 80};
+
+    // 非 TCP fd 上 keepalive 开启失败, 映射到 tcp_ka_fail.
+    int unix_sv[2] = {-1, -1};
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, unix_sv) == 0);
+    mgr.on_local_connect(unix_sv[0], target, 0);
+
+    // 真实 TCP fd 上开启成功, 映射到 tcp_ka_ok.
+    const int lfd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    REQUIRE(lfd >= 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    REQUIRE(::bind(lfd, reinterpret_cast<const sockaddr*>(&addr),
+                   sizeof(addr)) == 0);
+    REQUIRE(::listen(lfd, 4) == 0);
+    socklen_t len = sizeof(addr);
+    REQUIRE(::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    const int app = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    REQUIRE(app >= 0);
+    REQUIRE(::connect(app, reinterpret_cast<const sockaddr*>(&addr),
+                      sizeof(addr)) == 0);
+    const int local = ::accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);
+    REQUIRE(local >= 0);
+    mgr.on_local_connect(local, target, 0);
+    ::close(lfd);
+    ::close(app);
+    ::close(unix_sv[1]);
+
+    ProtoRates proto;
+    const ga::monitor::SlotSnapshot s = make_monitor_slot(
+        *cable, LinkMetrics{}, &mgr, true, 64, nullptr, nullptr, nullptr, proto,
+        12345);
+    CHECK(s.tcp_ka_ok == 1);
+    CHECK(s.tcp_ka_fail == 1);
   }
 
   TEST_CASE("make_monitor_slot maps floss scale and long RTT sigma") {

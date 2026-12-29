@@ -633,6 +633,14 @@ fd, 表满准入前也会先清扫; 仍没有候选就拒绝新流. OPEN 失败�
 (重复 OPEN 重发错误); 已结束的流收到迟到的 DATA/FIN 回 RST, 避免对端重传到空闲超时.
 由于这是 TCP, 淘汰或回收的结果是应用看到连接断开 — 不像 UDP 流删掉后下个包会重建.
 
+**真实 TCP 连接的 keepalive**: 本地应用↔客户端, 服务端↔出口目标以及本地 SOCKS5 控制连接在
+accept/connect 后开启内核 `SO_KEEPALIVE` (空闲 60s, 间隔 10s, 3 次探测, 约 90s 判定死亡).
+它只覆盖本机与对端之间的这一跳, 不穿过隧道; 隧道判活仍是记录层 PING/PONG 加
+`--idle-ms`/`--business-idle-ms`, 两者解决不同段的静默死亡. 真实连接被内核判定死亡后,
+socket 读错误走既有的 `fd_errors` + RST 回收路径, SOCKS5 控制连接则按 EOF/读错误释放
+`kMaxConns` 名额. 开启结果计入 `keepalive_ok`/`keepalive_fail` 并随 `[tcp]` / `[socks5]`
+日志与 monitor 快照的 `ka` 字段暴露给 `ga watch` (失败非零即说明没有真正生效).
+
 **跟 UDP 共享资源但不互相挤占**: 流帧不经 FEC/块层, 但和 UDP 共用同一条线缆与会话.
 速率估计与发送预算收在 `wire/link_budget.*` 的 `LinkBudget`: 一条路径只有一份探测速率,
 客户端是进程级单例, 服务端每个 worker 一份, 按对端 IP 在重连时保留估计 (换对端或空闲

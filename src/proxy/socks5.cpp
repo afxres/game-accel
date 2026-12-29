@@ -10,6 +10,8 @@
 #include <cerrno>
 #include <cstring>
 
+#include "net/tcp_keepalive.h"
+
 namespace ga::proxy {
 namespace {
 
@@ -477,6 +479,13 @@ int Socks5Server::poll(std::int64_t now_ns) {
       ::close(fd);
       ++rejected_;
       continue;
+    }
+    // 控制连接也是本地真实 TCP: 对端静默消失时靠内核 keepalive 让 recv
+    // 报错, 否则这条关联会一直占着 kMaxConns 名额.
+    if (net::enable_tcp_keepalive(fd)) {
+      ++keepalive_ok_;
+    } else {
+      ++keepalive_fail_;
     }
     Conn c;
     c.fd = fd;

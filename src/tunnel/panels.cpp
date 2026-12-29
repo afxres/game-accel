@@ -283,7 +283,7 @@ void print_tcp_panel(const char* who,
       "timeout %llu  connfail %llu  full %llu  idle %llu  retx %llu/%llu  "
       "ack %llu  rst %llu/%llu  unk %llu  bad %llu  txsfail %llu  fderr %llu  "
       "thr %llu  rate %s  bo %llu  g %s  win %zu  fast %llu  "
-      "wlim %llu\n",
+      "wlim %llu  ka %llu/%llu\n",
       who, active, max_streams,
       static_cast<unsigned long long>(s.tx_data_bytes),
       static_cast<unsigned long long>(s.rx_data_bytes),
@@ -305,7 +305,9 @@ void print_tcp_panel(const char* who,
       static_cast<unsigned long long>(s.throttle_waits), rate_buf,
       static_cast<unsigned long long>(backoffs), global_buf, window_bytes,
       static_cast<unsigned long long>(s.fast_retx),
-      static_cast<unsigned long long>(s.window_limited));
+      static_cast<unsigned long long>(s.window_limited),
+      static_cast<unsigned long long>(s.keepalive_ok),
+      static_cast<unsigned long long>(s.keepalive_fail));
   std::fflush(stdout);
 }
 

@@ -181,6 +181,9 @@ class Socks5Server {
   int associations() const { return assoc_; }  // 当前活着的关联
   std::uint64_t accepted() const { return accepted_; }
   std::uint64_t rejected() const { return rejected_; }
+  // 控制连接是真实 TCP: 内核 keepalive 开启成功/失败次数.
+  std::uint64_t keepalive_ok() const { return keepalive_ok_; }
+  std::uint64_t keepalive_fail() const { return keepalive_fail_; }
 
  private:
   struct Conn {
@@ -201,6 +204,8 @@ class Socks5Server {
   int assoc_ = 0;
   std::uint64_t accepted_ = 0;
   std::uint64_t rejected_ = 0;
+  std::uint64_t keepalive_ok_ = 0;
+  std::uint64_t keepalive_fail_ = 0;
 };
 
 }  // namespace ga::proxy

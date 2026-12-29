@@ -115,6 +115,8 @@ TEST_CASE("socks5: UDP ASSOCIATE 成功, BND 是 relay 端点") {
   const int c = connect_loopback(srv.port());
   REQUIRE(c >= 0);
   REQUIRE(greet(&srv, c));
+  CHECK(srv.keepalive_ok() == 1);
+  CHECK(srv.keepalive_fail() == 0);
 
   // ATYP=IPv4 + 0.0.0.0:0: RFC 允许客户端在这里全填 0, 真实来源由 BND 决定.
   const std::uint8_t req[10] = {ga::proxy::kSocksVersion,

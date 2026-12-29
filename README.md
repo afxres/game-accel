@@ -187,7 +187,7 @@ fakeTCP 的 CABLE 行不打印 `trunc`; `retx`/`retxB`/`dup` 仅非零时出现.
 | `noflow` | 无流 | `outer` | 外层头解不开 |
 | `pad` | 控制帧填充字节 | | |
 | `expired` | 空闲超时回收的流 | `accepted` | 静态 TCP 映射 accept 到的本地连接数 |
-| `acceptfail` | accept 真错误次数 | | |
+| `acceptfail` | accept 真错误次数 | `ka` | SOCKS5 控制连接内核 keepalive 开启成功/失败次数 |
 
 `bad` / `trunc` 在入口行也出现, `dlv` 在块层行出现但口径不同 (`[CABLE]` 是交付帧数, `[FEC]` 是交付块数/已结算块数). `[tcp-forward]` 只报
 监听入口 (`maps` / `accepted` / `acceptfail`), 每条连接的 open/fail/full/idle 与流量都记在同一条
@@ -222,11 +222,14 @@ fakeTCP 的 CABLE 行不打印 `trunc`; `retx`/`retxB`/`dup` 仅非零时出现.
 | `rate` | 当前生效的 TCP 速率预算 (自动 Kbps/Mbps, 含共享分配, 丢包折扣与 `--tcp-rate-kbps` 硬上限) | `bo` | 探测环乘性退让次数 |
 | `g` | 全局探测速率 (自动 Kbps/Mbps, 与 `[link]` 的 `rate` 同源) | `win` | 当前有积压流的每流发送窗口 (字节) |
 | `fast` | 快速重传次数 | `wlim` | 窗口满/排队导致的限流次数 |
+| `ka` | 真实 TCP 连接的 keepalive 开启成功/失败次数 | | |
 
 `idle` 只算"连续没有业务数据"的流: 显式关闭, ACK, 控制帧不刷新计时; 超过
 `--tcp-idle-ms` 后发 RST 并释放两端 fd. 超时流由定时扫描回收 (表满准入前也会先清扫一遍);
 仍没有可回收的流就拒绝新 CONNECT (SOCKS 失败码 0x01), 不静默挤掉已有连接. 流帧直接走记录层帧
 (`kRecordStream`), 不进入 FEC 块层; 客户端请求 TCP 而服务端未开 `--tcp` 时握手显式拒绝 (反过来服务端开着 `--tcp` 而客户端未请求时按无 TCP 会话走).
+真实 TCP 连接与本地 SOCKS5 控制连接默认开启内核 keepalive (60s 空闲 / 10s 间隔 / 3 次探测),
+开启成功/失败次数见 `ka` 字段.
 
 ### 离线工具与自检 `stats-sim` / `fec-sim` / `selftest`
 
@@ -319,7 +322,8 @@ ga watch --chart-window 300                             # 图表时间窗 10..60
   切换口径; TCP 预算折扣对应的 `floss` 在 `[link]` 日志与 `--once` 的 `link` 行里看.
   `DETAIL` 的 `CARRIER` 列显示探测抖动 `jit` (短名,
   与 `[link]` 同源; 至少两个连续合格 RTT 样本才显示, 未知时显示 `-`), `LINK` 列显示
-  `crit_tx`/`tcp_wire`/`udp_demand` 实际出线与需求, `FEC` 列显示 `clamp`. `ga watch --once`
+  `crit_tx`/`tcp_wire`/`udp_demand` 实际出线与需求, `FEC` 列显示 `clamp`; `TCP` / `ENTRY` 列
+  在 keepalive 计数非零时显示 `ka ok/fail` (失败标黄). `ga watch --once`
   是实时快照: `rtt` 用瞬时值, `mdev` 用 16 样本
   `rtt_mdev_ms`; `--once --recent-average` 改打 `--log-ms` 窗口平均值 (`rtt` 窗口平均,
   `mdev` 窗口标准差, UP/DOWN 窗口平均, 与 journalctl 周期日志同口径); 表格的 `HBLOSS` 列固定为

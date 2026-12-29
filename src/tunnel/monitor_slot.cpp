@@ -76,6 +76,8 @@ ga::monitor::SlotSnapshot make_monitor_slot(
     s.tcp_thr = ts.throttle_waits;
     s.tcp_fast = ts.fast_retx;
     s.tcp_wlim = ts.window_limited;
+    s.tcp_ka_ok = ts.keepalive_ok;
+    s.tcp_ka_fail = ts.keepalive_fail;
   }
 
   if (link_budget != nullptr && link_budget->configured()) {

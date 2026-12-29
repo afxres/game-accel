@@ -82,6 +82,10 @@ class TcpStreamManager {
     std::uint64_t throttle_waits = 0;
     std::uint64_t fast_retx = 0;
     std::uint64_t window_limited = 0;
+    // 真实 TCP 连接上内核 keepalive 开启成功/失败次数 (本地 accept fd 与出口
+    // connect fd 都算). 失败通常是非 TCP fd 或平台拒绝; 正常 Linux 上 fail=0.
+    std::uint64_t keepalive_ok = 0;
+    std::uint64_t keepalive_fail = 0;
   };
 
   using FrameSender = std::function<bool(std::span<const std::uint8_t>)>;

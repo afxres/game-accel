@@ -13,7 +13,7 @@
 namespace ga::monitor {
 
 constexpr std::uint32_t kMagic = 0x47415731u;  // "GAW1"
-constexpr std::uint32_t kProtoVersion = 13;
+constexpr std::uint32_t kProtoVersion = 14;
 constexpr std::size_t kMaxWorkers = 64;
 constexpr std::size_t kBuildMax = 32;
 
@@ -84,6 +84,8 @@ struct SlotSnapshot {
   std::uint64_t relay_expired = 0;
   std::uint64_t relay_maps = 0;
   std::uint64_t socks_assoc = 0;
+  std::uint64_t socks_ka_ok = 0;
+  std::uint64_t socks_ka_fail = 0;
   std::uint64_t relay_unknown = 0;
   std::uint64_t rx_outer_bad = 0;
   std::uint64_t tx_outer_pad = 0;
@@ -118,6 +120,9 @@ struct SlotSnapshot {
   std::uint64_t tcp_thr = 0;
   std::uint64_t tcp_fast = 0;
   std::uint64_t tcp_wlim = 0;
+  // 真实 TCP 连接的内核 keepalive 开启成功/失败次数.
+  std::uint64_t tcp_ka_ok = 0;
+  std::uint64_t tcp_ka_fail = 0;
 
   // Shared LinkBudget snapshot.
   double link_rate_bps = 0.0;

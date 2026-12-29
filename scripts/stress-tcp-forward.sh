@@ -559,7 +559,8 @@ pat = re.compile(r"\[tcp\] streams (\d+)/(\d+)\s+tx (\d+)\s+rx (\d+)\s+"
                  r"full (\d+)\s+idle (\d+)\s+retx (\d+)/(\d+)\s+ack (\d+)\s+"
                  r"rst (\d+)/(\d+)\s+unk (\d+)\s+bad (\d+)\s+txsfail (\d+)\s+"
                  r"fderr (\d+)\s+thr (\d+)\s+rate ([0-9.]+[KkMm]bps)\s+bo (\d+)\s+"
-                 r"g ([0-9.]+[KkMm]bps)\s+win (\d+)\s+fast (\d+)\s+wlim (\d+)")
+                 r"g ([0-9.]+[KkMm]bps)\s+win (\d+)\s+fast (\d+)\s+wlim (\d+)\s+"
+                 r"ka (\d+)/(\d+)")
 fwd_pat = re.compile(
     r"\[tcp-forward\] maps (\d+)\s+accepted (\d+)\s+acceptfail (\d+)")
 
@@ -591,6 +592,8 @@ def read_panel(path):
     p["win"] = int(next(groups))
     p["fast"] = int(next(groups))
     p["wlim"] = int(next(groups))
+    p["ka_ok"] = int(next(groups))
+    p["ka_fail"] = int(next(groups))
     return p, lines[-1].strip()
 
 
@@ -622,6 +625,8 @@ for who, path in (("client", cli_log), ("server", srv_log)):
         errs.append("%s bad=%d" % (who, p["bad"]))
     if p["txsfail"] != 0:
         errs.append("%s txsfail=%d" % (who, p["txsfail"]))
+    if p["ka_ok"] == 0 or p["ka_fail"] != 0:
+        errs.append("%s ka_ok=%d ka_fail=%d" % (who, p["ka_ok"], p["ka_fail"]))
     if p["rate"] < 64.0:
         errs.append("%s rate=%.0fkbps below floor" % (who, p["rate"]))
     if exp_open >= 0 and p["open"] != exp_open:

@@ -76,7 +76,7 @@ if [ $? -ne 0 ]; then
   fail=1
 fi
 for pat in "GA WATCH once" "HBLOSS" "server" "client" "link rate" "jit" \
-  "mdev" "floss" "relay flows" "tcp open" "active 0/96" \
+  "mdev" "floss" "relay flows" "tcp open" "ka 0/0" "active 0/96" \
   "tcp_bud 1.02 Mbps" "crit_tx" "tcp_wire" "udp_demand"; do
   case "$OUT" in
     *"$pat"*) ;;
@@ -87,7 +87,7 @@ for pat in "GA WATCH once" "HBLOSS" "server" "client" "link rate" "jit" \
   esac
 done
 for log in "$TMP/srv.log" "$TMP/cli.log"; do
-  if ! grep -Eq '\[tcp\] streams .* rate 1\.02Mbps' "$log"; then
+  if ! grep -Eq '\[tcp\] streams .* rate 1\.02Mbps.* ka 0/0$' "$log"; then
     echo "regress-watch: $(basename "$log") missing capped [tcp] rate" >&2
     fail=1
   fi

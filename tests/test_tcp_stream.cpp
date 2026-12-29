@@ -1,5 +1,6 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "doctest.h"
+#include "net/tcp_keepalive.h"
 #include "proxy/socks5.h"
 #include "proxy/tcp_stream.h"
 #include "support/net.h"
@@ -720,6 +722,8 @@ TEST_CASE("TcpStreamManager: 服务端模式 OPEN 后数据双向中继与半关
   REQUIRE(tfd >= 0);
   mgr.poll(20 * kMs);
   CHECK(mgr.stats().open_ok == 1);
+  CHECK(mgr.stats().keepalive_ok == 1);
+  CHECK(mgr.stats().keepalive_fail == 0);
   bool saw_open_ok = false;
   for (const auto& raw : sent) {
     ga::proxy::tcp::Frame f;
@@ -1680,4 +1684,59 @@ TEST_CASE("TcpStreamManager: 延迟 ACK 批量阈值、死线与非法的 FIN") 
   CHECK(mgr.stats().bad_frames == 1);
   CHECK(mgr.active_streams() == 1);
   ::close(sv[1]);
+}
+
+TEST_CASE("TcpStreamManager: 真实 TCP 连接启用内核 keepalive") {
+  // 非 TCP fd 上调用安全失败, 不影响单测常用的 AF_UNIX socketpair.
+  int unix_sv[2] = {-1, -1};
+  REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, unix_sv) == 0);
+  CHECK_FALSE(ga::net::enable_tcp_keepalive(unix_sv[0]));
+  CHECK_FALSE(ga::net::enable_tcp_keepalive(-1));
+  ::close(unix_sv[0]);
+  ::close(unix_sv[1]);
+
+  // 本地应用↔客户端这一段: adopt_local 接管后 fd 上应能读到 keepalive 参数.
+  std::uint16_t port = 0;
+  const int lfd = make_tcp_listener(&port);
+  REQUIRE(lfd >= 0);
+  const int app = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  REQUIRE(app >= 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = htons(port);
+  REQUIRE(::connect(app, reinterpret_cast<const sockaddr*>(&addr),
+                    sizeof(addr)) == 0);
+  const int local = ::accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);
+  REQUIRE(local >= 0);
+  ::close(lfd);
+  const int probe = ::dup(local);  // dup 共享同一 socket, 用来回读选项.
+  REQUIRE(probe >= 0);
+
+  auto sender = [](std::span<const std::uint8_t>) { return true; };
+  TcpStreamManager mgr(TcpStreamManager::Config{}, sender);
+  mgr.link_up(0);
+  mgr.on_local_connect(local, socks_target(), 0);
+  CHECK(mgr.stats().keepalive_ok == 1);
+  CHECK(mgr.stats().keepalive_fail == 0);
+
+  int on = 0;
+  socklen_t len = sizeof(on);
+  REQUIRE(::getsockopt(probe, SOL_SOCKET, SO_KEEPALIVE, &on, &len) == 0);
+  CHECK(on != 0);
+  int idle = 0;
+  len = sizeof(idle);
+  REQUIRE(::getsockopt(probe, IPPROTO_TCP, TCP_KEEPIDLE, &idle, &len) == 0);
+  CHECK(idle == ga::net::kTcpKeepaliveIdleSec);
+  int interval = 0;
+  len = sizeof(interval);
+  REQUIRE(::getsockopt(probe, IPPROTO_TCP, TCP_KEEPINTVL, &interval, &len) ==
+          0);
+  CHECK(interval == ga::net::kTcpKeepaliveIntervalSec);
+  int count = 0;
+  len = sizeof(count);
+  REQUIRE(::getsockopt(probe, IPPROTO_TCP, TCP_KEEPCNT, &count, &len) == 0);
+  CHECK(count == ga::net::kTcpKeepaliveCount);
+  ::close(probe);
+  ::close(app);
 }

@@ -47,6 +47,10 @@ TEST_CASE("monitor: snapshot encode/decode roundtrip and validation") {
   s.slots[0].tcp_forward_maps = 2;
   s.slots[0].tcp_forward_accepted = 8;
   s.slots[0].tcp_forward_acceptfail = 1;
+  s.slots[0].socks_ka_ok = 13;
+  s.slots[0].socks_ka_fail = 1;
+  s.slots[0].tcp_ka_ok = 21;
+  s.slots[0].tcp_ka_fail = 2;
   s.slots[0].fec_blocks = 11;
   s.slots[0].fec_shards = 77;
   s.slots[0].fec_fb = 12;
@@ -120,6 +124,10 @@ TEST_CASE("monitor: snapshot encode/decode roundtrip and validation") {
   CHECK(out.slots[0].tcp_forward_maps == 2);
   CHECK(out.slots[0].tcp_forward_accepted == 8);
   CHECK(out.slots[0].tcp_forward_acceptfail == 1);
+  CHECK(out.slots[0].socks_ka_ok == 13);
+  CHECK(out.slots[0].socks_ka_fail == 1);
+  CHECK(out.slots[0].tcp_ka_ok == 21);
+  CHECK(out.slots[0].tcp_ka_fail == 2);
   CHECK(out.slots[0].fec_blocks == 11);
   CHECK(out.slots[0].fec_shards == 77);
   CHECK(out.slots[0].fec_fb == 12);

@@ -173,12 +173,12 @@ std::vector<std::string> render_once_lines(const std::vector<Conn>& conns,
       if (s.active == 0) {
         continue;
       }
-      char l1[320];
+      char l1[384];
       std::snprintf(
           l1, sizeof(l1),
           "  relay flows %u/%u up %llu down %llu bad %llu trunc %llu "
           "exp %llu | tcp open %llu fail %llu timeout %llu full %llu idle "
-          "%llu retx %llu/%llu wlim %llu thr %llu",
+          "%llu retx %llu/%llu wlim %llu thr %llu ka %llu/%llu",
           s.relay_flows, s.relay_max,
           static_cast<unsigned long long>(s.relay_up),
           static_cast<unsigned long long>(s.relay_down),
@@ -193,7 +193,9 @@ std::vector<std::string> render_once_lines(const std::vector<Conn>& conns,
           static_cast<unsigned long long>(s.tcp_retx_frames),
           static_cast<unsigned long long>(s.tcp_retx_bytes),
           static_cast<unsigned long long>(s.tcp_wlim),
-          static_cast<unsigned long long>(s.tcp_thr));
+          static_cast<unsigned long long>(s.tcp_thr),
+          static_cast<unsigned long long>(s.tcp_ka_ok),
+          static_cast<unsigned long long>(s.tcp_ka_fail));
       lines.push_back(l1);
       const auto& hdr = c.snap.header;
       const bool is_client =
