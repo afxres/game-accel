@@ -14,8 +14,13 @@ using detail::div_ceil;
 BlockSender::BlockSender(crypto::Session* session, BlockConfig cfg,
                          BlockIdSpace* shared)
     : session_(session),
-      cfg_(sanitize_block_config(cfg)),
+      cfg_(cfg),
       ids_(shared != nullptr ? shared : &own_ids_) {
+  bool adjusted = false;
+  cfg_ = sanitize_block_config(cfg, &adjusted);
+  if (adjusted) {
+    stats_.config_clamped += 1;
+  }
   // 片必须装进一个 datagram. 夹住而不是拒绝: 拒绝会让"参数错"表现为一条
   // 发不出去的数据, 而夹住只是少一点片长 — 但计数必须留下, 否则这个
   // 配置错误会一直隐形 (仿真台上永远看不见, 真线上一发就碎).

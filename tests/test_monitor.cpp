@@ -72,6 +72,7 @@ TEST_CASE("monitor: snapshot encode/decode roundtrip and validation") {
   s.slots[0].fec_rx_auth_fail = 1;
   s.slots[0].fec_drop_critical = 2;
   s.slots[0].fec_pace_bo = 1;
+  s.slots[0].fec_config_clamped = 3;
   s.slots[0].relay_pace_drop_stream = 3;
   s.slots[0].relay_pace_drop_critical = 4;
   s.slots[0].relay_flows = 3;
@@ -146,6 +147,7 @@ TEST_CASE("monitor: snapshot encode/decode roundtrip and validation") {
   CHECK(out.slots[0].fec_rx_auth_fail == 1);
   CHECK(out.slots[0].fec_drop_critical == 2);
   CHECK(out.slots[0].fec_pace_bo == 1);
+  CHECK(out.slots[0].fec_config_clamped == 3);
   CHECK(out.slots[0].relay_pace_drop_stream == 3);
   CHECK(out.slots[0].relay_pace_drop_critical == 4);
   CHECK(out.slots[0].relay_flows == 3);

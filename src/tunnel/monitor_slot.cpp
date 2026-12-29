@@ -152,6 +152,7 @@ ga::monitor::SlotSnapshot make_monitor_slot(
                     : 0.0;
     s.fec_drop_critical = ps.dropped_critical;
     s.fec_pace_bo = ps.backed_off;
+    s.fec_config_clamped = st.config_clamped + cr.config_clamped;
     if (rx != nullptr) {
       const auto& rs = rx->stats();
       s.fec_peer_m_stream = rs.peer_m_stream;
@@ -159,6 +160,7 @@ ga::monitor::SlotSnapshot make_monitor_slot(
       s.fec_rx_blocks_ok = rs.rx_blocks_ok;
       s.fec_rx_blocks_lost = rs.rx_blocks_lost;
       s.fec_rx_auth_fail = rs.rx_auth_fail;
+      s.fec_config_clamped += rs.config_clamped;
     }
   }
   return s;

@@ -13,7 +13,7 @@
 namespace ga::monitor {
 
 constexpr std::uint32_t kMagic = 0x47415731u;  // "GAW1"
-constexpr std::uint32_t kProtoVersion = 11;
+constexpr std::uint32_t kProtoVersion = 12;
 constexpr std::size_t kMaxWorkers = 64;
 constexpr std::size_t kBuildMax = 32;
 
@@ -193,6 +193,7 @@ struct SlotSnapshot {
   std::uint64_t fec_rx_auth_fail = 0;
   std::uint64_t fec_drop_critical = 0;
   std::uint64_t fec_pace_bo = 0;
+  std::uint64_t fec_config_clamped = 0;  // 块层构造时被夹过的配置实例数
 };
 
 struct Snapshot {

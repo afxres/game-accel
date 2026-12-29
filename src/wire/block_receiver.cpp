@@ -11,7 +11,15 @@
 namespace ga::wire {
 
 BlockReceiver::BlockReceiver(crypto::Session* session, BlockConfig cfg)
-    : session_(session), cfg_(sanitize_block_config(cfg)) {
+    : session_(session), cfg_(cfg) {
+  bool adjusted = false;
+  cfg_ = sanitize_block_config(cfg, &adjusted);
+  if (adjusted) {
+    stats_.config_clamped += 1;
+  }
+  if (cfg.shard_max > kMaxShardBody) {
+    stats_.shard_max_clamped += 1;
+  }
   slots_.resize(kSlots);
   ptr_.resize(fec::kMaxDataShards);
   for (Slot& s : slots_) {

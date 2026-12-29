@@ -3,7 +3,9 @@
 
 #include "doctest.h"
 #include "net/cable.h"
+#include "support/handshake.h"
 #include "tunnel/monitor_slot.h"
+#include "wire/block_link.h"
 #include "wire/link_budget.h"
 #include "wire/send_pacer.h"
 
@@ -173,6 +175,28 @@ TEST_SUITE("monitor_slot") {
     CHECK(s.critical_recent_bps > 0.0);
     CHECK(s.tcp_recent_bps > 0.0);
     CHECK(s.stream_demand_bps > 0.0);
+  }
+
+  TEST_CASE("make_monitor_slot maps block config clamp count") {
+    auto cable = ga::net::make_cable(ga::net::CableKind::kUdp);
+    REQUIRE(cable != nullptr);
+    ga::test::SessionPair pair;
+    REQUIRE(pair.ready);
+    ga::wire::BlockConfig cfg;
+    cfg.k = 6;
+    cfg.m = 0;
+    cfg.shard_min = 0;  // 触发配置夹取
+    ga::wire::LayeredSender tx(pair.tx.get(), cfg);
+    ga::wire::BlockReceiver rx(pair.rx.get(), cfg);
+    ProtoRates proto;
+    const ga::monitor::SlotSnapshot s = make_monitor_slot(
+        *cable, LinkMetrics{}, nullptr, false, 64, nullptr, &tx, &rx, proto,
+        1'000'000);
+    const std::uint64_t expect = tx.stream().stats().config_clamped +
+                                 tx.critical().stats().config_clamped +
+                                 rx.stats().config_clamped;
+    CHECK(expect >= 1);
+    CHECK(s.fec_config_clamped == expect);
   }
 
   TEST_CASE("make_monitor_slot maps floss scale and long RTT sigma") {

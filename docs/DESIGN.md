@@ -245,6 +245,9 @@ shard_max, interleave, fb_ms, target_ppm, crit_gap_ms), RESP 回显**实际生�
   保证 `k * shard_max >= tag + 1` (避免块容量下溢), interleave 夹到 `1..8`,
   `parity_gap_ns` 负数归零. 接收侧同时拒绝 `h.k > cfg.k` 或 `h.m > cfg.max_m`
   的片头, 不再只看硬上限而放过超出本会话协商几何的片 (记为 `rx_shards_malformed`).
+  发送侧与接收侧每个 BlockSender/BlockReceiver 构造时被夹过配置就累加 `config_clamped`,
+  在 `[FEC]` 日志与 `ga watch` DETAIL 里显示为 `clamp` (非零黄); `shard_max_clamped`
+  保留为其中"片长超线缆上限"的细分计数.
 
 **代价**: 服务端不能单方面给入口流量加保护, 必须等客户端升级; 版本不一致时直接
 握手失败 (例如 ga/6 与 ga/7 不互通). 这是刻意的取舍: 静默降级比不通更难查.

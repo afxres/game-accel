@@ -83,12 +83,14 @@ void print_block_panel(const char* who, double elapsed_s,
       static_cast<double>(tx->critical().config().parity_gap_ns) / 1e6);
   // mchg 是两类的改档次数; rxm 是最近成功解码的下行块声明的校验片数.
   const auto& ps = tx->pace_stats();
+  const std::uint64_t cfg_clamped =
+      st.config_clamped + cr.config_clamped + rs.config_clamped;
   char pace_buf[24];
   ga::fmt::bitrate(ps.rate_bps / 1e6, pace_buf, sizeof(pace_buf));
   std::printf(
       "%s blk %llu / %llu shard  fb %llu (mchg %llu+%llu)  rxm %u/%u  "
       "rxblk %llu (lost %llu)  auth %llu  simdrop %llu/%llu (%.1f%%)  "
-      "pace %s q %llu drop %llu/%llu bko %llu",
+      "pace %s q %llu drop %llu/%llu bko %llu  clamp %llu",
       head2, static_cast<unsigned long long>(st.blocks + cr.blocks),
       static_cast<unsigned long long>(st.shards + cr.shards),
       static_cast<unsigned long long>(obs.feedback_received),
@@ -107,7 +109,8 @@ void print_block_panel(const char* who, double elapsed_s,
       pace_buf, static_cast<unsigned long long>(ps.queued_bytes),
       static_cast<unsigned long long>(ps.dropped_stream),
       static_cast<unsigned long long>(ps.dropped_critical),
-      static_cast<unsigned long long>(ps.backed_off));
+      static_cast<unsigned long long>(ps.backed_off),
+      static_cast<unsigned long long>(cfg_clamped));
   if (obs.feedback_skipped > 0) {
     std::printf("  fbskip %llu",
                 static_cast<unsigned long long>(obs.feedback_skipped));

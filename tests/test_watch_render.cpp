@@ -1210,6 +1210,7 @@ TEST_CASE("watch render: detail keeps 6 lines at 120x30 and covers log fields") 
   s.fec_rx_blocks_lost = 1;
   s.fec_rx_auth_fail = 1;
   s.fec_drop_critical = 2;
+  s.fec_config_clamped = 2;
   s.blk_queued = 128;
   s.blk_dropped = 1;
   s.fec_pace_bo = 1;
@@ -1247,8 +1248,8 @@ TEST_CASE("watch render: detail keeps 6 lines at 120x30 and covers log fields") 
         "acceptfail 1", "started 1", "promoted 2", "fallback 3", "loss 0.50%",
         "amp 1.25x", "red 1/6", "crit 0/3", "dlv 9/10", "blkmiss 1.50%",
         "critdlv 5/5", "hold 4.00ms", "gap 0.40ms", "shard 70", "fb 20",
-        "mchg 1+2", "rxm 1/0", "rxblk 9", "lost 1", "auth 1", "q 128",
-        "drop 1/2", "bko 1", "udp_cap 14.0M", "udp_tx 1.50M",
+        "mchg 1+2", "rxm 1/0", "rxblk 9", "lost 1", "auth 1", "clamp 2",
+        "q 128", "drop 1/2", "bko 1", "udp_cap 14.0M", "udp_tx 1.50M",
         "crit_tx 750K", "tcp_wire 3.25M", "udp_demand 2.50M", "floss 0.0%",
         "paused 10ms", "cong 20ms"}) {
     CHECK(all.find(needle) != std::string::npos);

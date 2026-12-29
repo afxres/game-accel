@@ -183,9 +183,11 @@ TEST_SUITE("block_link") {
     CHECK(a.config().k == 1);
     CHECK(a.config().max_m == 3);
     CHECK(a.config().m == 3);
+    CHECK(a.stats().config_clamped == 1);
     ga::wire::BlockReceiver ra(f.rx.get(), zero);
     CHECK(ra.config().k == 1);
     CHECK(ra.config().max_m == 3);
+    CHECK(ra.stats().config_clamped == 1);
 
     BlockConfig big = base_cfg();
     big.k = 20;
@@ -212,6 +214,13 @@ TEST_SUITE("block_link") {
     CHECK(c.config().shard_max >= ga::crypto::kTagLen + 1);
     CHECK(c.config().interleave == 1);
     CHECK(c.config().parity_gap_ns == 0);
+    CHECK(c.stats().config_clamped == 1);
+
+    BlockConfig valid = base_cfg();
+    BlockSender clean_snd(f.tx.get(), valid);
+    ga::wire::BlockReceiver clean_rcv(f.rx.get(), valid);
+    CHECK(clean_snd.stats().config_clamped == 0);
+    CHECK(clean_rcv.stats().config_clamped == 0);
 
     BlockConfig huge = base_cfg();
     huge.shard_min = 9999;
@@ -220,9 +229,12 @@ TEST_SUITE("block_link") {
     CHECK(d.config().shard_min == ga::wire::kMaxShardBody);
     CHECK(d.config().shard_max == ga::wire::kMaxShardBody);
     CHECK(d.stats().shard_max_clamped == 1);
+    CHECK(d.stats().config_clamped == 1);
     ga::wire::BlockReceiver rd(f.rx.get(), huge);
     CHECK(rd.config().shard_min == ga::wire::kMaxShardBody);
     CHECK(rd.config().shard_max == ga::wire::kMaxShardBody);
+    CHECK(rd.stats().shard_max_clamped == 1);
+    CHECK(rd.stats().config_clamped == 1);
   }
 
   TEST_CASE("接收侧拒绝超出协商几何的片头") {

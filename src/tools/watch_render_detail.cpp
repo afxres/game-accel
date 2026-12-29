@@ -439,6 +439,8 @@ Column make_fec_tokens(const Styles& st, const monitor::SlotSnapshot& s) {
                          cnt_style(s.fec_rx_blocks_lost)));
   col.push_back(kv_token(st, "auth", std::to_string(s.fec_rx_auth_fail),
                          s.fec_rx_auth_fail > 0 ? st.bad_strong : st.value));
+  col.push_back(kv_token(st, "clamp", std::to_string(s.fec_config_clamped),
+                         cnt_style(s.fec_config_clamped)));
   col.push_back(kv_token(st, "q", std::to_string(s.blk_queued), st.value));
   col.push_back(kv_token(
       st, "drop",

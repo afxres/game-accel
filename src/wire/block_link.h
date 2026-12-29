@@ -274,6 +274,9 @@ struct BlockStats {
   // shard_max 被夹到报文上限的次数 (构造时发生一次). 不为 0 说明有人传了一个
   // 在线缆上装不下的片长 — 夹住比丢包好, 但它必须留下痕迹.
   std::uint64_t shard_max_clamped = 0;
+  // 构造时任意几何/交织参数被 sanitize_block_config 夹过的次数 (每个实例
+  // 最多 1). 这是配置错误的统一留痕入口; shard_max_clamped 是其中一种细分.
+  std::uint64_t config_clamped = 0;
 
   // 入包间隔的 EWMA (纳秒). 它是"攒批到底有没有用"的唯一实测依据, 也是面板上
   // 唯一能解释"配置写 12ms, 实际却是 0"的数字. 0 表示样本还不够 (前 2 个包).

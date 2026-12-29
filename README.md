@@ -137,7 +137,7 @@ fakeTCP 的 CABLE 行不打印 `trunc`; `retx`/`retxB`/`dup` 仅非零时出现.
 | `capchg` | stream m 被速率/队列压力压制的切换次数 (非零时显示) | `ilvchg` | 自适应交织深度切换次数 (非零时显示) |
 | `gap` | 流间隔 | `pace` | 发送整形当前速率估算 (自动 Kbps/Mbps; stream 桶按 UDP/TCP 活跃份额补给: 单边 0.70R 或与活跃 TCP 平分 0.45R) |
 | `q` | 整形队列积压字节 | `drop` | 整形队列丢弃 (stream/critical) |
-| `bko` | 乘性退让次数 (RTT 越线或 RTT 样本过期; 共享预算关闭交付比判据) | | |
+| `bko` | 乘性退让次数 (RTT 越线或 RTT 样本过期; 共享预算关闭交付比判据) | `clamp` | 块层构造时几何/交织配置被夹取 (sanitize) 的实例数 |
 
 `crit m=0/3` 是正常状态: 0 是当前副本数, 3 是会话协商的上限; 干净链路上就该是 0
 (与直通同形), 丢包升上来才逐级加, 是否动过看 `mchg`. `rxm` 是**对端**在本方向实际发的
@@ -319,7 +319,7 @@ ga watch --chart-window 300                             # 图表时间窗 10..60
   切换口径; TCP 预算折扣对应的 `floss` 在 `[link]` 日志与 `--once` 的 `link` 行里看.
   `DETAIL` 的 `CARRIER` 列显示探测抖动 `jit` (短名,
   与 `[link]` 同源; 至少两个连续合格 RTT 样本才显示, 未知时显示 `-`), `LINK` 列显示
-  `crit_tx`/`tcp_wire`/`udp_demand` 实际出线与需求. `ga watch --once`
+  `crit_tx`/`tcp_wire`/`udp_demand` 实际出线与需求, `FEC` 列显示 `clamp`. `ga watch --once`
   是实时快照: `rtt` 用瞬时值, `mdev` 用 16 样本
   `rtt_mdev_ms`; `--once --recent-average` 改打 `--log-ms` 窗口平均值 (`rtt` 窗口平均,
   `mdev` 窗口标准差, UP/DOWN 窗口平均, 与 journalctl 周期日志同口径); 表格的 `HBLOSS` 列固定为
@@ -364,7 +364,8 @@ ga watch --chart-window 300                             # 图表时间窗 10..60
   按内容实际行数展开为完整档, 标题右侧显示 `full counters`, 第一段是 `RELAY` / `TCP` /
   `CARRIER`, 第二段是 `FEC` / `LINK` / `ENTRY`+`REKEY` (客户端本地入口与 rekey 计数独立
   成组, 服务端只有 `REKEY`), 两段之间用横线分隔; 同列多个分组标题各自另起一行. `LINK` 段
-  包含 `crit_tx`/`tcp_wire`/`udp_demand`, 与 `[link]` 日志及 `--once` 同源. 字段缩写沿用本文件"日志字段"一节; DETAIL 里
+  包含 `crit_tx`/`tcp_wire`/`udp_demand`, `FEC` 段包含 `clamp`, 与 `[link]`/`[FEC]` 日志
+  及 `--once` 同源. 字段缩写沿用本文件"日志字段"一节; DETAIL 里
   额外用 `critdlv A/B` 表示 `[FEC]` 的 `crit A/B` (关键类已交付/已定论), `blk x/y` 紧凑档为
   出块/片数, 完整档在 `FEC` 段拆成 `blk` 与 `shard`. 颜色只表达状态: 分组标题青色粗体, 普通
   值中性文本, 只有无标签的 carrier 类型 (`faketcp`/`udp`) 默认亮白粗体, `flows`/`pin`/`active`
