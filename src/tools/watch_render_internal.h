@@ -191,8 +191,9 @@ void panel_top_parts(std::vector<std::string>* out, const Theme& th,
 void panel_rule(std::vector<std::string>* out, const Theme& th,
                 const Glyphs& gl, int cols);
 template <typename Fn>
-void panel_body(std::vector<std::string>* out, const Theme& th,
-                const Glyphs& gl, int cols, Fn&& build) {
+void panel_body_rb(std::vector<std::string>* out, const Theme& th,
+                   const Glyphs& gl, int cols, std::string_view rb_glyph,
+                   Style rb_style, Fn&& build) {
   const Styles st = make_styles(th);
   const int inner = std::max(0, cols - 6);
   UiLine content(inner, th.color);
@@ -204,9 +205,15 @@ void panel_body(std::vector<std::string>* out, const Theme& th,
   row.add(" ", st.value, th.panel);
   row.raw(c, inner);
   row.add(" ", st.value, th.panel);
-  row.add(gl.v, st.border, th.panel);
+  row.add(rb_glyph, rb_style, th.panel);
   row.add(" ", st.value, th.bg);
   out->push_back(row.finish(st.value, th.bg));
+}
+template <typename Fn>
+void panel_body(std::vector<std::string>* out, const Theme& th,
+                const Glyphs& gl, int cols, Fn&& build) {
+  const Styles st = make_styles(th);
+  panel_body_rb(out, th, gl, cols, gl.v, st.border, std::forward<Fn>(build));
 }
 void panel_bottom(std::vector<std::string>* out, const Theme& th,
                   const Glyphs& gl, int cols);
@@ -248,7 +255,12 @@ void build_chart_tiles(std::vector<std::string>* out, const RenderCtx& ctx,
 void build_chart_stack(std::vector<std::string>* out, const RenderCtx& ctx,
                        int total_height, int rows);
 // DETAIL 布局先于图表高度预算: 返回 0 表示当前尺寸下不显示 DETAIL.
-int detail_panel_height(const RenderCtx& ctx, int rem);
+struct DetailLayoutInfo {
+  int height = 0;
+  bool compact = false;
+  bool has_hidden = false;
+};
+DetailLayoutInfo detail_layout_info(const RenderCtx& ctx, int rem);
 void build_detail(std::vector<std::string>* out, const RenderCtx& ctx,
                   int panel_height);
 void build_footer(std::vector<std::string>* out, const RenderCtx& ctx);

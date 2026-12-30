@@ -115,6 +115,94 @@ Conn make_client(const std::string& name) {
   return c;
 }
 
+// 客户端: live 大计数, 120 列紧凑档需要按优先级隐藏少量字段并显示 ...
+Conn make_live_client(const std::string& name) {
+  Conn c = make_client(name);
+  SlotSnapshot& s = c.snap.slots[0];
+  s.cable_kind = 1;
+  s.link_rate_bps = 200e6;
+  s.udp_cap_bps = 140e6;
+  s.tcp_budget_bps = 180e6;
+  s.relay_flows = 3;
+  s.relay_max = 96;
+  s.relay_up = 3717;
+  s.relay_down = 3690;
+  s.relay_expired = 40;
+  s.tcp_active = 7;
+  s.tcp_max = 96;
+  s.tcp_win = 4u * 1024u * 1024u;
+  s.tcp_tx = 15ull * 1024ull * 1024ull;
+  s.tcp_rx = 49ull * 1024ull * 1024ull;
+  s.tcp_open = 2871;
+  s.tcp_ack = 33641;
+  s.tcp_retx_frames = 235;
+  s.tcp_retx_bytes = 200760;
+  s.tcp_wlim = 382;
+  s.tcp_rst_sent = 77;
+  s.tcp_rst_recv = 137;
+  s.tcp_thr = 954;
+  s.tcp_fd_err = 30;
+  s.tcp_fast = 2;
+  s.rx_packets = 1500000;
+  s.rx_frames = 1415890;
+  s.tx_frames = 1518999;
+  s.rtt_ms = 135.0;
+  s.rtt_10s_ms = 135.0;
+  s.rtt_base_ms = 134.0;
+  s.rtt_thr_ms = 159.0;
+  s.rtt_jitter_ms = 0.6;
+  s.rtt_mdev_ms = 1.0;
+  s.rtt_mdev_avg_ms = 1.2;
+  s.rtt_long_sigma_ms = 1.0;
+  s.tx_mbps = 0.04;
+  s.rx_mbps = 0.04;
+  s.tcp_tx_mbps = 0.02;
+  s.tcp_rx_mbps = 0.01;
+  return c;
+}
+
+// 客户端: 超大计数, 120 列紧凑档需要隐藏超过 20% 字段.
+Conn make_huge_client(const std::string& name) {
+  Conn c = make_live_client(name);
+  SlotSnapshot& s = c.snap.slots[0];
+  const std::uint64_t big = 123456789012ULL;
+  s.relay_up = big;
+  s.relay_down = big;
+  s.relay_bad = big;
+  s.relay_trunc = big;
+  s.relay_expired = big;
+  s.relay_unresolved = big;
+  s.relay_sendfail = big;
+  s.relay_bindfail = big;
+  s.tcp_open = big;
+  s.tcp_fail = big;
+  s.tcp_timeout = big;
+  s.tcp_full = big;
+  s.tcp_ack = big;
+  s.tcp_idle = big;
+  s.tcp_connfail = big;
+  s.tcp_retx_frames = big;
+  s.tcp_retx_bytes = big;
+  s.tcp_wlim = big;
+  s.tcp_rst_sent = big;
+  s.tcp_rst_recv = big;
+  s.tcp_thr = big;
+  s.tcp_bad = big;
+  s.tcp_send_fail = big;
+  s.tcp_fd_err = big;
+  s.tcp_fast = big;
+  s.rtt_ms = 999999.0;
+  s.rtt_10s_ms = 999999.0;
+  s.rx_frames = big;
+  s.tx_frames = big;
+  s.tcp_tx = big;
+  s.tcp_rx = big;
+  s.tcp_win = 4000000000u;
+  s.cable_tx_retx = big;
+  s.cable_tx_retx_bytes = big;
+  return c;
+}
+
 // 服务端: 4 worker 池, 0/1/3 活跃, 2 空闲; slot0 大速率用于对齐断言.
 Conn make_server_multi(const std::string& name) {
   Conn c;
@@ -1106,20 +1194,24 @@ TEST_CASE("watch render: size breakpoints degrade deterministically") {
   conns.push_back(make_server_multi("srv-multi"));
   conns.push_back(make_client("cli-game"));
 
-  for (const int cols : {63, 64}) {
-    const int rows = cols == 64 ? 17 : 24;
-    const auto tiny = render(conns, cols, rows);
+  for (const auto& dims : std::vector<std::pair<int, int>>{
+           {63, 24}, {64, 13}, {40, 30}}) {
+    const auto tiny = render(conns, dims.first, dims.second);
     REQUIRE(tiny.size() == 1);
-    CHECK(ga::watch::text_cols(tiny[0]) == cols);
+    CHECK(ga::watch::text_cols(tiny[0]) == dims.first);
     CHECK(tiny[0].find("terminal too small") != std::string::npos);
   }
 
-  const auto min_ok = render(conns, 64, 18);
+  const auto min_ok = render(conns, 64, 14);
   CHECK(join_lines(min_ok).find("terminal too small") == std::string::npos);
   CHECK(line_widths_ok(min_ok, 64));
-  CHECK(min_ok.size() <= 18);
-  // 最窄时只保留核心列, DETAIL 必然不显示.
-  CHECK(join_lines(min_ok).find("DETAIL") == std::string::npos);
+  REQUIRE(min_ok.size() == 14);
+  const std::string min_all = join_lines(min_ok);
+  CHECK(min_all.find("OVERVIEW") != std::string::npos);
+  CHECK(min_all.find("FOCUS") != std::string::npos);
+  // 最窄时只保留核心列, DETAIL/CHART 必然不显示.
+  CHECK(min_all.find("DETAIL") == std::string::npos);
+  CHECK(min_all.find("CHART ") == std::string::npos);
 
   // 宽度断点扫一遍: 所有输出行都必须恰好是 cols 列.
   for (const int cols : {64, 73, 74, 75, 76, 80, 81, 83, 84, 85, 87, 88, 89,
@@ -1128,13 +1220,6 @@ TEST_CASE("watch render: size breakpoints degrade deterministically") {
     const auto lines = render(conns, cols, 40);
     CHECK(line_widths_ok(lines, cols));
     CHECK(lines.size() <= 40);
-    const std::string all = join_lines(lines);
-    // DETAIL 最小宽度由内容测量决定 (当前夹具下 110 列刚好放下 4 行紧凑列).
-    if (cols >= 110) {
-      CHECK(all.find("DETAIL") != std::string::npos);
-    } else {
-      CHECK(all.find("DETAIL") == std::string::npos);
-    }
     // 顶栏时钟只在 >=76 列显示.
     const bool has_clock = lines[0].find(':') != std::string::npos;
     CHECK(has_clock == (cols >= 76));
@@ -1178,17 +1263,12 @@ TEST_CASE("watch render: size breakpoints degrade deterministically") {
   CHECK(narrow_all.find("LINK BUDGET") != std::string::npos);
   CHECK(narrow_all.find("probe R") != std::string::npos);
 
-  // DETAIL 最小宽度由内容自适应: 109 列紧凑列放不下, 110 列完整显示.
-  const auto detail109 = render(conns, 109, 34);
-  CHECK(join_lines(detail109).find("DETAIL") == std::string::npos);
+  // 宽度过窄时按优先级裁剪; 隐藏超过 20% 字段后整块 DETAIL 隐藏, 不写死宽度阈值.
+  const auto detail90 = render(conns, 90, 34);
+  CHECK(join_lines(detail90).find("DETAIL") == std::string::npos);
   const auto detail110 = render(conns, 110, 34);
   CHECK(line_widths_ok(detail110, 110));
-  const std::string detail_all = join_lines(detail110);
-  CHECK(detail_all.find("DETAIL") != std::string::npos);
-  for (const char* kv : {"wlim 0", "fderr 0", "txsfail 0", "throttle 0",
-                         "connfail 0", "timeout 0"}) {
-    CHECK(detail_all.find(kv) != std::string::npos);
-  }
+  CHECK(join_lines(detail110).find("DETAIL") != std::string::npos);
 
   // 高度断点: 矮终端隐藏 DETAIL, 高终端恢复.
   const auto short_t = render(conns, 118, 20);
@@ -2238,6 +2318,219 @@ TEST_CASE("watch render: tall narrow terminal stacks charts vertically") {
   CHECK(short_count == 1);
   CHECK(join_lines(wide_short).find("DETAIL") != std::string::npos);
   CHECK(line_widths_ok(wide_short, 120));
+}
+
+TEST_CASE("watch render: compact detail trims low priority fields with ellipsis") {
+  std::vector<Conn> conns;
+  conns.push_back(make_live_client("ga-client-a"));
+  conns.push_back(make_live_client("ga-client-b"));
+  const auto lines = render(conns, 120, 30, 0, 0, 0, false, false, true);
+  CHECK(line_widths_ok(lines, 120));
+  REQUIRE(lines.size() == 30);
+  int detail_top = -1;
+  int footer = -1;
+  for (int i = 0; i < static_cast<int>(lines.size()); ++i) {
+    if (lines[static_cast<std::size_t>(i)].find("DETAIL") !=
+        std::string::npos) {
+      detail_top = i;
+    }
+    if (lines[static_cast<std::size_t>(i)].find(
+            "120x30  redraw 300ms  data 2000ms") != std::string::npos) {
+      footer = i;
+    }
+  }
+  REQUIRE(detail_top >= 0);
+  REQUIRE(footer > detail_top);
+  CHECK(footer - detail_top == 6);
+  std::string detail_all;
+  for (int i = detail_top; i < footer; ++i) {
+    detail_all += lines[static_cast<std::size_t>(i)];
+    detail_all += '\n';
+  }
+  CHECK(detail_all.find("RELAY") != std::string::npos);
+  CHECK(detail_all.find("TCP") != std::string::npos);
+  CHECK(detail_all.find("CARRIER") != std::string::npos);
+  CHECK(detail_all.find("flows 3/96") != std::string::npos);
+  CHECK(detail_all.find("expired 40") != std::string::npos);
+  // RELAY 先隐藏 bindfail/sendfail, 末尾一个空格后显示字面量 ...
+  CHECK(detail_all.find("bindfail") == std::string::npos);
+  CHECK(detail_all.find("sendfail") == std::string::npos);
+  CHECK(detail_all.find(" ...") != std::string::npos);
+  std::size_t dots = 0;
+  std::size_t pos = 0;
+  while ((pos = detail_all.find("...", pos)) != std::string::npos) {
+    ++dots;
+    pos += 3;
+  }
+  CHECK(dots == 1);
+}
+
+TEST_CASE("watch render: detail hides entirely when more than 20 percent trimmed") {
+  std::vector<Conn> conns;
+  conns.push_back(make_huge_client("ga-huge-a"));
+  conns.push_back(make_huge_client("ga-huge-b"));
+  const auto lines = render(conns, 120, 30, 0, 0, 0, false, false, true);
+  CHECK(line_widths_ok(lines, 120));
+  REQUIRE(lines.size() == 30);
+  const std::string all = join_lines(lines);
+  CHECK(all.find("DETAIL") == std::string::npos);
+  int chart_top = -1;
+  for (int i = 0; i < static_cast<int>(lines.size()); ++i) {
+    if (lines[static_cast<std::size_t>(i)].find("CHART ") !=
+        std::string::npos) {
+      chart_top = i;
+    }
+  }
+  REQUIRE(chart_top >= 0);
+  CHECK(lines[29].find("120x30  redraw 300ms  data 2000ms") !=
+        std::string::npos);
+  // DETAIL 隐藏后 CHART 吃掉全部剩余 15 行.
+  CHECK(29 - chart_top == 15);
+}
+
+TEST_CASE("watch render: overview scrollbar caps at 4 and relaxes when clean") {
+  std::vector<Conn> five_live;
+  for (int i = 0; i < 5; ++i) {
+    five_live.push_back(make_live_client("cli-" + std::to_string(i + 1)));
+  }
+  const auto lines =
+      render(five_live, 120, 30, 2, 0, 0, false, false, true);
+  CHECK(line_widths_ok(lines, 120));
+  REQUIRE(lines.size() == 30);
+  CHECK(lines[1].find("1-4/5") != std::string::npos);
+  // 滑块替换右边框字符: 窗口 1-4 时滑块在前 3 行, 第 4 行是轨道.
+  CHECK(lines[4].find("█") != std::string::npos);
+  CHECK(lines[5].find("█") != std::string::npos);
+  CHECK(lines[6].find("█") != std::string::npos);
+  CHECK(lines[7].find("█") == std::string::npos);
+  // DETAIL 有隐藏字段时不能触发 OVERVIEW 放宽.
+  const std::string all = join_lines(lines);
+  CHECK(all.find("DETAIL") != std::string::npos);
+  CHECK(all.find(" ...") != std::string::npos);
+
+  const auto moved =
+      render(five_live, 120, 30, 4, 0, 0, false, false, true);
+  CHECK(moved[1].find("2-5/5") != std::string::npos);
+  CHECK(moved[4].find("█") == std::string::npos);
+  CHECK(moved[5].find("█") != std::string::npos);
+  CHECK(moved[7].find("█") != std::string::npos);
+
+  // ASCII 回退: 滑块为 #, 轨道为 |, 仍只替换右边框.
+  const auto ascii =
+      render(five_live, 120, 30, 2, 0, 0, false, false, false);
+  REQUIRE(ascii[4].size() == 120);
+  CHECK(ascii[4][118] == '#');
+  CHECK(ascii[7][118] == '|');
+
+  // 5 实例且 DETAIL 无隐藏字段: 放宽到 5 行, 不显示滚动条.
+  std::vector<Conn> five_small;
+  for (int i = 0; i < 5; ++i) {
+    five_small.push_back(make_client("cli-" + std::to_string(i + 1)));
+  }
+  const auto wide =
+      render(five_small, 120, 30, 1, 0, 0, false, false, true);
+  CHECK(line_widths_ok(wide, 120));
+  REQUIRE(wide.size() == 30);
+  CHECK(wide[1].find("1-4/5") == std::string::npos);
+  CHECK(wide[10].find("FOCUS") != std::string::npos);
+  std::string overview;
+  for (int i = 4; i <= 8; ++i) {
+    overview += wide[static_cast<std::size_t>(i)];
+    overview += '\n';
+  }
+  CHECK(overview.find("cli-5") != std::string::npos);
+  int detail_top = -1;
+  int footer = -1;
+  for (int i = 0; i < static_cast<int>(wide.size()); ++i) {
+    if (wide[static_cast<std::size_t>(i)].find("DETAIL") !=
+        std::string::npos) {
+      detail_top = i;
+    }
+    if (wide[static_cast<std::size_t>(i)].find(
+            "120x30  redraw 300ms  data 2000ms") != std::string::npos) {
+      footer = i;
+    }
+  }
+  REQUIRE(detail_top >= 0);
+  REQUIRE(footer > detail_top);
+  CHECK(footer - detail_top == 6);
+  std::string detail_all;
+  for (int i = detail_top; i < footer; ++i) {
+    detail_all += wide[static_cast<std::size_t>(i)];
+    detail_all += '\n';
+  }
+  CHECK(detail_all.find("...") == std::string::npos);
+
+  // 放宽后仍封顶 12 个实例.
+  std::vector<Conn> thirteen;
+  for (int i = 0; i < 13; ++i) {
+    thirteen.push_back(make_client("cli-" + std::to_string(i + 1)));
+  }
+  const auto capped =
+      render(thirteen, 120, 50, 0, 0, 0, false, false, true);
+  CHECK(line_widths_ok(capped, 120));
+  REQUIRE(capped.size() == 50);
+  CHECK(capped[1].find("1-12/13") != std::string::npos);
+}
+
+TEST_CASE("watch render: chart minimum height has priority over detail") {
+  std::vector<Conn> four;
+  for (int i = 0; i < 4; ++i) {
+    four.push_back(make_client("cli-" + std::to_string(i + 1)));
+  }
+  const auto tight = render(four, 120, 18, 0, 0, 0, false, false, false);
+  REQUIRE(tight.size() == 18);
+  const std::string tight_all = join_lines(tight);
+  CHECK(tight_all.find("DETAIL") == std::string::npos);
+  CHECK(tight_all.find("CHART ") == std::string::npos);
+  CHECK(tight[17].find("120x18  redraw 300ms  data 2000ms") !=
+        std::string::npos);
+  bool blank_row = true;
+  for (const char ch : tight[16]) {
+    if (ch != ' ') {
+      blank_row = false;
+      break;
+    }
+  }
+  CHECK(blank_row);
+
+  // 剩 11 行: CHART 占满 11 行, DETAIL 让位.
+  const auto mid = render(four, 120, 28, 0, 0, 0, false, false, true);
+  REQUIRE(mid.size() == 28);
+  const std::string mid_all = join_lines(mid);
+  CHECK(mid_all.find("DETAIL") == std::string::npos);
+  int chart_top = -1;
+  for (int i = 0; i < static_cast<int>(mid.size()); ++i) {
+    if (mid[static_cast<std::size_t>(i)].find("CHART ") !=
+        std::string::npos) {
+      chart_top = i;
+    }
+  }
+  REQUIRE(chart_top >= 0);
+  CHECK(mid[27].find("120x28  redraw 300ms  data 2000ms") !=
+        std::string::npos);
+  CHECK(27 - chart_top == 11);
+}
+
+TEST_CASE("watch render: terminal too small height is dynamic") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-a"));
+  conns.push_back(make_client("cli-b"));
+  const auto tiny = render(conns, 120, 13, 0, 0, 0, false, false, false);
+  REQUIRE(tiny.size() == 1);
+  CHECK(tiny[0].find("terminal too small") != std::string::npos);
+  const auto min_ok = render(conns, 120, 14, 0, 0, 0, false, false, true);
+  CHECK(line_widths_ok(min_ok, 120));
+  REQUIRE(min_ok.size() == 14);
+  const std::string all = join_lines(min_ok);
+  CHECK(all.find("terminal too small") == std::string::npos);
+  CHECK(all.find("OVERVIEW") != std::string::npos);
+  CHECK(all.find("FOCUS") != std::string::npos);
+  CHECK(all.find("CHART ") == std::string::npos);
+  CHECK(all.find("DETAIL") == std::string::npos);
+  CHECK(min_ok[1].find("1-1/2") != std::string::npos);
+  CHECK(min_ok[13].find("120x14  redraw 300ms  data 2000ms") !=
+        std::string::npos);
 }
 
 TEST_CASE("watch render: disconnected and waiting instances render safely") {

@@ -8,7 +8,7 @@
 # 3. a missing socket exits non-zero;
 # 4. interactive TUI in a pty: dashboard renders at 113x34, keys c/C/p/Tab/
 #    Shift-Tab/h/l/arrows/j/k/1-8/r switch chart/pause/instance/worker and
-#    reset history, a resize below 64x18 shows the "terminal too small" hint
+#    reset history, a resize to 63x17 shows the "terminal too small" hint
 #    and restoring it redraws, q exits cleanly;
 # 5. --ascii + NO_COLOR renders pure ASCII without ANSI escapes;
 # 6. auto-discovery scans GA_WATCH_RUN_DIR/ga-*/monitor.sock when --socket is

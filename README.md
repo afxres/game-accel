@@ -307,6 +307,9 @@ ga watch --chart-window 300                             # 图表时间窗 10..60
 `--refresh-ms` 只控制 TUI 重绘周期, 不改变数据刷新周期; 页脚同时显示两者, 如
 `118x40  redraw 500ms  data 2000ms`. 要更快的数据刷新需在 daemon 侧调整 `--stats-ms`
 (例如 `--stats-ms 500`), `--refresh-ms` 不会加快采样. 界面是四区仪表盘, 窄终端/矮终端自动收列或隐藏 `DETAIL`:
+终端高度 <= 30 时 `DETAIL` 只允许 6 行紧凑档, `FOCUS` 固定 7 行, `CHART` 最小 6 行 (含上下边框) 且优先于 `DETAIL`;
+剩余不足 6 行时隐藏 `CHART` 与 `DETAIL` 并留空行. 最小高度按 `OVERVIEW` (至少 1 个实例行) + `FOCUS` + 顶栏/页脚动态判定,
+宽度仍保留 64 列门槛, 不足时显示 `terminal too small`.
 
 - **顶栏**: 监控实例的标签页窗口 (高亮当前实例, 后缀状态点; 装不下时以省略号截断), 右侧
   `LIVE`/`PAUSED` 与本地时钟 (宽度 <76 列时省略时钟).
@@ -320,6 +323,10 @@ ga watch --chart-window 300                             # 图表时间窗 10..60
   `FOCUS` 的 `TRAFFIC` 标题行. 终端过窄时按
   `WIN → ROLE → CPU/MEM → HBLOSS → RTT → FLOWS → TX/RX VOL` 顺序收列;
   终端够宽时 `INSTANCE` 列吃满剩余宽度, `ROLE` 起的字段全部右对齐贴住右边框.
+  `OVERVIEW` 默认最多展示 4 个实例, 超出时在右边框上以滑块替换边框字符的方式显示滚动条
+  (轨道仍是边框 `│`/`|`, 滑块为 accent 色 `█`/`#`, 不额外占行列), 只有实例数超过当前可展示数时才出现;
+  实例数包含全部探测到的实例 (含 waiting/disconnected/idle). 只有当四个面板都显示且 `DETAIL` 没有任何隐藏字段时,
+  才放宽到最多 12 个实例 (仍需保证 `CHART` 最小 6 行).
 - **`FOCUS`**: 当前实例/worker 的 `TRAFFIC` 与 `LINK BUDGET` 两张卡.
   `TRAFFIC` 标题行按 `TCP 2/96 UDP 3/96` 展示连接数 (TCP 活跃流/上限,
   UDP 流表/上限), 左侧带 `TX VOL <累计> RX VOL <累计>` 显示两个方向
@@ -383,9 +390,16 @@ ga watch --chart-window 300                             # 图表时间窗 10..60
   (每张最少 3 行图高, 最多 5 张, `c`/`C` 选择起始指标), 但宽度够放 DETAIL 时优先保住 DETAIL,
   只有余量够叠第二张图时才叠; 高度放不下多张时才回到单图模式. 图高不再设固定上限, 多出来的
   终端高度会按行均分给图表 (如 270x72 会铺到 DETAIL 之上), 不再留大片空白.
+  `CHART` 最小高度为 6 行 (含上下边框), 空间不足时优先于 `DETAIL`, 放不下时隐藏并在页脚前留空行.
 - **`DETAIL`**: 周期计数日志字段的完整视图 (仅终端足够宽且高时显示). 列宽与行高都按当前
-  内容动态测量并贪心分配, 不写死列宽/行数/宽度阈值: 紧凑档固定 4 行内容 (面板 6 行,
-  120x30 即是), 只保留核心 `RELAY` / `TCP` / `CARRIER` 字段并显示 `compact`; 终端更高时
+  内容动态测量并贪心分配, 不写死列宽/行数/宽度阈值: 终端高度 <= 30 时只允许 6 行紧凑档
+  (4 行内容 + 上下边框, 120x30 即是), 展示核心 `RELAY` / `TCP` / `CARRIER` 字段并显示 `compact`.
+  紧凑档放不下时按组内优先级从低到高隐藏字段: `RELAY` 为 `flows > up > down > bad > trunc > expired > unres > sendfail > bindfail`;
+  `TCP` 为 `active > win > tx > rx > open > fail > timeout > full > retx > wlim > throttle > bad > txsfail > connfail > ack > idle > rst > fderr > fast`;
+  `CARRIER` 为 carrier 类型 > `FEC` > `rtt` > `hbloss` > `rx` > `dlv` > `tx` > `txfail` > `bad` > `trunc` > `jit` > `pace` > `blk`.
+  被隐藏字段的小组末尾以一个空格接字面量 `...` (muted 样式, 参与动态宽高计算);
+  三个小组合计隐藏超过 20% 字段时 (按当前字段总数动态计算, 严格大于 20%) 隐藏整个 `DETAIL`,
+  把空间留给 `CHART`. 终端更高时
   按内容实际行数展开为完整档, 标题右侧显示 `full counters`, 第一段是 `RELAY` / `TCP` /
   `CARRIER`, 第二段是 `FEC` / `LINK` / `ENTRY`+`REKEY` (客户端本地入口与 rekey 计数独立
   成组, 服务端只有 `REKEY`), 两段之间用横线分隔; 同列多个分组标题各自另起一行. `LINK` 段

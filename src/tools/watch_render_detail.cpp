@@ -529,7 +529,8 @@ DetailModel build_model(const RenderCtx& ctx, const Styles& st) {
   const bool is_client =
       static_cast<monitor::Role>(c.snap.header.role) == monitor::Role::kClient;
 
-  // Compact 4-row view: core fields only, guaranteed to stay 6 lines at 120x30.
+  // Compact 4-row view: core fields only; low-priority fields are hidden (with
+  // trailing ...) until the three groups fit in 4 rows.
   add_relay_tokens(&m.compact[0], st, s);
   m.compact[1] = make_tcp_tokens(st, s, true);
   m.compact[2] = make_carrier_tokens(st, s, is_client, true);
@@ -552,12 +553,127 @@ DetailModel build_model(const RenderCtx& ctx, const Styles& st) {
   return m;
 }
 
+struct CompactPlan {
+  bool valid = false;
+  std::vector<Column> cols;
+  std::vector<int> widths;
+  int rows = 0;
+  int hidden = 0;
+  int total = 0;
+};
+
+// 各组字段被裁掉的顺序: token 下标 (0 是标题, 不参与裁剪),
+// 从低优先级到高优先级.
+std::vector<std::size_t> compact_removal_order(std::size_t g) {
+  if (g == 0) {
+    return {9, 8, 7, 6, 5, 4, 3, 2, 1};
+  }
+  if (g == 1) {
+    return {19, 18, 14, 10, 9, 11, 17, 16, 15, 13, 12, 8, 7, 6, 5, 4, 3, 2, 1};
+  }
+  return {12, 13, 3, 9, 8, 7, 6, 5, 4, 11, 10, 2, 1};
+}
+
+CompactPlan compute_compact_plan(const RenderCtx& ctx, const DetailModel& m,
+                                 const Styles& st) {
+  CompactPlan cp;
+  const int inner = ctx.cols - 6;
+  if (!m.valid || !m.active || inner <= 0) {
+    return cp;
+  }
+  std::array<std::vector<bool>, 3> visible;
+  for (std::size_t g = 0; g < 3; ++g) {
+    cp.total += static_cast<int>(m.compact[g].size()) - 1;
+    visible[g].assign(m.compact[g].size(), true);
+  }
+  std::array<bool, 3> group_hidden{false, false, false};
+  auto make_col = [&](std::size_t g) {
+    Column col;
+    col.push_back(m.compact[g][0]);
+    for (std::size_t i = 1; i < m.compact[g].size(); ++i) {
+      if (visible[g][i]) {
+        col.push_back(m.compact[g][i]);
+      }
+    }
+    if (group_hidden[g]) {
+      col.push_back(plain_token("...", st.placeholder));
+    }
+    return col;
+  };
+  auto next_removable = [&](std::size_t g) -> int {
+    for (const std::size_t idx : compact_removal_order(g)) {
+      if (idx < visible[g].size() && visible[g][idx]) {
+        return static_cast<int>(idx);
+      }
+    }
+    return -1;
+  };
+  int hidden = 0;
+  for (;;) {
+    std::vector<Column> cols;
+    cols.reserve(3);
+    for (std::size_t g = 0; g < 3; ++g) {
+      cols.push_back(make_col(g));
+    }
+    std::vector<int> widths;
+    const bool alloc = allocate_widths(cols, inner - 2 * 3, &widths);
+    std::array<int, 3> minw{1, 1, 1};
+    std::array<int, 3> rowc{1, 1, 1};
+    for (std::size_t g = 0; g < 3; ++g) {
+      for (const Token& tok : cols[g]) {
+        minw[g] = std::max(minw[g], tok.width);
+      }
+      rowc[g] = static_cast<int>(
+          pack_tokens(cols[g], alloc ? widths[g] : minw[g]).size());
+    }
+    if (alloc && rowc[0] <= 4 && rowc[1] <= 4 && rowc[2] <= 4) {
+      cp.valid = true;
+      cp.cols = std::move(cols);
+      cp.widths = std::move(widths);
+      cp.rows = std::max({rowc[0], rowc[1], rowc[2]});
+      cp.hidden = hidden;
+      return cp;
+    }
+    int gsel = -1;
+    for (std::size_t g = 0; g < 3; ++g) {
+      if (rowc[g] > 4 && next_removable(g) >= 0) {
+        if (gsel < 0 || rowc[g] > rowc[static_cast<std::size_t>(gsel)]) {
+          gsel = static_cast<int>(g);
+        }
+      }
+    }
+    if (gsel < 0) {
+      int best_w = -1;
+      for (std::size_t g = 0; g < 3; ++g) {
+        if (next_removable(g) >= 0 && minw[g] > best_w) {
+          best_w = minw[g];
+          gsel = static_cast<int>(g);
+        }
+      }
+    }
+    if (gsel < 0) {
+      return cp;
+    }
+    const int idx = next_removable(static_cast<std::size_t>(gsel));
+    visible[static_cast<std::size_t>(gsel)][static_cast<std::size_t>(idx)] =
+        false;
+    group_hidden[static_cast<std::size_t>(gsel)] = true;
+    ++hidden;
+    if (static_cast<long long>(hidden) * 5 > static_cast<long long>(cp.total)) {
+      cp.hidden = hidden;
+      return cp;
+    }
+  }
+}
+
 struct LayoutPlan {
   bool valid = false;
   int pending = 0;
+  std::vector<Column> compact_cols;
   std::vector<int> compact_w;
   int compact_rows = 0;
   bool compact_fit = false;
+  int compact_hidden = 0;
   std::vector<int> band1_w;
   int band1_rows = 0;
   bool band1_fit = false;
@@ -583,10 +699,14 @@ LayoutPlan plan_layout(const RenderCtx& ctx, const DetailModel& m) {
   if (inner <= 0) {
     return p;
   }
-  const std::vector<Column> compact_cols(m.compact, m.compact + 3);
-  if (allocate_widths(compact_cols, inner - 2 * 3, &p.compact_w)) {
-    p.compact_rows = max_rows(compact_cols, p.compact_w);
-    p.compact_fit = p.compact_rows <= 4;
+  const Styles st = make_styles(ctx.th);
+  const CompactPlan cp = compute_compact_plan(ctx, m, st);
+  if (cp.valid) {
+    p.compact_cols = cp.cols;
+    p.compact_w = cp.widths;
+    p.compact_rows = 4;
+    p.compact_fit = true;
+    p.compact_hidden = cp.hidden;
   }
   const std::vector<Column> band1_cols(m.band1, m.band1 + 3);
   if (allocate_widths(band1_cols, inner - 2 * 3, &p.band1_w)) {
@@ -658,32 +778,40 @@ void render_band(std::vector<std::string>* out, const Theme& th,
 
 }  // namespace
 
-int detail_panel_height(const RenderCtx& ctx, int rem) {
+DetailLayoutInfo detail_layout_info(const RenderCtx& ctx, int rem) {
+  DetailLayoutInfo info;
   const Styles st = make_styles(ctx.th);
   const DetailModel m = build_model(ctx, st);
   const LayoutPlan p = plan_layout(ctx, m);
   if (!p.valid || !p.compact_fit) {
-    return 0;
+    return info;
   }
   const int compact_h = compact_height(p);
   if (rem - compact_h < 6) {
-    return 0;
+    return info;
   }
   if (!m.active) {
-    return compact_h;
+    info.height = compact_h;
+    info.compact = true;
+    return info;
   }
   if (rem >= 18) {
     const int max_h = rem - 6;
     const int full_h = full_height(p);
     if (full_h > 0 && full_h <= max_h) {
-      return full_h;
+      info.height = full_h;
+      return info;
     }
     const int b1_h = band1_height(p);
     if (b1_h > compact_h && b1_h <= max_h) {
-      return b1_h;
+      info.height = b1_h;
+      return info;
     }
   }
-  return compact_h;
+  info.height = compact_h;
+  info.compact = true;
+  info.has_hidden = p.compact_hidden > 0;
+  return info;
 }
 
 void build_detail(std::vector<std::string>* out, const RenderCtx& ctx,
@@ -737,8 +865,7 @@ void build_detail(std::vector<std::string>* out, const RenderCtx& ctx,
                 std::vector<Column>(m.band1, m.band1 + 3), p.band1_w,
                 p.band1_rows);
   } else {
-    render_band(out, th, gl, st, cols,
-                std::vector<Column>(m.compact, m.compact + 3), p.compact_w,
+    render_band(out, th, gl, st, cols, p.compact_cols, p.compact_w,
                 p.compact_rows);
   }
   panel_bottom(out, th, gl, cols);

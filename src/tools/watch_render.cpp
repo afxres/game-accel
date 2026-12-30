@@ -13,10 +13,18 @@ std::vector<std::string> render_tui(const RenderCtx& ctx) {
   std::vector<std::string> lines;
   const Theme& th = ctx.th;
   const Styles st = make_styles(th);
-  if (ctx.cols < 64 || ctx.rows < 18) {
+  // 高度预算:
+  //   top 1 + overview(disp_n+4) + focus 7 + footer 1 = disp_n + 13.
+  // 最小高度 = 固定开销 + 至少 1 个 overview 实例行; 宽度仍保留 64 列门槛,
+  // 低于该值面板内容明显裁切.
+  constexpr int kOverviewChromeRows = 4;
+  constexpr int kFocusRows = 7;
+  constexpr int kTopFooterRows = 2;
+  constexpr int kFixedRows = kTopFooterRows + kFocusRows + kOverviewChromeRows;
+  constexpr int kMinRows = kFixedRows + 1;
+  if (ctx.cols < 64 || ctx.rows < kMinRows) {
     UiLine l(ctx.cols, th.color);
-    l.add(" terminal too small: need at least 64x18 (q quit)", st.warn_strong,
-          th.bg);
+    l.add(" terminal too small (q quit)", st.warn_strong, th.bg);
     lines.push_back(l.finish(st.value, th.bg));
     return lines;
   }
@@ -26,17 +34,32 @@ std::vector<std::string> render_tui(const RenderCtx& ctx) {
 
   build_top_bar(&lines, ctx);
 
-  // 高度预算:
-  //   header 1 + overview(disp_n+4) + focus 7 + footer 1 = disp_n + 13
-  //   chart 每张 = plot_h + 3, detail 高度由内容与终端高度动态决定.
-  std::size_t disp_n = std::min<std::size_t>(n, 12);
-  const std::size_t max_fit =
-      static_cast<std::size_t>(std::max(1, ctx.rows - 18));
-  if (disp_n > max_fit) {
-    disp_n = max_fit;
+  std::size_t overview_avail =
+      ctx.rows > kFixedRows ? static_cast<std::size_t>(ctx.rows - kFixedRows)
+                            : 1;
+  if (overview_avail < 1) {
+    overview_avail = 1;
+  }
+  std::size_t disp_n = std::min<std::size_t>(n, 4);
+  if (disp_n > overview_avail) {
+    disp_n = overview_avail;
   }
   if (disp_n < 1) {
     disp_n = 1;
+  }
+  // 只有四个面板都显示且 DETAIL 没有任何隐藏字段时, 才允许 OVERVIEW 放宽到
+  // 最多 12 个实例 (仍需给 CHART 留最小 6 行).
+  std::size_t relaxed_hi = std::min<std::size_t>(n, 12);
+  if (relaxed_hi > overview_avail) {
+    relaxed_hi = overview_avail;
+  }
+  for (std::size_t d = relaxed_hi; d > disp_n; --d) {
+    const int rem_c = ctx.rows - static_cast<int>(d) - kFixedRows;
+    const DetailLayoutInfo di = detail_layout_info(ctx, rem_c);
+    if (di.height > 0 && !di.has_hidden && rem_c - di.height >= 6) {
+      disp_n = d;
+      break;
+    }
   }
   std::size_t win_start = 0;
   if (disp_n < n) {
@@ -48,17 +71,26 @@ std::vector<std::string> render_tui(const RenderCtx& ctx) {
     }
   }
 
-  const int fixed_no_plot = static_cast<int>(disp_n) + 13;
+  const int fixed_no_plot = static_cast<int>(disp_n) + kFixedRows;
   const int rem = ctx.rows - fixed_no_plot;
-  const int detail_h = detail_panel_height(ctx, rem);
-  const bool show_detail = detail_h > 0;
-  const int chart_rem = rem - detail_h;
+  const DetailLayoutInfo di = detail_layout_info(ctx, rem);
+  int detail_h = di.height;
+  bool show_detail = detail_h > 0;
+  int chart_rem = rem - detail_h;
+  if (chart_rem < 6) {
+    show_detail = false;
+    detail_h = 0;
+    chart_rem = rem;
+  }
+  const bool show_chart = chart_rem >= 6;
   int plot_h = 1;
   int chart_stack = 0;
   const int tile_rows = (kMetricCount + 1) / 2;
   const bool tile_charts =
       ctx.cols >= 160 && show_detail && chart_rem >= tile_rows * 6;
-  if (tile_charts) {
+  if (!show_chart) {
+    // OVERVIEW + FOCUS 已展示但剩余不足 CHART 最小 6 行: 留空行.
+  } else if (tile_charts) {
     // tile_rows 行图 (每格 >=3) + 动态 DETAIL 高度; 余量按行均分给图高.
   } else if (show_detail) {
     if (chart_rem >= 12) {
@@ -67,20 +99,22 @@ std::vector<std::string> render_tui(const RenderCtx& ctx) {
     } else {
       plot_h = std::max(3, chart_rem - 3);
     }
-  } else if (rem >= 12 && ctx.cols < 113) {
-    chart_stack = std::clamp(rem / 6, 2, kMetricCount);
+  } else if (chart_rem >= 12 && ctx.cols < 113) {
+    chart_stack = std::clamp(chart_rem / 6, 2, kMetricCount);
   } else {
-    plot_h = std::max(1, rem - 3);
+    plot_h = std::max(3, chart_rem - 3);
   }
 
   build_overview(&lines, ctx, disp_n, win_start);
   build_focus(&lines, ctx);
-  if (tile_charts) {
-    build_chart_tiles(&lines, ctx, chart_rem);
-  } else if (chart_stack > 0) {
-    build_chart_stack(&lines, ctx, show_detail ? chart_rem : rem, chart_stack);
-  } else {
-    build_chart(&lines, ctx, plot_h);
+  if (show_chart) {
+    if (tile_charts) {
+      build_chart_tiles(&lines, ctx, chart_rem);
+    } else if (chart_stack > 0) {
+      build_chart_stack(&lines, ctx, chart_rem, chart_stack);
+    } else {
+      build_chart(&lines, ctx, plot_h);
+    }
   }
   if (show_detail) {
     build_detail(&lines, ctx, detail_h);

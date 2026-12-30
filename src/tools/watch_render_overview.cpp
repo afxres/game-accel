@@ -202,10 +202,35 @@ void build_overview(std::vector<std::string>* out, const RenderCtx& ctx,
   const Styles st = make_styles(th);
   const int cols = ctx.cols;
   const int inner = cols - 6;
-  const OvLayout ov = layout_overview(inner);
   const std::vector<Conn>& conns = *ctx.conns;
   const std::size_t n = conns.size();
   const std::size_t sel = std::min(ctx.sel_inst, n - 1);
+  const OvLayout ov = layout_overview(inner);
+  int sb_thumb_start = -1;
+  int sb_thumb_len = 0;
+  if (n > disp_n) {
+    const int track = static_cast<int>(disp_n);
+    sb_thumb_len =
+        std::max(1, static_cast<int>((static_cast<long long>(disp_n) *
+                                          static_cast<long long>(disp_n) +
+                                      static_cast<long long>(n) / 2) /
+                                     static_cast<long long>(n)));
+    if (sb_thumb_len > track) {
+      sb_thumb_len = track;
+    }
+    const int max_start = track - sb_thumb_len;
+    const std::size_t max_win = n - disp_n;
+    sb_thumb_start = 0;
+    if (max_win > 0 && max_start > 0) {
+      sb_thumb_start =
+          static_cast<int>((static_cast<long long>(win_start) * max_start +
+                            static_cast<long long>(max_win) / 2) /
+                           static_cast<long long>(max_win));
+    }
+    if (sb_thumb_start > max_start) {
+      sb_thumb_start = max_start;
+    }
+  }
 
   std::string right = "Mbps";
   if (ov.vol) {
@@ -302,7 +327,10 @@ void build_overview(std::vector<std::string>* out, const RenderCtx& ctx,
       }
     }
 
-    panel_body(out, th, gl, cols, [&](UiLine* l) {
+    const bool thumb = sb_thumb_len > 0 &&
+                       static_cast<int>(pos) >= sb_thumb_start &&
+                       static_cast<int>(pos) < sb_thumb_start + sb_thumb_len;
+    const auto build_row = [&](UiLine* l) {
       if (selected && i + 1 < 10) {
         l->add(gl.arrow, st.accent_strong, bg);
         l->add(std::to_string(i + 1), st.primary, bg);
@@ -411,7 +439,13 @@ void build_overview(std::vector<std::string>* out, const RenderCtx& ctx,
         put(l, win, 5, true,
             active ? main_style : with_bold(st.placeholder, selected), bg);
       }
-    });
+    };
+    if (thumb) {
+      panel_body_rb(out, th, gl, cols, gl.bar_full, st.accent_strong,
+                    build_row);
+    } else {
+      panel_body(out, th, gl, cols, build_row);
+    }
   }
   panel_bottom(out, th, gl, cols);
 }
