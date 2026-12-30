@@ -205,7 +205,7 @@ void add_entry_tokens(Column* col, const Styles& st,
     col->push_back(kv_token(
         st, "ka",
         std::to_string(s.socks_ka_ok) + "/" + std::to_string(s.socks_ka_fail),
-        s.socks_ka_fail > 0 ? st.warn_strong : st.value));
+        s.socks_ka_fail > 0 ? st.warn : st.value));
   }
   col->push_back(kv_token(st, "maps", std::to_string(s.relay_maps), st.value));
   col->push_back(kv_token(st, "noflow", std::to_string(s.relay_unknown),
@@ -301,7 +301,7 @@ Column make_tcp_tokens(const Styles& st, const monitor::SlotSnapshot& s,
       col.push_back(kv_token(
           st, "ka",
           std::to_string(s.tcp_ka_ok) + "/" + std::to_string(s.tcp_ka_fail),
-          s.tcp_ka_fail > 0 ? st.warn_strong : st.value));
+          s.tcp_ka_fail > 0 ? st.warn : st.value));
     }
     col.push_back(
         kv_token(st, "unk", std::to_string(s.tcp_unk), cnt_style(s.tcp_unk)));

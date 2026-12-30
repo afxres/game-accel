@@ -148,8 +148,19 @@ void put(UiLine* l, std::string_view text, int width, bool right, Style st,
 
 void panel_top_parts(std::vector<std::string>* out, const Theme& th,
                      const Glyphs& gl, int cols, const std::string& title,
-                     const std::vector<PanelSpan>& right) {
+                     const std::vector<PanelSpan>& right, bool all_bold) {
   const Styles st = make_styles(th);
+  const auto maybe_bold = [all_bold](Style s) {
+    return all_bold ? with_bold(s, true) : s;
+  };
+  // 强制整行粗体时保留右侧灰色副标题的弱强调 (如 CHART 的 collecting
+  // samples...).
+  const auto maybe_bold_part = [&](Style s) {
+    if (all_bold && s.fg == st.subtitle.fg && s.bold == st.subtitle.bold) {
+      return s;
+    }
+    return maybe_bold(s);
+  };
   const int mid_w = std::max(0, cols - 4);
   int desired = 0;
   for (const PanelSpan& part : right) {
@@ -164,16 +175,16 @@ void panel_top_parts(std::vector<std::string>* out, const Theme& th,
     rw = std::min(desired, cap);
   }
   UiLine mid(mid_w, th.color);
-  mid.add(gl.h, st.border, th.panel);
-  mid.add(" ", st.value, th.panel);
+  mid.add(gl.h, maybe_bold(st.border), th.panel);
+  mid.add(" ", maybe_bold(st.value), th.panel);
   const int title_avail = mid_w - 2 - 1 - (rw > 0 ? rw + 4 : 0);
   if (title_avail > 0) {
-    mid.add(clip_cols(title, title_avail), st.title, th.panel);
+    mid.add(clip_cols(title, title_avail), maybe_bold(st.title), th.panel);
   }
-  mid.add(" ", st.value, th.panel);
+  mid.add(" ", maybe_bold(st.value), th.panel);
   if (rw > 0 && mid.remaining() >= rw + 3) {
-    mid.repeat(gl.h, mid.remaining() - rw - 3, st.border, th.panel);
-    mid.add(" ", st.value, th.panel);
+    mid.repeat(gl.h, mid.remaining() - rw - 3, maybe_bold(st.border), th.panel);
+    mid.add(" ", maybe_bold(st.value), th.panel);
     int left = rw;
     for (const PanelSpan& part : right) {
       if (left <= 0) {
@@ -184,22 +195,22 @@ void panel_top_parts(std::vector<std::string>* out, const Theme& th,
         break;
       }
       const int tw = text_cols(t);
-      mid.add(t, part.style, th.panel);
+      mid.add(t, maybe_bold_part(part.style), th.panel);
       left -= tw;
     }
-    mid.add(" ", st.value, th.panel);
-    mid.add(gl.h, st.border, th.panel);
+    mid.add(" ", maybe_bold(st.value), th.panel);
+    mid.add(gl.h, maybe_bold(st.border), th.panel);
   } else {
-    mid.repeat(gl.h, mid.remaining(), st.border, th.panel);
+    mid.repeat(gl.h, mid.remaining(), maybe_bold(st.border), th.panel);
   }
-  const std::string m = mid.finish(st.value, th.panel, gl.h);
+  const std::string m = mid.finish(maybe_bold(st.value), th.panel, gl.h);
   UiLine row(cols, th.color);
-  row.add(" ", st.value, th.bg);
-  row.add(gl.tl, st.border, th.panel);
+  row.add(" ", maybe_bold(st.value), th.bg);
+  row.add(gl.tl, maybe_bold(st.border), th.panel);
   row.raw(m, mid_w);
-  row.add(gl.tr, st.border, th.panel);
-  row.add(" ", st.value, th.bg);
-  out->push_back(row.finish(st.value, th.bg));
+  row.add(gl.tr, maybe_bold(st.border), th.panel);
+  row.add(" ", maybe_bold(st.value), th.bg);
+  out->push_back(row.finish(maybe_bold(st.value), th.bg));
 }
 
 void panel_top(std::vector<std::string>* out, const Theme& th, const Glyphs& gl,

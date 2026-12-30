@@ -187,7 +187,8 @@ void panel_top(std::vector<std::string>* out, const Theme& th, const Glyphs& gl,
                int cols, const std::string& title, const std::string& right);
 void panel_top_parts(std::vector<std::string>* out, const Theme& th,
                      const Glyphs& gl, int cols, const std::string& title,
-                     const std::vector<PanelSpan>& right);
+                     const std::vector<PanelSpan>& right,
+                     bool all_bold = false);
 void panel_rule(std::vector<std::string>* out, const Theme& th,
                 const Glyphs& gl, int cols);
 template <typename Fn>

@@ -336,7 +336,7 @@ void build_overview(std::vector<std::string>* out, const RenderCtx& ctx,
         l->add(std::to_string(i + 1), st.primary, bg);
       } else {
         put(l, std::to_string(i + 1), 2, true,
-            selected ? st.accent_strong : st.header, bg);
+            selected ? st.accent_strong : st.secondary, bg);
       }
       l->repeat(" ", kOvGap, space_style, bg);
       put(l, c.name, ov.name_w, false, main_style, bg);

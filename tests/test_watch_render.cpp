@@ -645,6 +645,15 @@ TEST_CASE("watch render: traffic header carries total bytes and rates keep bars"
   REQUIRE(vol_pos != std::string::npos);
   REQUIRE(tcp_pos != std::string::npos);
   CHECK(vol_pos < tcp_pos);
+  // 累计量右对齐并紧贴流计数左侧 (中间仅 1 个空格), TRAFFIC 与累计量之间补空格.
+  const std::string traffic_plain = strip_sgr(*traffic);
+  const std::size_t p_traffic = traffic_plain.find("TRAFFIC");
+  const std::size_t p_vol = traffic_plain.find("TX VOL 1.5KB RX VOL 2.00GB");
+  REQUIRE(p_traffic != std::string::npos);
+  REQUIRE(p_vol != std::string::npos);
+  CHECK(p_vol > p_traffic + 7 + 1);
+  CHECK(traffic_plain.find("TX VOL 1.5KB RX VOL 2.00GB TCP 10/96 UDP 3/96") !=
+        std::string::npos);
   // 64 列没有 LINK BUDGET 分栏, 标题仍放得下累计量.
   const auto narrow = render(conns, 64, 18);
   const std::string* traffic_n = find_line(narrow, "TRAFFIC");
@@ -655,11 +664,21 @@ TEST_CASE("watch render: traffic header carries total bytes and rates keep bars"
   const auto colored = render(conns, 118, 40, 0, 0, 0, false, true, false);
   const std::string* tcol = find_line(colored, "TRAFFIC");
   REQUIRE(tcol != nullptr);
-  REQUIRE(style_at(*tcol, "TX VOL 1.5KB", 0, &st));
+  REQUIRE(style_at(*tcol, "TX VOL ", 0, &st));
   CHECK(st.fg == 141);
   CHECK(st.bold);
-  REQUIRE(style_at(*tcol, "RX VOL 2.00GB", 0, &st));
+  REQUIRE(style_at(*tcol, "RX VOL ", 0, &st));
   CHECK(st.fg == 75);
+  CHECK(st.bold);
+  // TX VOL/RX VOL 的数值与流计数同色 (text 252), 不再跟随方向色.
+  REQUIRE(style_at(*tcol, "1.5KB", 0, &st));
+  CHECK(st.fg == 252);
+  CHECK(st.bold);
+  REQUIRE(style_at(*tcol, "2.00GB", 0, &st));
+  CHECK(st.fg == 252);
+  CHECK(st.bold);
+  REQUIRE(style_at(*tcol, "TCP 10/96 UDP 3/96", 0, &st));
+  CHECK(st.fg == 252);
   CHECK(st.bold);
 }
 
@@ -694,11 +713,12 @@ TEST_CASE("watch render: focus rates keep 2 decimals and right-align") {
   const std::string* cap_row = find_line(lines, "LINK BUDGET");
   REQUIRE(cap_row != nullptr);
   CHECK(cap_row->find("LINK BUDGET") != std::string::npos);
-  CHECK(cap_row->find("x1.00") != std::string::npos);
-  CHECK(cap_row->find("loss") == std::string::npos);
+  CHECK(cap_row->find("x1.00") == std::string::npos);
+  CHECK(cap_row->find("floss") == std::string::npos);
   const std::string* sig_row = find_line(lines, "sigL 4.2ms");
   REQUIRE(sig_row != nullptr);
   CHECK(sig_row->find("HBLOSS") != std::string::npos);
+  CHECK(sig_row->find("sigL 4.2ms floss x1.00") != std::string::npos);
   const std::size_t cap_pos = cap->find("UDP cap");
   REQUIRE(cap_pos != std::string::npos);
   CHECK(cap->find('#', cap_pos) == std::string::npos);
@@ -832,12 +852,13 @@ TEST_CASE("watch render: link budget shows loss discount and long sigma") {
   CHECK(line_widths_ok(uni, 118));
   const std::string uall = join_lines(uni);
   CHECK(uall.find("\xC3\x97" "0.90") != std::string::npos);
-  CHECK(uall.find("\xCF\x83" "L 4.2ms") != std::string::npos);
+  CHECK(uall.find("\xCF\x83" "L 4.2ms floss \xC3\x97" "0.90") !=
+        std::string::npos);
 
   const auto asc = render(conns, 118, 40);
   const std::string aall = join_lines(asc);
   CHECK(aall.find("x0.90") != std::string::npos);
-  CHECK(aall.find("sigL 4.2ms") != std::string::npos);
+  CHECK(aall.find("sigL 4.2ms floss x0.90") != std::string::npos);
   for (const unsigned char ch : aall) {
     if (ch == '\n') {
       continue;
@@ -852,9 +873,10 @@ TEST_CASE("watch render: link budget shows loss discount and long sigma") {
   const auto missing = render(conns, 118, 40);
   const std::string* sig = find_line(missing, "sigL -");
   REQUIRE(sig != nullptr);
+  CHECK(sig->find("sigL - floss x1.00") != std::string::npos);
   const std::string* title = find_line(missing, "LINK BUDGET");
   REQUIRE(title != nullptr);
-  CHECK(title->find("x1.00") != std::string::npos);
+  CHECK(title->find("x1.00") == std::string::npos);
 }
 
 TEST_CASE("watch render: link budget discount and long sigma colors") {
@@ -867,28 +889,33 @@ TEST_CASE("watch render: link budget discount and long sigma colors") {
   int bg = -1;
   int fg = -1;
   bool bold = false;
+  CellStyle st;
   const auto clean = render(conns, 118, 40, 0, 0, 0, false, true, false);
-  const std::string* title = find_line(clean, "LINK BUDGET");
-  REQUIRE(title != nullptr);
-  const std::size_t p = title->find("x1.00");
+  const std::string* sig_clean = find_line(clean, "sigL");
+  REQUIRE(sig_clean != nullptr);
+  const std::size_t p = sig_clean->find("x1.00");
   REQUIRE(p != std::string::npos);
-  REQUIRE(cell_at(*title, visible_col(*title, p), &ch, &bg, &fg, &bold));
+  REQUIRE(cell_at(*sig_clean, visible_col(*sig_clean, p), &ch, &bg, &fg,
+                  &bold));
   CHECK(ch == 'x');
   CHECK(fg == 255);
-  CHECK(bold);
+  CHECK_FALSE(bold);
+  REQUIRE(style_at(*sig_clean, "floss", 0, &st));
+  CHECK(st.fg == 244);
+  CHECK_FALSE(st.bold);
 
   conns[0].snap.slots[0].floss_scale = 0.90;
   const auto discounted = render(conns, 118, 40, 0, 0, 0, false, true, false);
-  const std::string* dtitle = find_line(discounted, "LINK BUDGET");
-  REQUIRE(dtitle != nullptr);
-  const std::size_t dp = dtitle->find("x0.90");
+  const std::string* dsig = find_line(discounted, "sigL");
+  REQUIRE(dsig != nullptr);
+  const std::size_t dp = dsig->find("x0.90");
   REQUIRE(dp != std::string::npos);
-  REQUIRE(cell_at(*dtitle, visible_col(*dtitle, dp), &ch, &bg, &fg, &bold));
+  REQUIRE(cell_at(*dsig, visible_col(*dsig, dp), &ch, &bg, &fg, &bold));
   CHECK(ch == 'x');
   CHECK(fg == 220);
-  CHECK(bold);
+  CHECK_FALSE(bold);
 
-  // σL 标签 muted, 值 bright + 粗体; 样本不足时的 - 也用 muted.
+  // σL 标签 muted, 值 bright 但不粗; 样本不足时的 - 也用 muted.
   const std::string* sig = find_line(discounted, "sigL");
   REQUIRE(sig != nullptr);
   const std::size_t sp = sig->find("sigL");
@@ -902,7 +929,7 @@ TEST_CASE("watch render: link budget discount and long sigma colors") {
   REQUIRE(cell_at(*sig, visible_col(*sig, vp), &ch, &bg, &fg, &bold));
   CHECK(ch == '4');
   CHECK(fg == 255);
-  CHECK(bold);
+  CHECK_FALSE(bold);
 
   conns[0].snap.slots[0].rtt_long_sigma_ms = -1.0;
   const auto missing = render(conns, 118, 40, 0, 0, 0, false, true, false);
@@ -915,6 +942,93 @@ TEST_CASE("watch render: link budget discount and long sigma colors") {
   REQUIRE(cell_at(*msig, visible_col(*msig, dash), &ch, &bg, &fg));
   CHECK(ch == '-');
   CHECK(fg == 244);
+}
+
+TEST_CASE("watch render: focus rows follow detail alarm weight policy") {
+  auto find_plain = [](const std::vector<std::string>& lines,
+                       const std::string& needle) -> const std::string* {
+    for (const std::string& line : lines) {
+      if (strip_sgr(line).find(needle) != std::string::npos) {
+        return &line;
+      }
+    }
+    return nullptr;
+  };
+  auto check_value = [](const std::vector<std::string>& lines,
+                        const std::string& needle, int value_off, int fg,
+                        bool bold) {
+    for (const std::string& raw : lines) {
+      const std::string plain = strip_sgr(raw);
+      const std::size_t pos = plain.find(needle);
+      if (pos == std::string::npos) {
+        continue;
+      }
+      CellStyle st;
+      const int col =
+          ga::watch::text_cols(plain.substr(0, pos)) + value_off;
+      REQUIRE(cell_at(raw, col, &st.ch, &st.bg, &st.fg, &st.bold));
+      CHECK(st.fg == fg);
+      CHECK(st.bold == bold);
+      return true;
+    }
+    return false;
+  };
+
+  Conn c = make_client("cli-focus-rule");
+  SlotSnapshot& s = c.snap.slots[0];
+  s.link_bo = 2;
+  s.paused_ms = 10;
+  s.cong_ms = 20;
+  s.rtt_ms = 30.0;
+  s.rtt_thr_ms = 22.0;
+  s.hbloss_pct = 12.5;
+  s.tx_mbps = 30.0;
+  s.floss_scale = 0.90;
+  s.rtt_long_sigma_ms = 4.2;
+  const auto lines = render({c}, 118, 40, 0, 0, 0, false, true, false);
+  const std::string* title = find_line(lines, "LINK BUDGET");
+  REQUIRE(title != nullptr);
+  CHECK(title->find("x0.90") == std::string::npos);
+  CHECK(check_value(lines, "BO 2", 3, 220, true));
+  CHECK(check_value(lines, "paused 10ms", 7, 220, false));
+  CHECK(check_value(lines, "cong 20ms", 5, 220, false));
+  CHECK(check_value(lines, "RTT    30ms", 7, 203, false));
+  CHECK(check_value(lines, "HBLOSS 12.5%", 7, 203, false));
+  CHECK(check_value(lines, "30.00 Mbps", 0, 255, false));
+  CHECK(check_value(lines, "150%", 0, 220, false));
+  const std::string* sig = find_plain(lines, "sigL 4.2ms floss x0.90");
+  REQUIRE(sig != nullptr);
+  CellStyle st;
+  REQUIRE(style_at(*sig, "floss", 0, &st));
+  CHECK(st.fg == 244);
+  CHECK_FALSE(st.bold);
+  const std::string sig_plain = strip_sgr(*sig);
+  const std::size_t disc_pos = sig_plain.find("x0.90");
+  REQUIRE(disc_pos != std::string::npos);
+  REQUIRE(cell_at(*sig, ga::watch::text_cols(sig_plain.substr(0, disc_pos)),
+                  &st.ch, &st.bg, &st.fg, &st.bold));
+  CHECK(st.fg == 220);
+  CHECK_FALSE(st.bold);
+
+  Conn n = make_client("cli-focus-normal");
+  n.snap.slots[0].link_bo = 0;
+  n.snap.slots[0].floss_scale = 1.0;
+  n.snap.slots[0].rtt_long_sigma_ms = 4.2;
+  const auto normal = render({n}, 118, 40, 0, 0, 0, false, true, false);
+  const std::string* ntitle = find_line(normal, "LINK BUDGET");
+  REQUIRE(ntitle != nullptr);
+  CHECK(ntitle->find("x1.00") == std::string::npos);
+  CHECK(check_value(normal, "BO 0", 3, 252, false));
+  const std::string* nsig = find_plain(normal, "sigL 4.2ms floss x1.00");
+  REQUIRE(nsig != nullptr);
+  const std::string nsig_plain = strip_sgr(*nsig);
+  const std::size_t ndisc = nsig_plain.find("x1.00");
+  REQUIRE(ndisc != std::string::npos);
+  REQUIRE(cell_at(*nsig,
+                  ga::watch::text_cols(nsig_plain.substr(0, ndisc)), &st.ch,
+                  &st.bg, &st.fg, &st.bold));
+  CHECK(st.fg == 255);
+  CHECK_FALSE(st.bold);
 }
 
 TEST_CASE("watch render: semantic colors and weights follow TUI language") {
@@ -931,7 +1045,7 @@ TEST_CASE("watch render: semantic colors and weights follow TUI language") {
   CHECK(st.fg == 45);
   CHECK(st.bold);
 
-  // 字段名灰, 主值白且粗, 次值百分比灰且不粗.
+  // TRAFFIC 标题行以下四行: 字段名灰不粗, 主值白不粗, 次值百分比灰不粗.
   const std::string* probe = find_line(lines, "135.00 Mbps");
   REQUIRE(probe != nullptr);
   REQUIRE(style_at(*probe, "probe R", 0, &st));
@@ -939,12 +1053,12 @@ TEST_CASE("watch render: semantic colors and weights follow TUI language") {
   CHECK_FALSE(st.bold);
   REQUIRE(style_at(*probe, "135.00 Mbps", 0, &st));
   CHECK(st.fg == 255);
-  CHECK(st.bold);
+  CHECK_FALSE(st.bold);
   REQUIRE(style_at(*probe, "100%", 0, &st));
   CHECK(st.fg == 244);
   CHECK_FALSE(st.bold);
 
-  // RTT 特殊值用语义色; base/thr 属于主行数值, 保持白色不加粗.
+  // RTT 特殊值用语义色但不粗; base/thr 保持白色不加粗.
   const std::string* rtt_row = find_line(lines, "base");
   REQUIRE(rtt_row != nullptr);
   REQUIRE(style_at(*rtt_row, "RTT", 0, &st));
@@ -952,7 +1066,7 @@ TEST_CASE("watch render: semantic colors and weights follow TUI language") {
   CHECK_FALSE(st.bold);
   REQUIRE(style_at(*rtt_row, "12ms", 0, &st));
   CHECK(st.fg == 78);
-  CHECK(st.bold);
+  CHECK_FALSE(st.bold);
   REQUIRE(style_at(*rtt_row, "base", 0, &st));
   CHECK(st.fg == 244);
   CHECK_FALSE(st.bold);
@@ -968,7 +1082,7 @@ TEST_CASE("watch render: semantic colors and weights follow TUI language") {
   CHECK_FALSE(st.bold);
   REQUIRE(style_at(*loss_row, "0.0%", 0, &st));
   CHECK(st.fg == 78);
-  CHECK(st.bold);
+  CHECK_FALSE(st.bold);
 
   // OVERVIEW 选中行粗体白, 未选中行普通白.
   const std::string* srv_row = nullptr;
@@ -992,6 +1106,18 @@ TEST_CASE("watch render: semantic colors and weights follow TUI language") {
   REQUIRE(style_at(*cli_row, "cli-game", 0, &st));
   CHECK(st.fg == 252);
   CHECK_FALSE(st.bold);
+  // 未选中行的行号也只是 muted 非粗, 不能沿用表头的 header 粗体.
+  {
+    const std::string plain_cli = strip_sgr(*cli_row);
+    const std::size_t name_pos = plain_cli.find("cli-game");
+    REQUIRE(name_pos != std::string::npos);
+    const int name_col = ga::watch::text_cols(plain_cli.substr(0, name_pos));
+    REQUIRE(cell_at(*cli_row, name_col - 2, &st.ch, &st.bg, &st.fg,
+                    &st.bold));
+    CHECK(st.ch == '2');
+    CHECK(st.fg == 244);
+    CHECK_FALSE(st.bold);
+  }
   // 未选中行的方向配色与 FOCUS 一致: TX/TX VOL 紫色, RX/RX VOL 蓝色.
   REQUIRE(style_at(*cli_row, "2.00M", 0, &st));
   CHECK(st.fg == 141);
@@ -1094,10 +1220,13 @@ TEST_CASE("watch render: all sizes use theme palette and non-bold structural lin
     bool width_ok = true;
     bool palette_ok = true;
     bool structural_bold = false;
+    bool chart_headers_bold = true;
     for (const auto& line : lines) {
       if (visible_width(line) != dims.first) {
         width_ok = false;
       }
+      const bool chart_header =
+          strip_sgr(line).find("CHART") != std::string::npos;
       std::vector<std::pair<int, bool>> styles;
       scan_line_styles(line, &styles);
       for (const auto& [fg, bold] : styles) {
@@ -1111,14 +1240,18 @@ TEST_CASE("watch render: all sizes use theme palette and non-bold structural lin
         if (!known) {
           palette_ok = false;
         }
-        if (bold && (fg == 238 || fg == 240 || fg == 242)) {
+        if (bold && (fg == 238 || fg == 240 || fg == 242) && !chart_header) {
           structural_bold = true;
+        }
+        if (chart_header && !bold) {
+          chart_headers_bold = false;
         }
       }
     }
     CHECK(width_ok);
     CHECK(palette_ok);
     CHECK_FALSE(structural_bold);
+    CHECK(chart_headers_bold);
     // 面板/分组标题在所有出现它的尺寸上都是 accent + 粗体.
     for (const char* title :
          {"OVERVIEW", "FOCUS", "CHART", "TRAFFIC", "LINK BUDGET", "DETAIL"}) {
@@ -1500,6 +1633,306 @@ TEST_CASE("watch render: detail normal values are not bold except carrier kind")
   check_detail_cell("flows 0/96", 6, 255, false);
   check_detail_cell("active 0/96", 7, 255, false);
   check_detail_cell("faketcp", 0, 255, true);
+}
+
+TEST_CASE("watch render: chart empty subtitle stays non-bold") {
+  std::vector<Conn> conns;
+  conns.push_back(make_client("cli-empty"));
+  conns[0].history[0].clear();
+  const auto lines = render(conns, 118, 40, 0, 0, 0, false, true, false);
+  const std::string* line = find_line(lines, "collecting samples...");
+  REQUIRE(line != nullptr);
+  CellStyle st;
+  REQUIRE(style_at(*line, "collecting samples...", 0, &st));
+  CHECK(st.fg == 244);
+  CHECK_FALSE(st.bold);
+  REQUIRE(style_at(*line, "CHART", 0, &st));
+  CHECK(st.fg == 45);
+  CHECK(st.bold);
+}
+
+TEST_CASE("watch render: detail alarm fields follow bold policy") {
+  struct Case {
+    const char* label;
+    const char* normal_value;
+    int normal_fg;
+    const char* alarm_value;
+    int alarm_fg;
+    bool alarm_bold;
+  };
+  // 重要告警/错误: 语义色 + 粗体. 普通告警/错误: 语义色非粗.
+  // 普通计数: 中性文本非粗 (flows/active 未满用亮白 255, 其余 text 252).
+  // 阈值字段正常档保留 good 绿 (78), 仍非粗.
+  const Case cases[] = {
+      // 重要告警/错误 (粗体).
+      {"flows", "0/96", 255, "96/96", 220, true},
+      {"active", "0/96", 255, "96/96", 220, true},
+      {"bo", "0", 252, "11", 220, true},     // TCP bo
+      {"bo", "0", 252, "22", 220, true},     // LINK bo
+      {"bko", "0", 252, "33", 220, true},
+      {"auth", "0", 252, "1", 203, true},
+      // RELAY 普通告警.
+      {"bad", "0", 252, "1", 220, false},
+      {"trunc", "0", 252, "2", 220, false},
+      {"expired", "0", 252, "3", 220, false},
+      {"unres", "0", 252, "4", 220, false},
+      {"sendfail", "0", 252, "5", 220, false},
+      {"bindfail", "0", 252, "6", 220, false},
+      // TCP 普通告警.
+      {"fail", "0", 252, "7", 220, false},
+      {"timeout", "0", 252, "8", 220, false},
+      {"full", "0", 252, "9", 220, false},
+      {"connfail", "0", 252, "10", 220, false},
+      {"retx", "0/0", 252, "11/2K", 220, false},
+      {"wlim", "0", 252, "12", 220, false},
+      {"throttle", "0", 252, "13", 220, false},
+      {"bad", "0", 252, "14", 220, false},
+      {"txsfail", "0", 252, "15", 220, false},
+      {"fderr", "0", 252, "16", 220, false},
+      {"fast", "0", 252, "17", 220, false},
+      {"ka", "1/0", 252, "3/1", 220, false},
+      {"unk", "0", 252, "18", 220, false},
+      // CARRIER 普通告警与阈值着色.
+      {"txfail", "0", 252, "19", 220, false},
+      {"bad", "0", 252, "20", 220, false},
+      {"trunc", "0", 252, "21", 220, false},
+      {"retx", "0", 252, "22", 220, false},
+      {"retxB", "0", 252, "2K", 220, false},
+      {"dup", "0", 252, "23", 220, false},
+      {"rtt", "12ms/11ms", 78, "30ms/25ms", 203, false},
+      {"closs", "0.0%", 78, "12.5%", 203, false},
+      {"rloss", "0.0%", 78, "4.0%", 220, false},
+      {"ploss", "0.0%", 78, "5.0%", 220, false},
+      {"hbloss", "0.0%", 78, "12.5%", 203, false},
+      // FEC 普通告警.
+      {"loss", "0.00%", 78, "12.50%", 203, false},
+      {"lost", "0", 252, "24", 220, false},
+      {"clamp", "0", 252, "25", 220, false},
+      {"drop", "0/0", 252, "26/27", 220, false},
+      // LINK 普通告警.
+      {"floss", "0.0%", 78, "12.5%", 203, false},
+      {"paused", "0ms", 252, "28ms", 220, false},
+      {"cong", "0ms", 252, "29ms", 220, false},
+      {"drop", "0/0", 252, "30/31", 220, false},
+      // ENTRY 普通告警.
+      {"ka", "2/0", 252, "4/1", 220, false},
+      {"noflow", "0", 252, "32", 220, false},
+      {"outer", "0", 252, "33", 220, false},
+      {"pad", "0", 252, "34", 220, false},
+      {"acceptfail", "0", 252, "35", 220, false},
+  };
+
+  auto detail_lines = [](const std::vector<std::string>& lines) {
+    std::vector<const std::string*> out;
+    bool started = false;
+    for (const std::string& line : lines) {
+      const std::string plain = strip_sgr(line);
+      if (!started) {
+        if (plain.find("DETAIL") == std::string::npos) {
+          continue;
+        }
+        started = true;
+      }
+      if (plain.find("redraw ") != std::string::npos) {
+        break;
+      }
+      out.push_back(&line);
+    }
+    return out;
+  };
+  auto check_value = [&](const std::vector<const std::string*>& dl,
+                         const std::string& label, const char* value, int fg,
+                         bool bold) {
+    const std::string needle = label + " " + value;
+    const int value_off = ga::watch::text_cols(label) + 1;
+    int matches = 0;
+    for (const std::string* raw : dl) {
+      const std::string plain = strip_sgr(*raw);
+      std::size_t pos = 0;
+      while ((pos = plain.find(needle, pos)) != std::string::npos) {
+        const std::size_t end = pos + needle.size();
+        const bool before_ok = pos == 0 || plain[pos - 1] == ' ';
+        const bool after_ok = end == plain.size() || plain[end] == ' ';
+        if (before_ok && after_ok) {
+          CellStyle st;
+          const int col =
+              ga::watch::text_cols(plain.substr(0, pos)) + value_off;
+          REQUIRE(cell_at(*raw, col, &st.ch, &st.bg, &st.fg, &st.bold));
+          CHECK(st.fg == fg);
+          CHECK(st.bold == bold);
+          ++matches;
+        }
+        ++pos;
+      }
+    }
+    return matches;
+  };
+
+  Conn alarm = make_client("cli-alarm");
+  SlotSnapshot& s = alarm.snap.slots[0];
+  s.relay_max = 96;
+  s.relay_flows = 96;
+  s.relay_bad = 1;
+  s.relay_trunc = 2;
+  s.relay_expired = 3;
+  s.relay_unresolved = 4;
+  s.relay_sendfail = 5;
+  s.relay_bindfail = 6;
+  s.tcp_max = 96;
+  s.tcp_active = 96;
+  s.tcp_fail = 7;
+  s.tcp_timeout = 8;
+  s.tcp_full = 9;
+  s.tcp_connfail = 10;
+  s.tcp_retx_frames = 11;
+  s.tcp_retx_bytes = 2048;
+  s.tcp_wlim = 12;
+  s.tcp_thr = 13;
+  s.tcp_bad = 14;
+  s.tcp_send_fail = 15;
+  s.tcp_fd_err = 16;
+  s.tcp_fast = 17;
+  s.tcp_ka_ok = 3;
+  s.tcp_ka_fail = 1;
+  s.tcp_unk = 18;
+  s.tcp_bo = 11;
+  s.tx_failed = 19;
+  s.rx_malformed = 20;
+  s.rx_truncated = 21;
+  s.cable_tx_retx = 22;
+  s.cable_tx_retx_bytes = 2048;
+  s.cable_rx_dups = 23;
+  s.rtt_ms = 30.0;
+  s.rtt_10s_ms = 25.0;
+  s.rtt_thr_ms = 22.0;
+  s.closs_pct = 12.5;
+  s.rloss_pct = 4.0;
+  s.ploss_pct = 5.0;
+  s.hbloss_pct = 12.5;
+  s.fec_loss_pct = 12.5;
+  s.fec_rx_blocks_lost = 24;
+  s.fec_rx_auth_fail = 1;
+  s.fec_config_clamped = 25;
+  s.blk_dropped = 26;
+  s.fec_drop_critical = 27;
+  s.fec_pace_bo = 33;
+  s.link_bo = 22;
+  s.floss_pct = 12.5;
+  s.paused_ms = 28;
+  s.cong_ms = 29;
+  s.relay_pace_drop_stream = 30;
+  s.relay_pace_drop_critical = 31;
+  s.socks_ka_ok = 4;
+  s.socks_ka_fail = 1;
+  s.relay_unknown = 32;
+  s.rx_outer_bad = 33;
+  s.tx_outer_pad = 34;
+  s.tcp_forward_acceptfail = 35;
+  const auto alarm_lines = render({alarm}, 120, 60, 0, 0, 0, false, true, false);
+  CHECK(join_lines(alarm_lines).find("full counters") != std::string::npos);
+  const auto adl = detail_lines(alarm_lines);
+  for (const Case& tc : cases) {
+    CHECK(check_value(adl, tc.label, tc.alarm_value, tc.alarm_fg,
+                      tc.alarm_bold) > 0);
+  }
+
+  Conn normal = make_client("cli-normal");
+  SlotSnapshot& n = normal.snap.slots[0];
+  n.relay_max = 96;
+  n.relay_flows = 0;
+  n.relay_bad = 0;
+  n.relay_trunc = 0;
+  n.relay_expired = 0;
+  n.relay_unresolved = 0;
+  n.relay_sendfail = 0;
+  n.relay_bindfail = 0;
+  n.tcp_max = 96;
+  n.tcp_active = 0;
+  n.tcp_fail = 0;
+  n.tcp_timeout = 0;
+  n.tcp_full = 0;
+  n.tcp_connfail = 0;
+  n.tcp_retx_frames = 0;
+  n.tcp_retx_bytes = 0;
+  n.tcp_wlim = 0;
+  n.tcp_thr = 0;
+  n.tcp_bad = 0;
+  n.tcp_send_fail = 0;
+  n.tcp_fd_err = 0;
+  n.tcp_fast = 0;
+  n.tcp_ka_ok = 1;
+  n.tcp_ka_fail = 0;
+  n.tcp_unk = 0;
+  n.tcp_bo = 0;
+  n.tx_failed = 0;
+  n.rx_malformed = 0;
+  n.rx_truncated = 0;
+  n.cable_tx_retx = 0;
+  n.cable_tx_retx_bytes = 0;
+  n.cable_rx_dups = 0;
+  n.rtt_ms = 12.0;
+  n.rtt_10s_ms = 11.0;
+  n.rtt_thr_ms = 22.0;
+  n.closs_pct = 0.0;
+  n.rloss_pct = 0.0;
+  n.ploss_pct = 0.0;
+  n.hbloss_pct = 0.0;
+  n.fec_loss_pct = 0.0;
+  n.fec_rx_blocks_lost = 0;
+  n.fec_rx_auth_fail = 0;
+  n.fec_config_clamped = 0;
+  n.blk_dropped = 0;
+  n.fec_drop_critical = 0;
+  n.fec_pace_bo = 0;
+  n.link_bo = 0;
+  n.floss_pct = 0.0;
+  n.paused_ms = 0;
+  n.cong_ms = 0;
+  n.relay_pace_drop_stream = 0;
+  n.relay_pace_drop_critical = 0;
+  n.socks_ka_ok = 2;
+  n.socks_ka_fail = 0;
+  n.relay_unknown = 0;
+  n.rx_outer_bad = 0;
+  n.tx_outer_pad = 0;
+  n.tcp_forward_acceptfail = 0;
+  const auto normal_lines =
+      render({normal}, 120, 60, 0, 0, 0, false, true, false);
+  CHECK(join_lines(normal_lines).find("full counters") != std::string::npos);
+  const auto ndl = detail_lines(normal_lines);
+  for (const Case& tc : cases) {
+    CHECK(check_value(ndl, tc.label, tc.normal_value, tc.normal_fg, false) >
+          0);
+  }
+
+  // faketcp/udp 是唯一允许普通值加粗的例外.
+  auto check_carrier_kind = [&](int cable_kind, const char* kind) {
+    Conn c = make_client("cli-kind");
+    c.snap.slots[0].cable_kind = cable_kind;
+    const auto lines = render({c}, 120, 60, 0, 0, 0, false, true, false);
+    const auto dl = detail_lines(lines);
+    bool found = false;
+    for (const std::string* raw : dl) {
+      const std::string plain = strip_sgr(*raw);
+      const std::size_t carrier = plain.find("CARRIER");
+      if (carrier == std::string::npos) {
+        continue;
+      }
+      const std::size_t pos = plain.find(kind, carrier + 8);
+      if (pos == std::string::npos) {
+        continue;
+      }
+      CellStyle st;
+      const int col = ga::watch::text_cols(plain.substr(0, pos));
+      REQUIRE(cell_at(*raw, col, &st.ch, &st.bg, &st.fg, &st.bold));
+      CHECK(st.fg == 255);
+      CHECK(st.bold);
+      found = true;
+    }
+    CHECK(found);
+  };
+  check_carrier_kind(1, "faketcp");
+  check_carrier_kind(0, "udp");
 }
 
 TEST_CASE("watch render: ascii and color fallbacks") {

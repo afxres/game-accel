@@ -602,7 +602,7 @@ void build_chart_panel(std::vector<std::string>* out, const RenderCtx& ctx,
       right_parts = make_parts(1, false);
     }
   }
-  panel_top_parts(out, th, gl, cols, title, right_parts);
+  panel_top_parts(out, th, gl, cols, title, right_parts, true);
 
   const double ymin = 0.0;
   const double min_axis = rate_metric ? 0.01 : 1.0;
