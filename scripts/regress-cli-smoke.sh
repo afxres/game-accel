@@ -58,6 +58,8 @@ expect_status 2 "$BIN" tunnel-client --peer 127.0.0.1:1 \
 grep -q "accessible by owner only" "$TMP/err" ||
   fail "insecure psk file error message missing"
 expect_status 2 "$BIN" keygen --out
+expect_status 2 "$BIN" keygen --bogus
+expect_status 1 "$BIN" keygen --out "$TMP/no-such-dir/psk"
 
 # --tcp 的前置条件必须显式报错: 客户端要 --socks5, 服务端要 --relay.
 expect_status 2 "$BIN" tunnel-client --peer 127.0.0.1:1 --tcp \
@@ -72,6 +74,8 @@ grep -q -- "--tcp on the server requires --relay" "$TMP/err" ||
 expect_status 0 "$BIN" stats-sim --table
 expect_status 0 "$BIN" stats-sim --trace --seconds 0.05 --rate-kbps 5000 \
   --shard-bytes 200 --loss 0.1 --burst 1.4 --k 6 --seed 7
+expect_status 0 "$BIN" stats-sim --trace --seconds 1.2 --rate-kbps 5000 \
+  --shard-bytes 200 --loss 0.1 --burst 1.4 --k 6 --seed 7
 expect_status 2 "$BIN" stats-sim
 expect_status 2 "$BIN" stats-sim --table --loss 1.0
 expect_status 2 "$BIN" stats-sim --table --rate-kbps 0
@@ -80,17 +84,64 @@ expect_status 2 "$BIN" stats-sim --bogus
 # FEC 离线台: 最短的一轮, 以及参数非法.
 expect_status 0 "$BIN" fec-sim --seconds 0.02 --m 1 --loss 0.1 \
   --rate-kbps 2000 --pkt-size 120
+expect_status 0 "$BIN" fec-sim --seconds 0.02 --k 2 --m 0 --loss 0.02 \
+  --burst 1.0 --rate-kbps 1000 --pkt-size 120 --interleave 2 --ilv-table
+expect_status 0 "$BIN" fec-sim --seconds 0.02 --k 2 --m 1 --loss 0.05 \
+  --rate-kbps 1000 --pkt-size 120 --layered
+expect_status 0 "$BIN" fec-sim --seconds 20 --k 2 --m 1 --loss 0.05 \
+  --burst 1.0 --rate-kbps 1000 --pkt-size 120 --feedback --fb-ms 25 \
+  --one-way-ms 5
 expect_status 2 "$BIN" fec-sim --k 0
+expect_status 2 "$BIN" fec-sim --seconds 0.02 --feedback --rate-kbps 1000 \
+  --line-kbps 500
+expect_status 2 "$BIN" fec-sim --seconds 0.02 --k 16 --layered --m 20
 
 # 需要 root 的入口只验"参数不对就退出": 它们在 open() 之前就返回 2.
 expect_status 2 "$BIN" raw-listen
 expect_status 2 "$BIN" raw-listen --bogus
+expect_status 2 "$BIN" raw-listen --port 0
 expect_status 2 "$BIN" raw-probe
+expect_status 2 "$BIN" raw-probe --bogus
+expect_status 2 "$BIN" raw-probe --peer bad
 expect_status 2 "$BIN" tcp-accept
+expect_status 2 "$BIN" tcp-accept --bogus
+expect_status 2 "$BIN" tcp-accept --port 0
 expect_status 2 "$BIN" tcp-connect
+expect_status 2 "$BIN" tcp-connect --bogus
+expect_status 2 "$BIN" tcp-connect --peer bad
 expect_status 2 "$BIN" socks-probe
 expect_status 2 "$BIN" socks-probe probe
 expect_status 2 "$BIN" socks-probe echo
+expect_status 2 "$BIN" socks-probe --bogus
+expect_status 2 "$BIN" socks-probe probe --proxy bad --target 127.0.0.1:1
+expect_status 2 "$BIN" socks-probe probe --proxy 127.0.0.1:1 --target bad
+expect_status 2 "$BIN" socks-probe probe --proxy 127.0.0.1:1 \
+  --target 127.0.0.1:1 --count 10000
+expect_status 2 "$BIN" socks-probe probe --proxy 127.0.0.1:1 \
+  --target 127.0.0.1:1 --bogus
+expect_status 2 "$BIN" socks-probe echo --bogus
+expect_status 1 "$BIN" socks-probe probe --proxy 127.0.0.1:1 \
+  --target 127.0.0.1:9 --count 1 --interval 0
+grep -q "connect .* failed" "$TMP/err" ||
+  fail "socks-probe connect failure message missing"
+
+# 参数错误与超时路径.
+expect_status 2 "$BIN" udp-echo --bogus
+expect_status 2 "$BIN" udp-echo
+expect_status 2 "$BIN" udp-echo --peer bad-address
+if "$BIN" udp-echo --peer 127.0.0.1:1 --count 1 \
+  >"$TMP/udp-timeout.log" 2>&1 &&
+  grep -q "done: 1 sent, 1 lost" "$TMP/udp-timeout.log"; then
+  :
+else
+  fail "udp-echo timeout path (1 sent, 1 lost)"
+fi
+
+# socks-probe echo 的正常退出与非法绑定地址.
+expect_status 0 "$BIN" socks-probe echo --port 30425 --seconds 0
+expect_status 1 "$BIN" socks-probe echo --port 30425 --bind bad --seconds 1
+grep -q "bind .* failed" "$TMP/err" ||
+  fail "socks-probe echo bind failure message missing"
 
 # udp-echo 的本机回环: 服务端和客户端都是这条命令自己, 不需要 root.
 ok=0

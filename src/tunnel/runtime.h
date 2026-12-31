@@ -46,6 +46,20 @@ inline constexpr int kMaxIdleWaitMs = 250;
 // 内容的行为指纹. 这里只改发送时刻 (150-400ms), 不改内容 — 重传必须逐字节相同.
 double retry_jitter_ms(double lo, double hi);
 
+// 客户端进程内重连的退避: 1s 起, 30s 封顶, ±20% 抖动.
+// 正常建立过的会话断开后立即重连; 连续失败才退避. 纯函数便于单测.
+inline constexpr int kReconnectMinMs = 1000;
+inline constexpr int kReconnectMaxMs = 30000;
+
+struct ReconnectPlan {
+  int backoff_ms = 0;
+  double wait_lo_ms = 0.0;
+  double wait_hi_ms = 0.0;
+};
+
+ReconnectPlan next_reconnect_plan(bool prev_established,
+                                  int current_backoff_ms);
+
 // 路径身份只取对端 IP (不含端口): 客户端重连换源端口, 服务端 worker 复用,
 // 但同一 IP 仍是同一条路径. 不同 IP 才重置容量估计.
 std::string peer_path_key(const sockaddr_storage& addr);

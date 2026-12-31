@@ -81,6 +81,21 @@ struct FecDecision {
 //   这些是"请求合理但超了物理上限", 拒绝会把一条本来能用的隧道挡在门外.
 FecDecision decide_fec_params(const FecParams& req);
 
+// 服务端会话选项裁决: 解码 + decide_fec_params + tcp 能力检查, 并把结果
+// 编成握手回显. 纯函数, 不碰会话状态; 调用方据此更新自己的 fec/tcp 状态.
+struct ServerOptsDecision {
+  bool ok = false;
+  std::array<std::uint8_t, ga::crypto::kSessionOptLen> reply{};
+  std::string error;
+  std::string note;
+  FecParams effective{};
+  bool tcp = false;
+};
+
+ServerOptsDecision evaluate_server_session_opts(
+    const std::array<std::uint8_t, ga::crypto::kSessionOptLen>& req,
+    bool server_has_tcp);
+
 // rekey 不重新协商 FEC: 新代沿用当前块层的全部参数, 所以 12 字节会话选项必须
 // 全零. 响应方用 accept_zero_session_opts 拒绝非零 INIT, 发起方用
 // session_opts_all_zero 判断服务端回显. 规则只写在 wire 这一处, 两端不会

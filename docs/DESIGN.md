@@ -140,6 +140,7 @@ src/tools/format.*           速率文本自动单位 (Kbps/Mbps), 累计流量�
 src/monitor/monitor.*        本地监控快照结构, GAW1 线格式与编解码 (同版本)
 src/monitor/hub.*            进程内槽位快照 hub + 只读 Unix socket 推送线程
 src/tools/watch.*            `ga watch` 客户端: 自动发现, 仪表盘 TUI (overview/focus/chart/detail) 与 --once/--recent-average
+src/tools/watch_conn.*       watch 的连接帧读写/重连/头解析 (单测用 socketpair 直接覆盖 framing 错误)
 src/tools/watch_render.*     面板渲染入口 (render_tui / render_once_lines)
 src/tools/watch_render_common.* 面板共用: 行缓冲/边框/数值格式/指标映射
 src/tools/watch_render_internal.h  watch_render_*.cpp 内部共享件

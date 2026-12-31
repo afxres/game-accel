@@ -268,3 +268,53 @@ TEST_CASE("fec opts: 空输出指针与多项夹住备注拼接") {
   CHECK(d.note.find("; ") != std::string::npos);
   CHECK(d.note.find("shard-max") != std::string::npos);
 }
+
+TEST_CASE("fec opts: 服务端选项裁决覆盖非法/夹住/tcp 能力") {
+  using ga::wire::evaluate_server_session_opts;
+  std::array<std::uint8_t, ga::crypto::kSessionOptLen> raw{};
+
+  raw.fill(0xFF);
+  const auto malformed = evaluate_server_session_opts(raw, false);
+  CHECK_FALSE(malformed.ok);
+  CHECK(malformed.error == "session options malformed");
+
+  FecParams off = base();
+  off.enabled = false;
+  ga::wire::encode_fec_params(off, &raw);
+  const auto disabled = evaluate_server_session_opts(raw, false);
+  CHECK(disabled.ok);
+  CHECK_FALSE(disabled.effective.enabled);
+  CHECK_FALSE(disabled.tcp);
+
+  FecParams crit = base();
+  crit.cls = kClassCritical;
+  crit.k = 6;
+  crit.max_m = 9;
+  crit.shard_max = 9999;
+  crit.tcp = true;
+  ga::wire::encode_fec_params(crit, &raw);
+  const auto no_tcp = evaluate_server_session_opts(raw, false);
+  CHECK_FALSE(no_tcp.ok);
+  CHECK(no_tcp.error.find("--tcp") != std::string::npos);
+
+  const auto clamped = evaluate_server_session_opts(raw, true);
+  REQUIRE(clamped.ok);
+  CHECK(clamped.tcp);
+  CHECK(clamped.effective.max_m == 3);
+  CHECK(clamped.effective.shard_max == ga::wire::kMaxShardBody);
+  CHECK(clamped.note.find("max-m") != std::string::npos);
+  CHECK(clamped.note.find("shard-max") != std::string::npos);
+  FecParams echoed;
+  REQUIRE(ga::wire::decode_fec_params(clamped.reply, &echoed));
+  CHECK(echoed.tcp);
+  CHECK(echoed.cls == kClassCritical);
+  CHECK(echoed.max_m == 3);
+  CHECK(echoed.shard_max == ga::wire::kMaxShardBody);
+
+  FecParams zero_k = base();
+  zero_k.k = 0;
+  ga::wire::encode_fec_params(zero_k, &raw);
+  const auto invalid = evaluate_server_session_opts(raw, true);
+  CHECK_FALSE(invalid.ok);
+  CHECK(invalid.error.find("k must") != std::string::npos);
+}

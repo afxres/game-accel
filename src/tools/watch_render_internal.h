@@ -164,6 +164,12 @@ Style loss_style(double pct, const Styles& st);
 void build_top_bar(std::vector<std::string>* out, const RenderCtx& ctx);
 void build_overview(std::vector<std::string>* out, const RenderCtx& ctx,
                     std::size_t disp_n, std::size_t win_start);
+void append_bar(UiLine* l, int width, double frac, Style bar_style, int bg,
+                const Styles& st, const Glyphs& gl);
+void focus_bar_row(UiLine* l, int label_w, const std::string& label,
+                   const std::string& value, double frac, Style bar_style,
+                   double pct, const std::string& tail, int tail_w, int bg,
+                   const Styles& st, const Glyphs& gl);
 void build_focus(std::vector<std::string>* out, const RenderCtx& ctx);
 void build_chart(std::vector<std::string>* out, const RenderCtx& ctx,
                  int plot_h);
@@ -173,6 +179,8 @@ void build_chart_tiles(std::vector<std::string>* out, const RenderCtx& ctx,
                        int total_height);
 void build_chart_stack(std::vector<std::string>* out, const RenderCtx& ctx,
                        int total_height, int rows);
+std::string strip_first_col(const std::string& s);
+std::string strip_last_col(const std::string& s);
 // DETAIL 布局先于图表高度预算: 返回 0 表示当前尺寸下不显示 DETAIL.
 struct DetailLayoutInfo {
   int height = 0;

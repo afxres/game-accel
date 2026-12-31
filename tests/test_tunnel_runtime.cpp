@@ -284,4 +284,29 @@ TEST_SUITE("tunnel_runtime") {
 
     CHECK_FALSE(ga::tunnel::consume_feedback({}, tx, rx, 0));
   }
+
+  TEST_CASE("next_reconnect_plan 按已建立与连续失败退避") {
+    using ga::tunnel::kReconnectMaxMs;
+    using ga::tunnel::kReconnectMinMs;
+    using ga::tunnel::next_reconnect_plan;
+    const auto fresh = next_reconnect_plan(true, 5000);
+    CHECK(fresh.backoff_ms == 0);
+    CHECK(fresh.wait_lo_ms == doctest::Approx(0.0));
+    CHECK(fresh.wait_hi_ms == doctest::Approx(0.0));
+
+    const auto first = next_reconnect_plan(false, 0);
+    CHECK(first.backoff_ms == kReconnectMinMs);
+    CHECK(first.wait_lo_ms == doctest::Approx(800.0));
+    CHECK(first.wait_hi_ms == doctest::Approx(1200.0));
+
+    const auto second = next_reconnect_plan(false, 1000);
+    CHECK(second.backoff_ms == 2000);
+    CHECK(second.wait_lo_ms == doctest::Approx(1600.0));
+    CHECK(second.wait_hi_ms == doctest::Approx(2400.0));
+
+    const auto capped = next_reconnect_plan(false, 20000);
+    CHECK(capped.backoff_ms == kReconnectMaxMs);
+    CHECK(next_reconnect_plan(false, kReconnectMaxMs).backoff_ms ==
+          kReconnectMaxMs);
+  }
 }

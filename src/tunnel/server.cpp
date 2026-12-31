@@ -879,34 +879,23 @@ void ServerSession::on_handshake(std::span<const std::uint8_t> dg,
       // 非法就拒绝整条会话并指出是哪一项, 超上限就夹住并回显实际值.
       pending->set_negotiator(
           [&](const std::array<uint8_t, ga::crypto::kSessionOptLen>& req) {
+            const ga::wire::ServerOptsDecision d =
+                ga::wire::evaluate_server_session_opts(req, args.tcp);
             ga::crypto::OptsDecision out;
-            ga::wire::FecParams want;
-            if (!ga::wire::decode_fec_params(req, &want)) {
-              out.ok = false;
-              out.error = "session options malformed";
-              return out;
-            }
-            const ga::wire::FecDecision d = ga::wire::decide_fec_params(want);
+            out.ok = d.ok;
+            out.error = d.error;
+            out.reply = d.reply;
             if (!d.ok) {
-              out.ok = false;
-              out.error = d.error;
               return out;
             }
-            if (want.tcp && !args.tcp) {
-              out.ok = false;
-              out.error = "tcp: server must run with --tcp";
-              return out;
-            }
-            tcp_session = want.tcp;
+            tcp_session = d.tcp;
             if (!d.note.empty()) {
               std::printf("[%s] fec params clamped: %s\n", tag.c_str(),
                           d.note.c_str());
               std::fflush(stdout);
             }
-            ga::wire::encode_fec_params(d.effective, &out.reply);
             fec_session = d.effective;
             fec_known = true;
-            out.ok = true;
             return out;
           });
     }

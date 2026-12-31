@@ -382,3 +382,58 @@ TEST_CASE("SendPacer 未启用与空帧/零批量入队保护") {
   s.enqueue(frame(100, 0xD0, SendClass::kStream), 0);
   CHECK(s.next_deadline_ns(0) == std::numeric_limits<std::int64_t>::max());
 }
+
+TEST_CASE("SendPacer 死线边界, 共享预算 flush 与刚发送 stream 的 RTT 样本") {
+  // 令牌已够: 死线就是当前时刻.
+  SendPacer p;
+  p.configure(cfg_for(8'000'000.0), 0);
+  p.enqueue(frame(100, 0xE1, SendClass::kStream), 0);
+  CHECK(p.next_deadline_ns(1'000'000'000LL) == 1'000'000'000LL);
+
+  // 极小 deficit 的等待时间不足 1ns 时按 1ns 向上取整.
+  PaceConfig fast = cfg_for(1.0e12);
+  fast.initial_bps = 1.0e12;
+  fast.min_bps = 1.0e12;
+  fast.max_bps = 1.0e12;
+  fast.stream_share = 1.0;
+  SendPacer f;
+  f.configure(fast, 0);
+  f.enqueue(frame(1, 0xE2, SendClass::kStream), 0);
+  CHECK(f.next_deadline_ns(0) == 1);
+
+  // 当前时刻已贴近 int64 上限, 算出的唤醒点溢出时退回 block 期限(这里无上限).
+  // 先让令牌为空, 再把 now 推到接近上限, 使 now + wait 溢出.
+  PaceConfig tiny = cfg_for(1'000.0);
+  tiny.initial_bps = 1'000.0;
+  tiny.min_bps = 1'000.0;
+  tiny.max_bps = 1'000.0;
+  tiny.min_queue_bytes = 64 * 1024;
+  tiny.max_queue_bytes = 64 * 1024;
+  SendPacer t;
+  t.configure(tiny, 0);
+  t.enqueue(frame(10000, 0xE3, SendClass::kStream), 0);
+  CHECK(t.next_deadline_ns(std::numeric_limits<std::int64_t>::max() - 1000) ==
+        std::numeric_limits<std::int64_t>::max());
+
+  // 共享预算: flush 时把已发 critical 字节记进 LinkBudget.
+  auto budget = std::make_shared<ga::wire::LinkBudget>();
+  budget->configure(ga::wire::LinkBudget::default_config(), 0);
+  SendPacer shared;
+  shared.configure(cfg_for(8'000'000.0), 0, budget);
+  shared.enqueue(frame(100, 0xE4, SendClass::kCritical), 0);
+  std::vector<std::vector<std::uint8_t>> out;
+  shared.flush(&out);
+  REQUIRE(out.size() == 1);
+  budget->tick(100'000'000LL);
+  CHECK(budget->critical_recent_bps() > 0.0);
+
+  // stream 刚发过(队列已空)时, RTT 样本仍被视为活跃 stream 的样本.
+  SendPacer r;
+  r.configure(cfg_for(8'000'000.0), 0);
+  r.enqueue(frame(100, 0xE5, SendClass::kStream), 0);
+  std::vector<std::vector<std::uint8_t>> sent;
+  r.poll(1'000'000'000LL, &sent);
+  REQUIRE(sent.size() == 1);
+  r.on_rtt_sample(100'000'000LL, 1'050'000'000LL);
+  CHECK(r.stats().rate_bps == doctest::Approx(8'000'000.0));
+}

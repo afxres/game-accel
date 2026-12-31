@@ -77,15 +77,6 @@ using ga::net::kMaxDatagram;
 using ga::util::steady_ms;
 using ga::util::steady_ns;
 
-namespace {
-
-// 客户端进程内重连的退避: 1s 起, 30s 封顶, ±20% 抖动 (见 cmd_tunnel_client).
-// 成功建立会话后清零, 所以"业务闲时到点断开"的第一次重连是立即发生的.
-constexpr int kReconnectMinMs = 1000;
-constexpr int kReconnectMaxMs = 30000;
-
-}  // namespace
-
 // 客户端一次会话尝试的结局. 代理/映射模式下 kRetry 走进程内重连 (重新解析
 // --peer, 重新握手, 重建线缆); 只有启动/配置类不可恢复错误才 kFatal 退进程.
 enum class SessionEnd { kProbeDone, kRetry, kFatal };
@@ -2125,19 +2116,13 @@ int TunnelClient::run(int argc, char** argv, const char* build_rev) {
     } else if (attempt > 1) {
       // 刚正常断开 (业务闲时/对端失联)
       // 的会话立即重连; 连续失败才退避.
-      if (prev_established) {
-        reconnect_backoff_ms = 0;
-      } else if (reconnect_backoff_ms == 0) {
-        reconnect_backoff_ms = kReconnectMinMs;
-      } else {
-        reconnect_backoff_ms =
-            std::min(reconnect_backoff_ms * 2, kReconnectMaxMs);
-      }
-      const int wait_ms =
-          reconnect_backoff_ms == 0
-              ? 0
-              : static_cast<int>(retry_jitter_ms(reconnect_backoff_ms * 0.8,
-                                                 reconnect_backoff_ms * 1.2));
+      const ReconnectPlan plan =
+          next_reconnect_plan(prev_established, reconnect_backoff_ms);
+      reconnect_backoff_ms = plan.backoff_ms;
+      const int wait_ms = plan.backoff_ms == 0
+                              ? 0
+                              : static_cast<int>(retry_jitter_ms(
+                                    plan.wait_lo_ms, plan.wait_hi_ms));
       std::printf("reconnecting (attempt %d)", attempt);
       if (wait_ms > 0) {
         std::printf(" in %.1f s", static_cast<double>(wait_ms) / 1000.0);

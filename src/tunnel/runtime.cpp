@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -33,6 +34,22 @@ double retry_jitter_ms(double lo, double hi) {
   static thread_local std::mt19937_64 rng{std::random_device{}()};
   std::uniform_real_distribution<double> dist(lo, hi);
   return dist(rng);
+}
+
+ReconnectPlan next_reconnect_plan(bool prev_established,
+                                  int current_backoff_ms) {
+  ReconnectPlan plan;
+  if (prev_established) {
+    return plan;
+  }
+  if (current_backoff_ms == 0) {
+    plan.backoff_ms = kReconnectMinMs;
+  } else {
+    plan.backoff_ms = std::min(current_backoff_ms * 2, kReconnectMaxMs);
+  }
+  plan.wait_lo_ms = static_cast<double>(plan.backoff_ms) * 0.8;
+  plan.wait_hi_ms = static_cast<double>(plan.backoff_ms) * 1.2;
+  return plan;
 }
 
 // 路径身份只取对端 IP (不含端口): 客户端重连换源端口, 服务端 worker 复用,

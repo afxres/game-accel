@@ -769,3 +769,230 @@ TEST_SUITE("block link malformed") {
   }
 }
 
+TEST_SUITE("block link edges") {
+  TEST_CASE("receiver late/mismatch/replay/outer-shard rejection paths") {
+    SessionPair f;
+    REQUIRE(f.ready);
+    BlockConfig cfg = base_cfg();
+    cfg.k = 2;
+    cfg.m = 0;
+    cfg.max_m = 0;
+    cfg.reassembly_ns = 60'000'000;
+    BlockSender snd(f.tx.get(), cfg);
+    ga::wire::BlockReceiver rx(f.rx.get(), cfg);
+    const std::vector<std::uint8_t> payload(100, 0x5a);
+    std::vector<std::vector<std::uint8_t>> dgs;
+    snd.add(payload, 0);
+    REQUIRE(snd.flush(0, &dgs) > 0);
+    REQUIRE(dgs.size() == 2);
+    std::vector<std::uint8_t> out;
+    std::uint32_t bid = 0;
+    REQUIRE_FALSE(rx.feed(dgs[0], 0, &out, &bid));
+    CHECK(rx.holds_session(f.rx.get()));
+    CHECK_FALSE(rx.holds_session(nullptr));
+    REQUIRE(rx.feed(dgs[1], 0, &out, &bid));
+    REQUIRE(out == payload);
+    rx.poll(120'000'000);
+
+    ga::fec::ShardHeader h;
+    h.cls = ga::fec::kClassStream;
+    h.block_id = bid;
+    h.index = 0;
+    h.k = 2;
+    h.m = 0;
+    h.plain_len = 101;
+    std::vector<std::uint8_t> body(8, 0x11);
+    const std::uint64_t mal_before = rx.stats().rx_shards_malformed;
+    CHECK_FALSE(rx.feed(h, body, f.rx.get(), 1'000'000, &out, &bid));
+    CHECK(rx.stats().rx_shards_malformed == mal_before + 1);
+
+    // 新的高块号让重放窗口前移, 再投一个窗口外的单片必须被拒.
+    ga::wire::BlockIdSpace ids;
+    ids.next = 10000;
+    BlockSender hi(f.tx.get(), cfg, &ids);
+    hi.add(payload, 2'000'000);
+    std::vector<std::vector<std::uint8_t>> hi_dgs;
+    REQUIRE(hi.flush(2'000'000, &hi_dgs) > 0);
+    REQUIRE(hi_dgs.size() == 2);
+    CHECK_FALSE(rx.feed(hi_dgs[0], 2'000'000, &out, &bid));
+    REQUIRE(rx.feed(hi_dgs[1], 2'000'000, &out, &bid));
+    const std::uint64_t late_before = rx.stats().rx_shards_late;
+    h.block_id = 1;
+    h.plain_len = 100;
+    CHECK_FALSE(rx.feed(h, body, f.rx.get(), 2'000'001, &out, &bid));
+    CHECK(rx.stats().rx_shards_late == late_before + 1);
+
+    // 外层头是 shard 但内层片头解析失败: 计入 outer_bad 与 malformed.
+    SessionPair f2;
+    REQUIRE(f2.ready);
+    ga::wire::BlockReceiver rx2(f2.rx.get(), cfg);
+    std::array<std::uint8_t, ga::fec::kShardHeaderLen> bad_inner{};
+    std::array<std::uint8_t, ga::crypto::kOuterHdrLen> hdr{};
+    REQUIRE(f2.tx->seal_shard_header(bad_inner, hdr));
+    std::vector<std::uint8_t> dg(hdr.begin(), hdr.end());
+    dg.push_back(0x01);
+    CHECK_FALSE(rx2.feed(dg, 0, &out, &bid));
+    CHECK(rx2.stats().rx_shards_malformed == 1);
+    CHECK(f2.rx->stats().rx_outer_bad == 1);
+
+    // 对端发送边界已推进后, 低于边界的未知块按迟到处理.
+    SessionPair f3;
+    REQUIRE(f3.ready);
+    ga::wire::BlockReceiver rx3(f3.rx.get(), cfg);
+    rx3.note_peer_sent_through(5, 0, 0);
+    rx3.poll(cfg.reassembly_ns);
+    h.block_id = 1;
+    CHECK_FALSE(rx3.feed(h, body, f3.rx.get(), cfg.reassembly_ns, &out, &bid));
+    CHECK(rx3.stats().rx_shards_late == 1);
+    CHECK(rx3.stats().rx_shards_malformed == 0);
+  }
+
+  TEST_CASE("receiver tiny block and plain_len overflow auth/malformed paths") {
+    SessionPair f;
+    REQUIRE(f.ready);
+    BlockConfig cfg = base_cfg();
+    cfg.k = 1;
+    cfg.m = 0;
+    cfg.max_m = 0;
+    ga::wire::BlockReceiver rx(f.rx.get(), cfg);
+    ga::fec::ShardHeader h;
+    h.cls = ga::fec::kClassStream;
+    h.block_id = 5;
+    h.index = 0;
+    h.k = 1;
+    h.m = 0;
+    h.plain_len = 8;
+    std::vector<std::uint8_t> body(8, 0x5a);
+    std::vector<std::uint8_t> out;
+    std::uint32_t bid = 0;
+    CHECK_FALSE(rx.feed(h, body, f.rx.get(), 0, &out, &bid));
+    CHECK(rx.stats().rx_auth_fail == 1);
+    CHECK(rx.stats().rx_blocks == 1);
+
+    SessionPair f2;
+    REQUIRE(f2.ready);
+    ga::wire::BlockReceiver rx2(f2.rx.get(), cfg);
+    std::array<std::uint8_t, 4> padded{};
+    std::array<std::uint8_t, 20> sealed{};
+    ga::fec::ShardHeader h2;
+    h2.cls = ga::fec::kClassStream;
+    h2.block_id = 7;
+    h2.index = 0;
+    h2.k = 1;
+    h2.m = 0;
+    h2.plain_len = 100;
+    std::array<std::uint8_t, 9> aad{};
+    ga::fec::block_aad(h2, &aad);
+    REQUIRE(f2.tx->seal_block(h2.block_id, aad, padded, sealed.data()));
+    std::vector<std::uint8_t> body2(sealed.begin(), sealed.end());
+    CHECK_FALSE(rx2.feed(h2, body2, f2.rx.get(), 0, &out, &bid));
+    CHECK(rx2.stats().rx_shards_malformed == 1);
+    CHECK(rx2.stats().rx_blocks == 1);
+  }
+
+  TEST_CASE("receiver evicts oldest active slot when all 256 slots are busy") {
+    SessionPair f;
+    REQUIRE(f.ready);
+    BlockConfig cfg = base_cfg();
+    cfg.k = 2;
+    cfg.m = 0;
+    cfg.max_m = 0;
+    ga::wire::BlockReceiver rx(f.rx.get(), cfg);
+    std::vector<std::uint8_t> body(8, 0x5a);
+    std::vector<std::uint8_t> out;
+    std::uint32_t bid = 0;
+    ga::fec::ShardHeader h;
+    h.cls = ga::fec::kClassStream;
+    h.index = 0;
+    h.k = 2;
+    h.m = 0;
+    h.plain_len = 8;
+    for (std::uint32_t id = 0; id < 257; ++id) {
+      h.block_id = id;
+      CHECK_FALSE(rx.feed(h, body, f.rx.get(), 0, &out, &bid));
+    }
+    CHECK(rx.stats().rx_evicted == 1);
+  }
+
+  TEST_CASE("receiver record_receipt skips block below settled boundary") {
+    SessionPair f;
+    REQUIRE(f.ready);
+    BlockConfig cfg = base_cfg();
+    cfg.k = 2;
+    cfg.m = 0;
+    cfg.max_m = 0;
+    cfg.reassembly_ns = 60'000'000;
+    BlockSender snd(f.tx.get(), cfg);
+    ga::wire::BlockReceiver rx(f.rx.get(), cfg);
+    const std::vector<std::uint8_t> payload(100, 0x5a);
+    std::vector<std::vector<std::uint8_t>> dgs;
+    snd.add(payload, 0);
+    REQUIRE(snd.flush(0, &dgs) > 0);
+    REQUIRE(dgs.size() == 2);
+    std::vector<std::uint8_t> out;
+    std::uint32_t bid = 0;
+    REQUIRE_FALSE(rx.feed(dgs[0], 0, &out, &bid));
+    REQUIRE(rx.feed(dgs[1], 0, &out, &bid));
+
+    // 在把对端发送边界推进到 5 之前先开一个 id=1 的半块, 让它在 poll 时
+    // 因低于边界被结算; 后续 finalize 时 record_receipt 必须跳过已结算区.
+    snd.add(payload, 10'000'000);
+    std::vector<std::vector<std::uint8_t>> dgs1;
+    REQUIRE(snd.flush(10'000'000, &dgs1) > 0);
+    REQUIRE(dgs1.size() == 2);
+    CHECK_FALSE(rx.feed(dgs1[0], 10'000'000, &out, &bid));
+
+    rx.note_peer_sent_through(5, 0, 0);
+    rx.poll(cfg.reassembly_ns);
+    const Feedback fb = rx.wire_feedback(cfg.reassembly_ns, 0, 0);
+    CHECK(fb.settled_through_stream == 5);
+    rx.poll(cfg.reassembly_ns * 2 + 1);
+    CHECK(rx.stats().rx_settled == 2);
+  }
+
+  TEST_CASE("sender deferred cap flush, stalled block id and setters") {
+    SessionPair f;
+    REQUIRE(f.ready);
+    BlockConfig cfg = base_cfg();
+    cfg.m = 0;
+    cfg.max_m = 0;
+    cfg.block_delay_ns = 4'000'000;
+    BlockSender snd(f.tx.get(), cfg);
+    std::vector<std::uint8_t> big(4000, 0x22);
+    snd.add_deferred(big, 0);
+    snd.add_deferred(big, 1);
+    CHECK(snd.stats().blocks == 1);
+    snd.add_deferred({}, 2);
+    std::vector<std::vector<std::uint8_t>> out;
+    REQUIRE(snd.flush(2, &out) > 0);
+    CHECK(snd.stats().blocks == 2);
+    snd.set_interleave(snd.interleave());
+    snd.set_interleave(3);
+    CHECK(snd.interleave() == 3);
+
+    SessionPair f2;
+    REQUIRE(f2.ready);
+    ga::wire::BlockIdSpace ids;
+    ids.next = 0xffffffffu;
+    BlockSender stalled(f2.tx.get(), cfg, &ids);
+    const std::vector<std::uint8_t> payload(16, 0x11);
+    const std::vector<std::uint8_t> big_payload(5000, 0x22);
+    stalled.add_deferred(big_payload, 0);
+    stalled.add_deferred(big_payload, 1);
+    std::vector<std::vector<std::uint8_t>> empty_out;
+    CHECK(stalled.flush(2, &empty_out) == 0);
+    CHECK(stalled.stats().blocks == 0);
+    CHECK(stalled.next_deadline_ns(0) == ga::wire::kNoDeadlineNs);
+    stalled.add_deferred(payload, 3);
+    CHECK(stalled.stats().blocks == 0);
+
+    BlockConfig eager_cfg = cfg;
+    eager_cfg.eager = true;
+    BlockSender eager(f2.tx.get(), eager_cfg);
+    eager.add(payload, 10);
+    CHECK(eager.next_deadline_ns(10) == 10);
+    std::vector<std::vector<std::uint8_t>> eager_out;
+    REQUIRE(eager.flush(10, &eager_out) > 0);
+  }
+}
+

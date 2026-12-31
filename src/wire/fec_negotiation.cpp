@@ -130,6 +130,32 @@ FecDecision decide_fec_params(const FecParams& req) {
   return d;
 }
 
+ServerOptsDecision evaluate_server_session_opts(
+    const std::array<std::uint8_t, ga::crypto::kSessionOptLen>& req,
+    bool server_has_tcp) {
+  ServerOptsDecision out;
+  FecParams want;
+  if (!decode_fec_params(req, &want)) {
+    out.error = "session options malformed";
+    return out;
+  }
+  const FecDecision d = decide_fec_params(want);
+  if (!d.ok) {
+    out.error = d.error;
+    return out;
+  }
+  if (want.tcp && !server_has_tcp) {
+    out.error = "tcp: server must run with --tcp";
+    return out;
+  }
+  out.tcp = want.tcp;
+  out.note = d.note;
+  out.effective = d.effective;
+  encode_fec_params(d.effective, &out.reply);
+  out.ok = true;
+  return out;
+}
+
 bool session_opts_all_zero(
     const std::array<std::uint8_t, ga::crypto::kSessionOptLen>& opts) {
   for (const std::uint8_t b : opts) {
