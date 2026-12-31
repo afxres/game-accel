@@ -12,6 +12,18 @@
 
 ## 暂缓
 
+### C++20 coroutine / 通用异步框架 (暂缓)
+
+结论: 暂不引入, 仅记录评估. C++20/23 没有标准异步运行时 (C++23 的 `std::generator` 只是
+同步生成器); C++26 的 `std::execution` (sender/receiver) 是异步组合框架, 不提供标准
+socket/timer/事件循环 I/O 运行时, 且 trixie 工具链对 C++26 的实现完整度仍需评估.
+
+coroutine 本身不能把阻塞 API 变非阻塞: 仍需先用 c-ares/非阻塞 socket/定时器替换底层等待;
+要落地还得自建 `task` 类型, executor/timer/socket awaitable, 取消与生命周期管理, 默认
+coroutine frame 分配也不适合每包热路径. 现有数据面状态机与 poll 热路径保持不动. 等控制面
+(重连/连接建立) 状态继续膨胀时, 再评估只给控制面加小型 coroutine 包装; 不引入 Asio/libuv
+等通用异步框架替换现有主循环.
+
 ### 服务端反向端口映射 (暂缓)
 
 "公网端口 → 客户端内网目标"看起来只差一个入口, 实际要改会话模型: 当前会话由客户端发起,
