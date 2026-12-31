@@ -304,11 +304,13 @@ TEST_CASE("socks5: 控制连接超过上限时拒绝新连接而不是拖垮自�
   pump_only(&srv, 20);
   CHECK(srv.accepted() == 32);
   CHECK(srv.rejected() == 1);
+  CHECK(srv.connections() == 32);
 
   for (int fd : fds) {
     ::close(fd);
   }
   pump_only(&srv, 20);
+  CHECK(srv.connections() == 0);
 }
 
 TEST_CASE("socks5: 信封解析的边界") {

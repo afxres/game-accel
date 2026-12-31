@@ -1364,11 +1364,13 @@ void TunnelClient::print_panels(std::int64_t tns) {
     // 关联数是"有几个应用真的在通过我上网"的证据. 它掉到 0 而上下行还在涨,
     // 说明有程序在用旧的关联 — SOCKS5 客户端不一定会重连.
     std::printf(
-        "[socks5] assoc %d  ka %llu/%llu  flows %zu  up %llu "
+        "[socks5] assoc %d  conns %zu  reject %llu  ka %llu/%llu  "
+        "flows %zu  up %llu "
         " down %llu  bad %llu  "
         "trunc %llu  noflow %llu  outer %llu  "
         "pad %llu  expired %llu\n",
-        socks5->associations(),
+        socks5->associations(), socks5->connections(),
+        static_cast<unsigned long long>(socks5->rejected()),
         static_cast<unsigned long long>(socks5->keepalive_ok()),
         static_cast<unsigned long long>(socks5->keepalive_fail()),
         game_flows.size(), static_cast<unsigned long long>(relay_up),

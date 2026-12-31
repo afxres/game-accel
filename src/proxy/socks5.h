@@ -191,6 +191,7 @@ class Socks5Server {
 
   std::uint16_t port() const { return port_; }
   int associations() const { return assoc_; }  // 当前活着的关联
+  std::size_t connections() const { return conns_.size(); }
   std::uint64_t accepted() const { return accepted_; }
   std::uint64_t rejected() const { return rejected_; }
   // 控制连接是真实 TCP: 内核 keepalive 开启成功/失败次数.
