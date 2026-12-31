@@ -70,6 +70,30 @@ expect_status 2 "$BIN" tunnel-server --listen 1 --tcp --psk-file "$TMP/psk"
 grep -q -- "--tcp on the server requires --relay" "$TMP/err" ||
   fail "--tcp server precondition message missing"
 
+# 隧道两端参数/入口错误: 缺 --peer/--listen, 未知 cable, 非本机 bind 地址.
+expect_status 2 "$BIN" tunnel-client --psk-hex "$hex"
+grep -q "need --peer" "$TMP/err" || fail "tunnel-client missing --peer message"
+expect_status 2 "$BIN" tunnel-client --peer 127.0.0.1:1 --psk-hex "$hex" \
+  --cable bogus
+grep -q "unknown cable" "$TMP/err" || fail "tunnel-client bad cable message"
+expect_status 2 "$BIN" tunnel-server --psk-hex "$hex"
+grep -q "need --listen" "$TMP/err" || fail "tunnel-server missing --listen message"
+expect_status 2 "$BIN" tunnel-server --listen 27000 --psk-hex "$hex" \
+  --cable bogus
+grep -q "unknown cable" "$TMP/err" || fail "tunnel-server bad cable message"
+expect_status 1 "$BIN" tunnel-client --peer 127.0.0.1:4042 --psk-hex "$hex" \
+  --cable udp --socks5 192.0.2.1:27017
+grep -q "socks5 udp relay bind failed" "$TMP/err" ||
+  fail "tunnel-client socks5 udp bind failure message missing"
+expect_status 1 "$BIN" tunnel-client --peer 127.0.0.1:4042 --psk-hex "$hex" \
+  --cable udp --udp-forward 192.0.2.1:27015=203.0.113.10:27015
+grep -q "udp-forward bind" "$TMP/err" ||
+  fail "tunnel-client udp-forward bind failure message missing"
+expect_status 1 "$BIN" tunnel-client --peer 127.0.0.1:4042 --psk-hex "$hex" \
+  --cable udp --tcp-forward 192.0.2.1:27016=203.0.113.10:27015
+grep -q "tcp-forward bind" "$TMP/err" ||
+  fail "tunnel-client tcp-forward bind failure message missing"
+
 # 观测层仿真器: 两种模式各跑一次, 以及三条参数错误.
 expect_status 0 "$BIN" stats-sim --table
 expect_status 0 "$BIN" stats-sim --trace --seconds 0.05 --rate-kbps 5000 \
@@ -103,6 +127,8 @@ expect_status 2 "$BIN" raw-listen --port 0
 expect_status 2 "$BIN" raw-probe
 expect_status 2 "$BIN" raw-probe --bogus
 expect_status 2 "$BIN" raw-probe --peer bad
+expect_status 2 "$BIN" raw-probe --peer-port 1 --bogus
+expect_status 2 "$BIN" raw-probe --max-payload 0 --bogus
 expect_status 2 "$BIN" tcp-accept
 expect_status 2 "$BIN" tcp-accept --bogus
 expect_status 2 "$BIN" tcp-accept --port 0
@@ -225,5 +251,15 @@ tunnel_probe_loop "" ||
   fail "tunnel-client probe loopback (5 sent, 5 echoed)"
 tunnel_probe_loop "fec negotiated" --fec --fec-m 3 --relay-class stream ||
   fail "tunnel-client FEC probe loopback"
+
+# 带本地入口的 client 握手超时后走进程内失败重连与退避.
+retry_port=$((30000 + ($$ * 37) % 15000))
+timeout 2.5 "$BIN" tunnel-client --cable udp --peer 127.0.0.1:29999 \
+  --psk-hex "$hex" --socks5 "127.0.0.1:$retry_port" --timeout-ms 300 \
+  >"$TMP/retry.log" 2>&1 || true
+grep -q "reconnecting (attempt 2)" "$TMP/retry.log" ||
+  fail "tunnel-client retry backoff path missing"
+grep -q "reconnecting (attempt 3)" "$TMP/retry.log" ||
+  fail "tunnel-client retry backoff doubling missing"
 
 echo "regress-cli-smoke: PASS"

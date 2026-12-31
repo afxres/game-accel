@@ -17,6 +17,7 @@
 #include "doctest.h"
 #include "monitor/monitor.h"
 #include "util/clock.h"
+#include "tools/watch.h"
 #include "tools/watch_conn.h"
 
 using ga::monitor::Snapshot;
@@ -537,5 +538,38 @@ TEST_CASE("watch conn: connect_unix and try_reconnect outcomes") {
     if (c.fd >= 0) {
       ::close(c.fd);
     }
+  }
+}
+
+TEST_CASE("watch conn: cmd_watch --once error and success paths") {
+  auto run_cmd = [](OneShotUnixServer& srv, const char* build) {
+    std::vector<std::string> args = {"--once", "--socket", srv.path};
+    std::vector<char*> av;
+    for (std::string& a : args) {
+      av.push_back(a.data());
+    }
+    av.push_back(nullptr);
+    return ga::watch::cmd_watch(static_cast<int>(args.size()), av.data(), build);
+  };
+  {
+    std::vector<std::uint8_t> payload(4, 0);
+    set_prefix(&payload, 4);
+    OneShotUnixServer srv(payload);
+    CHECK(run_cmd(srv, nullptr) == 1);
+  }
+  {
+    OneShotUnixServer srv(make_frame("other-build"));
+    CHECK(run_cmd(srv, "watch-build") == 1);
+  }
+  {
+    OneShotUnixServer srv(make_frame("watch-build"));
+    CHECK(run_cmd(srv, "watch-build") == 0);
+  }
+  {
+    ::setenv("GA_WATCH_RUN_DIR", "/tmp/ga-watch-no-such-run-dir", 1);
+    char arg0[] = "--once";
+    char* args[] = {arg0, nullptr};
+    CHECK(ga::watch::cmd_watch(1, args, "watch-build") == 2);
+    ::unsetenv("GA_WATCH_RUN_DIR");
   }
 }

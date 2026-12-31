@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -139,9 +140,6 @@ void UiLine::add(std::string_view text, int fg, int bg, bool bold) {
     return;
   }
   const std::string_view t = clip_cols(text, width_ - col_);
-  if (t.empty()) {
-    return;
-  }
   emit(fg, bg, bold);
   out_.append(t.data(), t.size());
   col_ += text_cols(t);
@@ -149,15 +147,6 @@ void UiLine::add(std::string_view text, int fg, int bg, bool bold) {
 
 void UiLine::add(std::string_view text, Style st, int bg) {
   add(text, st.fg, bg, st.bold);
-}
-
-void UiLine::addf(int fg, int bg, bool bold, const char* fmt, ...) {
-  char buf[512];
-  va_list ap;
-  va_start(ap, fmt);
-  std::vsnprintf(buf, sizeof(buf), fmt, ap);
-  va_end(ap);
-  add(buf, fg, bg, bold);
 }
 
 void UiLine::addf(Style st, int bg, const char* fmt, ...) {
@@ -610,12 +599,13 @@ double nice_ceiling(double v) {
   const double exp = std::floor(std::log10(v));
   const double base = std::pow(10.0, exp);
   const double f = v / base;
-  for (const double s : kSteps) {
-    if (f <= s + 1e-9) {
-      return s * base;
+  constexpr std::size_t n = std::size(kSteps);
+  for (std::size_t i = 0; i + 1 < n; ++i) {
+    if (f <= kSteps[i] + 1e-9) {
+      return kSteps[i] * base;
     }
   }
-  return 10.0 * base;
+  return kSteps[n - 1] * base;
 }
 
 std::size_t slot_count(const Conn& c) {

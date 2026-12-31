@@ -14,6 +14,7 @@
 
 #include "doctest.h"
 #include "fec/shard.h"
+#include "monitor/hub.h"
 #include "net/cable.h"
 #include "tools/cli.h"
 #include "tunnel/probe.h"
@@ -308,5 +309,17 @@ TEST_SUITE("tunnel_runtime") {
     CHECK(capped.backoff_ms == kReconnectMaxMs);
     CHECK(next_reconnect_plan(false, kReconnectMaxMs).backoff_ms ==
           kReconnectMaxMs);
+  }
+
+  TEST_CASE("start_watch_socket 失败只打印并继续") {
+    ga::cli::TunnelArgs args;
+    const std::string missing =
+        "/tmp/ga-watch-missing-" + std::to_string(::getpid()) +
+        "/monitor.sock";
+    args.watch_socket = missing;
+    ga::monitor::MonitorHub hub(ga::monitor::Role::kClient, 1, "watch-test");
+    ga::monitor::WatchServer server;
+    ga::tunnel::start_watch_socket(args, &hub, &server);
+    server.stop();
   }
 }

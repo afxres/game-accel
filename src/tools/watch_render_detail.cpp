@@ -508,24 +508,14 @@ DetailModel build_model(const RenderCtx& ctx, const Styles& st) {
   }
   const std::size_t sel = std::min(ctx.sel_inst, n - 1);
   const Conn& c = conns[sel];
-  m.active = c.have && ctx.sel_worker < c.snap.slots.size() &&
-             c.snap.slots[ctx.sel_worker].active != 0;
-  if (!m.active) {
+  if (!c.have || c.snap.slots.empty() ||
+      ctx.sel_worker >= c.snap.slots.size() ||
+      c.snap.slots[ctx.sel_worker].active == 0) {
     m.valid = true;
     return m;
   }
-  if (!c.have || c.snap.slots.empty()) {
-    return m;
-  }
-  std::size_t total_slots = slot_count(c);
-  if (total_slots == 0) {
-    total_slots = 1;
-  }
-  const std::size_t w = std::min(ctx.sel_worker, total_slots - 1);
-  if (w >= c.snap.slots.size()) {
-    return m;
-  }
-  const monitor::SlotSnapshot& s = c.snap.slots[w];
+  m.active = true;
+  const monitor::SlotSnapshot& s = c.snap.slots[ctx.sel_worker];
   const bool is_client =
       static_cast<monitor::Role>(c.snap.header.role) == monitor::Role::kClient;
 

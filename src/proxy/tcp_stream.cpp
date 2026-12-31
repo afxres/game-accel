@@ -16,9 +16,9 @@
 
 #include "net/tcp_keepalive.h"
 #include "proxy/socks5.h"
+#include "proxy/tcp_stream_internal.h"
 
 namespace ga::proxy {
-namespace {
 
 std::uint8_t map_connect_errno(int err, bool timeout) {
   if (timeout) {
@@ -67,8 +67,6 @@ int tcp_connect_check(int fd, int* err_out) {
   }
   return 1;
 }
-
-}  // namespace
 
 TcpStreamManager::TcpStreamManager(Config cfg, FrameSender sender,
                                    TargetResolver resolver)

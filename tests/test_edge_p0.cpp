@@ -163,6 +163,7 @@ TEST_CASE("proxy edge: socks5 listen errors, envelope types and domain list") {
       std::span<const std::uint8_t>(domain.data(), domain.size()), 1, &ss));
 
   std::vector<sockaddr_storage> out;
+  ga::proxy::order_domain_candidates(nullptr, false);
   CHECK_FALSE(ga::proxy::resolve_domain_candidates("localhost", 53, false,
                                                    nullptr));
   const std::string too_long = std::string(70, 'a') + ".invalid";
@@ -184,7 +185,7 @@ TEST_CASE("net edge: forward spec, accept gate and loopback families") {
   auto* v6 = reinterpret_cast<sockaddr_in6*>(&mapped);
   REQUIRE(::inet_pton(AF_INET6, "::ffff:127.0.0.1", &v6->sin6_addr) == 1);
   CHECK(ga::net::is_loopback_addr(mapped));
-  REQUIRE(::inet_pton(AF_INET6, "::ffff:10.0.0.1", &v6->sin6_addr) == 1);
+  REQUIRE(::inet_pton(AF_INET6, "::ffff:192.0.2.1", &v6->sin6_addr) == 1);
   CHECK_FALSE(ga::net::is_loopback_addr(mapped));
 
   CHECK_FALSE(ga::net::parse_ip_literal("127.0.0.1", 0, nullptr));

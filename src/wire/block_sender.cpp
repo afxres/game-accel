@@ -286,9 +286,6 @@ void BlockSender::flush_internal(std::int64_t now_ns) {
   // 这条顺序很关键: 小载荷会自动变成 k=1 (等价于"多副本"), 而不是被硬塞进
   // 6 个几乎全是填充的片里. 那 6 片的带宽开销会到 30 倍, 而收益是零.
   std::size_t kk = div_ceil(need, cfg_.shard_min);
-  if (kk < 1) {
-    kk = 1;
-  }
   if (kk > cfg_.k) {
     kk = cfg_.k;
   }

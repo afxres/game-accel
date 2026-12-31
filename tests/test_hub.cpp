@@ -259,3 +259,54 @@ TEST_CASE("monitor: watch server rejects directory path and drops bad clients") 
   server.stop();
   CHECK(::rmdir(dir) == 0);
 }
+
+TEST_CASE("monitor: watch server rejects 17th client and closes clients on stop") {
+  char dir[] = "/tmp/ga-hub-limit-XXXXXX";
+  REQUIRE(::mkdtemp(dir) != nullptr);
+  const std::string path = std::string(dir) + "/monitor.sock";
+  {
+    MonitorHub hub(Role::kClient, 1, "hub-stop");
+    WatchServer server;
+    std::string err;
+    REQUIRE(server.start(&hub, path, &err));
+    const int fd = connect_test_unix(path);
+    REQUIRE(fd >= 0);
+    std::vector<std::uint8_t> wire;
+    REQUIRE(recv_frame(fd, &wire));
+    server.stop();
+    pollfd p{fd, POLLIN, 0};
+    REQUIRE(::poll(&p, 1, 1000) > 0);
+    std::uint8_t byte = 0;
+    CHECK(::recv(fd, &byte, 1, 0) == 0);
+    ::close(fd);
+  }
+  ::unlink(path.c_str());
+  const std::string path2 = std::string(dir) + "/monitor2.sock";
+  {
+    MonitorHub hub(Role::kClient, 1, "hub-limit");
+    WatchServer server;
+    std::string err;
+    REQUIRE(server.start(&hub, path2, &err));
+    std::vector<int> clients;
+    std::vector<std::uint8_t> wire;
+    for (int i = 0; i < 16; ++i) {
+      const int fd = connect_test_unix(path2);
+      REQUIRE(fd >= 0);
+      wire.clear();
+      REQUIRE(recv_frame(fd, &wire));
+      clients.push_back(fd);
+    }
+    const int extra = connect_test_unix(path2);
+    REQUIRE(extra >= 0);
+    pollfd p{extra, POLLIN, 0};
+    REQUIRE(::poll(&p, 1, 1000) > 0);
+    std::uint8_t byte = 0;
+    CHECK(::recv(extra, &byte, 1, 0) <= 0);
+    ::close(extra);
+    for (const int fd : clients) {
+      ::close(fd);
+    }
+    server.stop();
+  }
+  CHECK(::rmdir(dir) == 0);
+}

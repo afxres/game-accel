@@ -171,6 +171,8 @@ TEST_CASE("watch edge: format helpers and metric selectors") {
         doctest::Approx(1.0));
   CHECK(ga::watch::nice_ceiling(std::numeric_limits<double>::infinity()) ==
         doctest::Approx(1.0));
+  CHECK(ga::watch::nice_ceiling(9.5) == doctest::Approx(10.0));
+  CHECK(ga::watch::nice_ceiling(95.0) == doctest::Approx(100.0));
 
   Conn c;
   CHECK(ga::watch::active_slots(c) == 0);
@@ -284,7 +286,7 @@ TEST_CASE("watch edge: narrow overview and focus degrade without crashing") {
 TEST_CASE("watch edge: chart invalid samples, window 0 and out-of-range metric") {
   Conn c = make_conn("chart");
   ChartSample pre;
-  pre.t_ns = kNowNs - 10'000'000'000LL - 1'000'000LL;
+  pre.t_ns = kNowNs - 10'000'000'000LL - 30'000'000LL;
   pre.rtt_ms = 100.0;
   pre.link_mbps = 20.0;
   c.history[0].push_back(pre);

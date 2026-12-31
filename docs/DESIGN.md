@@ -146,8 +146,10 @@ src/tools/watch_render_common.* 面板共用: 行缓冲/边框/数值格式/指�
 src/tools/watch_render_internal.h  watch_render_*.cpp 内部共享件
 src/tools/watch_render_overview.cpp / _focus.cpp / _chart.cpp / _detail.cpp  各面板块 (单测直接构造快照覆盖)
 src/proxy/socks5.*           SOCKS5 控制状态机 (UDP ASSOCIATE + CONNECT 移交) + 隧道载荷信封
+src/proxy/socks5_internal.h  域名候选过滤/去重内部辅助 (单测直接喂合成 addrinfo)
 src/proxy/tcp_protocol.*     TCP 流代理帧编解码与收发窗口/乱序/FIN 纯状态机
 src/proxy/tcp_stream.*       TCP 流表: SOCKS CONNECT / 静态 TCP 映射 / 出口目标桥接, 流上限/空闲回收/令牌桶
+src/proxy/tcp_stream_internal.h  连接 errno 映射与 poll/getsockopt 检查内部辅助
 src/carrier/tcp_header.*     fakeTCP 的 IPv4+TCP 头构造/解析, seq 回绕算术, ISN, 窗口缩放, SYN 选项
 src/carrier/tcp_state.*      最小 TCP 状态机 (三次握手 + seq/ack 推进; 无重传, 无流控)
 src/carrier/raw_tcp_socket.* raw socket + BPF 过滤 + GRO 拆包

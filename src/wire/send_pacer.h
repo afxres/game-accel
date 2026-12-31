@@ -96,7 +96,6 @@ class SendPacer {
   void flush(std::vector<std::vector<std::uint8_t>>* out);
   void flush_tagged(std::vector<OutFrame>* out);
 
-  std::uint32_t sent_through(std::uint32_t upper) const;
   // 只按同一 fec_class 的帧收窄边界; 另一类的排队/慢块不阻塞本类结算.
   std::uint32_t sent_through_for_class(std::uint32_t upper,
                                        std::uint8_t fec_class) const;

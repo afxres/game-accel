@@ -34,12 +34,9 @@ std::vector<std::string> render_tui(const RenderCtx& ctx) {
 
   build_top_bar(&lines, ctx);
 
-  std::size_t overview_avail =
+  const std::size_t overview_avail =
       ctx.rows > kFixedRows ? static_cast<std::size_t>(ctx.rows - kFixedRows)
                             : 1;
-  if (overview_avail < 1) {
-    overview_avail = 1;
-  }
   std::size_t disp_n = std::min<std::size_t>(n, 4);
   if (disp_n > overview_avail) {
     disp_n = overview_avail;

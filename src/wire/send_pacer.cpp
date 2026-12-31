@@ -333,17 +333,6 @@ void SendPacer::flush_impl(std::vector<std::vector<std::uint8_t>>* out,
   }
 }
 
-std::uint32_t SendPacer::sent_through(std::uint32_t upper) const {
-  for (const auto* queue : {&crit_, &stream_}) {
-    for (const OutFrame& f : *queue) {
-      if (f.data_shards != 0) {
-        upper = std::min(upper, f.block_id);
-      }
-    }
-  }
-  return upper;
-}
-
 std::uint32_t SendPacer::sent_through_for_class(std::uint32_t upper,
                                                 std::uint8_t fec_class) const {
   for (const auto* queue : {&crit_, &stream_}) {

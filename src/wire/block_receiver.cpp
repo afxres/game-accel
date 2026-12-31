@@ -51,10 +51,6 @@ BlockReceiver::Slot* BlockReceiver::slot_for(std::uint32_t id,
       }
       continue;
     }
-    // 已结算的槽位仍然要能被找到 — 那几片迟到的尾片必须落回原来那块.
-    if (s.id == id) {
-      return &s;
-    }
     if (s.done) {
       if (oldest_done == nullptr || s.settled_ns < oldest_done->settled_ns) {
         oldest_done = &s;
@@ -87,9 +83,6 @@ BlockReceiver::Slot* BlockReceiver::slot_for(std::uint32_t id,
     t = oldest_active;
     settle(t, false, now_ns);
     finalize(t, now_ns);
-  }
-  if (t == nullptr) {
-    return nullptr;
   }
   t->used = true;
   t->done = false;

@@ -1652,7 +1652,6 @@ bool TunnelClient::on_handshake_packet(std::span<const std::uint8_t> dg,
     next_rekey_ns = tns + rekey_period_ns;
   }
   return true;
-  return true;
 }
 
 void TunnelClient::maybe_promote(ga::crypto::Session* auth_sess,

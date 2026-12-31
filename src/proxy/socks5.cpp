@@ -11,6 +11,7 @@
 #include <cstring>
 
 #include "net/tcp_keepalive.h"
+#include "proxy/socks5_internal.h"
 
 namespace ga::proxy {
 namespace {
@@ -294,27 +295,13 @@ void order_domain_candidates(std::vector<sockaddr_storage>* addrs,
   addrs->insert(addrs->end(), fallback.begin(), fallback.end());
 }
 
-bool resolve_domain_candidates(const std::string& host, std::uint16_t port,
-                               bool prefer_v6,
+bool collect_domain_candidates(const addrinfo* res, std::uint16_t port,
                                std::vector<sockaddr_storage>* out) {
   if (out == nullptr) {
     return false;
   }
   out->clear();
-  // 与 resolve_domain 同一条边界: 线上名字可能带内嵌 NUL, getaddrinfo 会在
-  // NUL 处截断成另一台主机.
-  if (host.empty() || host.find('\0') != std::string::npos) {
-    return false;
-  }
-  addrinfo hints{};
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_DGRAM;
-  addrinfo* res = nullptr;
-  if (::getaddrinfo(host.c_str(), nullptr, &hints, &res) != 0 ||
-      res == nullptr) {
-    return false;
-  }
-  for (addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
+  for (const addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
     if (ai->ai_family != AF_INET && ai->ai_family != AF_INET6) {
       continue;
     }
@@ -358,8 +345,32 @@ bool resolve_domain_candidates(const std::string& host, std::uint16_t port,
       out->push_back(ss);
     }
   }
+  return !out->empty();
+}
+
+bool resolve_domain_candidates(const std::string& host, std::uint16_t port,
+                               bool prefer_v6,
+                               std::vector<sockaddr_storage>* out) {
+  if (out == nullptr) {
+    return false;
+  }
+  out->clear();
+  // 与 resolve_domain 同一条边界: 线上名字可能带内嵌 NUL, getaddrinfo 会在
+  // NUL 处截断成另一台主机.
+  if (host.empty() || host.find('\0') != std::string::npos) {
+    return false;
+  }
+  addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_DGRAM;
+  addrinfo* res = nullptr;
+  if (::getaddrinfo(host.c_str(), nullptr, &hints, &res) != 0 ||
+      res == nullptr) {
+    return false;
+  }
+  const bool ok = collect_domain_candidates(res, port, out);
   ::freeaddrinfo(res);
-  if (out->empty()) {
+  if (!ok) {
     return false;
   }
   order_domain_candidates(out, prefer_v6);

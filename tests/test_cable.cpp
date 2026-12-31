@@ -1,3 +1,4 @@
+#include <arpa/inet.h>
 #include <sys/socket.h>
 
 #include <array>
@@ -57,5 +58,76 @@ TEST_SUITE("cable") {
     CHECK(cable->recv(out, &from, 500) == 64);
     CHECK(cable->rx_truncated() == 1);
     CHECK(cable->rx_frames() == 1);
+  }
+
+  TEST_CASE("cable: unknown kind, closed fakeTCP guards and UDP errors") {
+    using ga::net::CableConfig;
+    using ga::net::CableKind;
+    using ga::net::OpenStatus;
+    CableKind kind = CableKind::kUdp;
+    std::string err;
+    CHECK_FALSE(ga::net::parse_cable("bogus", &kind, &err));
+    CHECK(err.find("unknown cable") != std::string::npos);
+
+    sockaddr_storage peer{};
+    peer.ss_family = AF_INET;
+    auto* v4 = reinterpret_cast<sockaddr_in*>(&peer);
+    v4->sin_addr.s_addr = htonl(0x7f000001u);
+    v4->sin_port = htons(9);
+    const std::array<std::uint8_t, 4> payload{1, 2, 3, 4};
+
+    auto fake = ga::net::make_cable(CableKind::kFakeTcp);
+    REQUIRE(fake != nullptr);
+    err.clear();
+    CHECK_FALSE(fake->send(payload, peer, &err));
+    CHECK(err.find("not established") != std::string::npos);
+    CHECK(fake->tx_failed() == 1);
+    sockaddr_storage from{};
+    std::array<std::uint8_t, 4> rbuf{};
+    errno = 0;
+    CHECK(fake->recv(rbuf, &from, 0) == -1);
+    CHECK(errno == ECONNRESET);
+    CHECK(fake->next_timer_ns() == ga::net::kNoDeadlineNs);
+
+    auto udp = ga::net::make_cable(CableKind::kUdp);
+    REQUIRE(udp != nullptr);
+    CableConfig bad_cfg;
+    bad_cfg.kind = CableKind::kUdp;
+    bad_cfg.server = true;
+    bad_cfg.bind = "not-an-ip";
+    bad_cfg.port = 0;
+    err.clear();
+    CHECK(udp->open(bad_cfg, &err) == OpenStatus::kEnvBroken);
+    CHECK(err.find("bind failed") != std::string::npos);
+
+    CableConfig cfg;
+    cfg.kind = CableKind::kUdp;
+    cfg.server = false;
+    REQUIRE(ga::net::parse_addr("127.0.0.1", 9, &cfg.peer));
+    auto udp2 = ga::net::make_cable(CableKind::kUdp);
+    REQUIRE(udp2 != nullptr);
+    REQUIRE(udp2->open(cfg, &err) == OpenStatus::kOk);
+    sockaddr_storage weird{};
+    weird.ss_family = AF_UNSPEC;
+    err.clear();
+    CHECK_FALSE(udp2->send(payload, weird, &err));
+    CHECK(err.find("sendto failed") != std::string::npos);
+    CHECK(udp2->tx_failed() == 1);
+
+    CableConfig cfg6;
+    cfg6.kind = CableKind::kUdp;
+    cfg6.server = true;
+    cfg6.bind = "::1";
+    cfg6.port = 0;
+    auto udp6 = ga::net::make_cable(CableKind::kUdp);
+    REQUIRE(udp6 != nullptr);
+    REQUIRE(udp6->open(cfg6, &err) == OpenStatus::kOk);
+    sockaddr_storage v6{};
+    v6.ss_family = AF_INET6;
+    auto* s6 = reinterpret_cast<sockaddr_in6*>(&v6);
+    REQUIRE(::inet_pton(AF_INET6, "::1", &s6->sin6_addr) == 1);
+    s6->sin6_port = htons(9);
+    REQUIRE(udp6->send(payload, v6, &err));
+    CHECK(udp6->tx_ip_bytes() == payload.size() + 48);
   }
 }

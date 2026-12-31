@@ -35,11 +35,10 @@ std::vector<std::uint8_t> encode_snapshot(const Snapshot& snapshot) {
   if (snapshot.slots.empty() || snapshot.slots.size() > kMaxWorkers) {
     return {};
   }
+  static_assert(sizeof(SnapshotHeader) + kMaxWorkers * sizeof(SlotSnapshot) <=
+                std::numeric_limits<std::uint32_t>::max());
   const std::size_t payload =
       sizeof(SnapshotHeader) + snapshot.slots.size() * sizeof(SlotSnapshot);
-  if (payload > std::numeric_limits<std::uint32_t>::max()) {
-    return {};
-  }
   std::vector<std::uint8_t> out(kPrefix + payload);
   store_u32(out.data(), static_cast<std::uint32_t>(payload));
   std::memcpy(out.data() + kPrefix, &hdr, sizeof(hdr));

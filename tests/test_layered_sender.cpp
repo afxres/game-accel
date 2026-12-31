@@ -1027,4 +1027,59 @@ TEST_SUITE("adaptive relay sender") {
     CHECK(saw_shard);
     CHECK(snd->idle());
   }
+
+  TEST_CASE("LayeredSender 空入参/空输出保护与 note_shard_sent 直通帧") {
+    SessionPair f;
+    REQUIRE(f.ready);
+    BlockConfig sc = adaptive_cfg();
+    auto snd = std::make_unique<LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    CHECK(snd->poll(0, nullptr) == 0);
+    CHECK(snd->poll_tagged(0, nullptr) == 0);
+    CHECK(snd->flush(0, nullptr) == 0);
+    CHECK(snd->flush_tagged(0, nullptr) == 0);
+    const std::vector<std::uint8_t> empty;
+    snd->add(ga::fec::kAdaptiveMode, empty, 0, 3);
+    CHECK(snd->idle());
+    ga::wire::OutFrame record;
+    snd->note_shard_sent(record);
+    CHECK(snd->sent_wire_bytes() == 0);
+  }
+
+  TEST_CASE("LayeredSender 密集池单帧超容时走 demoted 兜底") {
+    SessionPair f;
+    REQUIRE(f.ready);
+    BlockConfig sc = adaptive_cfg(8000, 128);
+    sc.k = 2;
+    auto snd = std::make_unique<LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    const std::int64_t t0 = 15'000'000'000;
+    setup_adaptive_loss(*snd, 0.2, t0);
+    const std::vector<std::uint8_t> dense(8, 0x11);
+    const std::vector<std::uint8_t> huge(300, 0x22);
+    std::vector<std::vector<std::uint8_t>> out;
+    for (int i = 0; i < 7; ++i) {
+      snd->add(ga::fec::kAdaptiveMode, dense,
+               t0 + static_cast<std::int64_t>(i) * 1'000'000, 9);
+      snd->poll(t0 + static_cast<std::int64_t>(i) * 1'000'000, &out);
+    }
+    snd->add(ga::fec::kAdaptiveMode, huge, t0 + 8'000'000, 9);
+    CHECK(snd->demoted() >= 1);
+    std::vector<std::vector<std::uint8_t>> drain;
+    snd->flush(t0 + 20'000'000, &drain);
+    CHECK(snd->stream().stats().dropped_oversize >= 1);
+  }
+
+  TEST_CASE("LayeredSender on_feedback 拒绝越过发送边界的回显") {
+    SessionPair f;
+    REQUIRE(f.ready);
+    BlockConfig sc = adaptive_cfg();
+    auto snd = std::make_unique<LayeredSender>(
+        f.tx.get(), sc, ga::wire::make_adaptive_critical_config(sc));
+    Feedback fb;
+    fb.settled_through_stream = 10;
+    snd->on_feedback(fb, 1'000'000);
+    CHECK(snd->observed().feedback_received == 1);
+    CHECK(snd->observed().feedback_skipped == 0);
+  }
 }

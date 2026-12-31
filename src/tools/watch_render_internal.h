@@ -74,7 +74,6 @@ class UiLine {
 
   void add(std::string_view text, int fg, int bg, bool bold = false);
   void add(std::string_view text, Style st, int bg);
-  void addf(int fg, int bg, bool bold, const char* fmt, ...);
   void addf(Style st, int bg, const char* fmt, ...);
   void repeat(std::string_view glyph, int n, int fg, int bg, bool bold = false);
   void repeat(std::string_view glyph, int n, Style st, int bg);
