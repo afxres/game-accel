@@ -1,9 +1,5 @@
 #pragma once
 
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <sys/socket.h>
-
 // 真实 TCP 连接的发送端内核 keepalive 参数.
 //
 // 只作用于本机与对端之间的真实 TCP 连接 (本地应用↔客户端, 服务端↔出口目标,
@@ -21,28 +17,6 @@ inline constexpr int kTcpKeepaliveCount = 3;
 // 先设 IPPROTO_TCP 选项再开 SO_KEEPALIVE, 非 TCP fd (单测里的 AF_UNIX
 // socketpair) 在第一步就失败, 返回 false, 不会只打开一半. 调用方按尽力而为
 // 处理: 失败不影响连接本身.
-inline bool enable_tcp_keepalive(int fd) {
-  if (fd < 0) {
-    return false;
-  }
-  const int idle = kTcpKeepaliveIdleSec;
-  if (::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle)) != 0) {
-    return false;
-  }
-  const int interval = kTcpKeepaliveIntervalSec;
-  if (::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval,
-                   sizeof(interval)) != 0) {
-    return false;
-  }
-  const int count = kTcpKeepaliveCount;
-  if (::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count)) != 0) {
-    return false;
-  }
-  const int one = 1;
-  if (::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one)) != 0) {
-    return false;
-  }
-  return true;
-}
+bool enable_tcp_keepalive(int fd);
 
 }  // namespace ga::net

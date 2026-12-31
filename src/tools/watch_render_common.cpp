@@ -127,6 +127,107 @@ Styles make_styles(const Theme& th) {
   return s;
 }
 
+UiLine::UiLine(int width, bool color)
+    : width_(std::max(0, width)), color_(color) {}
+
+int UiLine::used() const { return col_; }
+
+int UiLine::remaining() const { return width_ - col_; }
+
+void UiLine::add(std::string_view text, int fg, int bg, bool bold) {
+  if (col_ >= width_ || text.empty()) {
+    return;
+  }
+  const std::string_view t = clip_cols(text, width_ - col_);
+  if (t.empty()) {
+    return;
+  }
+  emit(fg, bg, bold);
+  out_.append(t.data(), t.size());
+  col_ += text_cols(t);
+}
+
+void UiLine::add(std::string_view text, Style st, int bg) {
+  add(text, st.fg, bg, st.bold);
+}
+
+void UiLine::addf(int fg, int bg, bool bold, const char* fmt, ...) {
+  char buf[512];
+  va_list ap;
+  va_start(ap, fmt);
+  std::vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  add(buf, fg, bg, bold);
+}
+
+void UiLine::addf(Style st, int bg, const char* fmt, ...) {
+  char buf[512];
+  va_list ap;
+  va_start(ap, fmt);
+  std::vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  add(buf, st, bg);
+}
+
+void UiLine::repeat(std::string_view glyph, int n, int fg, int bg, bool bold) {
+  if (n <= 0 || glyph.empty() || col_ >= width_) {
+    return;
+  }
+  const int gw = std::max(1, text_cols(glyph));
+  const int fit = (width_ - col_) / gw;
+  n = std::min(n, fit);
+  if (n <= 0) {
+    return;
+  }
+  emit(fg, bg, bold);
+  for (int i = 0; i < n; ++i) {
+    out_.append(glyph.data(), glyph.size());
+  }
+  col_ += n * gw;
+}
+
+void UiLine::repeat(std::string_view glyph, int n, Style st, int bg) {
+  repeat(glyph, n, st.fg, bg, st.bold);
+}
+
+void UiLine::raw(const std::string& pre, int vis) {
+  if (vis <= 0 || col_ + vis > width_) {
+    return;
+  }
+  out_ += pre;
+  col_ += vis;
+}
+
+void UiLine::pad(int fg, int bg, std::string_view fill) {
+  if (col_ < width_) {
+    repeat(fill, width_ - col_, fg, bg);
+  }
+}
+
+std::string UiLine::finish(int fg, int bg, std::string_view fill) {
+  pad(fg, bg, fill);
+  if (color_) {
+    out_ += "\x1b[0m";
+  }
+  return std::move(out_);
+}
+
+std::string UiLine::finish(Style st, int bg, std::string_view fill) {
+  return finish(st.fg, bg, fill);
+}
+
+void UiLine::emit(int fg, int bg, bool bold) {
+  if (!color_) {
+    return;
+  }
+  char buf[48];
+  std::snprintf(buf, sizeof(buf), "\x1b[0;38;5;%d;48;5;%dm", fg, bg);
+  out_ += buf;
+  if (bold) {
+    out_ += "\x1b[1m";
+  }
+}
+
 void put(UiLine* l, std::string_view text, int width, bool right, int fg,
          int bg, bool bold) {
   const std::string_view t = clip_cols(text, width);

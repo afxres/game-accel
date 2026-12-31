@@ -62,46 +62,14 @@ class LinkWindow {
     std::int64_t t_ns = 0;
   };
 
-  void configure(int sample_ms, int log_ms) {
-    const int per = sample_ms > 0 ? sample_ms : 2000;
-    const int window = log_ms > 0 ? log_ms : 10000;
-    span_ = (window + per / 2) / per;
-    if (span_ < 1) {
-      span_ = 1;
-    }
-    if (span_ > kMax - 1) {
-      span_ = kMax - 1;
-    }
-  }
-
-  void sample(const Sample& sample) {
-    ring_[head_] = sample;
-    head_ = (head_ + 1) % kMax;
-    if (count_ < kMax) {
-      ++count_;
-    }
-  }
-
-  bool has_span() const { return count_ > span_; }
-  const Sample& current() const { return ring_[(head_ + kMax - 1) % kMax]; }
-  const Sample& prev() const { return ring_[(head_ + kMax - 2) % kMax]; }
-  bool has_prev() const { return count_ >= 2; }
-  const Sample& base() const {
-    return ring_[(head_ + kMax - 1 - span_) % kMax];
-  }
-
-  double rtt_avg() const {
-    double sum = 0.0;
-    int n = 0;
-    for (int i = 0; i < span_ && i < count_; ++i) {
-      const auto& s = ring_[(head_ + kMax - 1 - i) % kMax];
-      if (s.rtt_ms >= 0.0) {
-        sum += s.rtt_ms;
-        ++n;
-      }
-    }
-    return n > 0 ? sum / static_cast<double>(n) : -1.0;
-  }
+  void configure(int sample_ms, int log_ms);
+  void sample(const Sample& sample);
+  bool has_span() const;
+  const Sample& current() const;
+  const Sample& prev() const;
+  bool has_prev() const;
+  const Sample& base() const;
+  double rtt_avg() const;
 
  private:
   // log_ms 上限 60000 / sample_ms 下限 100 = 600 个采样, 留一倍余量.

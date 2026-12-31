@@ -89,7 +89,8 @@ src/util/clock.h             单调/墙钟时间换算 (纳秒与毫秒), 主循
 src/net/addr.*               IPv4 文本格式化, 路由源地址查询, 回环判定 (IPv4/IPv6)
 src/net/udp_socket.*         非阻塞 UDP 封装 (喂字节/吐字节, 不带协议状态)
 src/net/tcp_listener.*       非阻塞 TCP 监听/accept 封装 (只持 fd, 供 --tcp-forward 用)
-src/net/forward_spec.h       静态 UDP/TCP 端口映射 spec 解析 (同一语法)
+src/net/forward_spec.*       静态 UDP/TCP 端口映射 spec 解析 (同一语法)
+src/net/tcp_keepalive.*      真实 TCP 连接的内核 keepalive 参数封装
 src/net/flow_table.h         流表的淘汰策略 (LRU 与空闲超时判定; 纯策略, 可单测)
 src/net/accept_gate.*        多客户端接入闸门: 按对端认领槽位, 同源 IP 限制未认证并发, 静默槽抢占
 src/net/probe_gate.h         rekey 探针的固定窗口配额门 (50ms 窗口内最多 8 次)
@@ -102,8 +103,8 @@ src/crypto/session.*         记录层 (外层头 unwrap, seal/open, 填充帧, 
 src/crypto/session_set.*     多代会话集 (cur/staged/retired), rekey 提升判据与按代试解
 src/fec/gf256.*              GF(2^8) 表, Cauchy 行, 求逆 (纯数学, 无任何依赖)
 src/fec/block_codec.*        系统化 (k,m) RS: 编码 / 从任意 k 片重组
-src/fec/shard.h              片头 11 字节 (内层校验, 线上被外层掩码覆盖), 块级 AAD, 块号→nonce
-src/wire/block_link.h        块层公共配置/统计与 BlockSender/BlockReceiver/LayeredSender 接口
+src/fec/shard.*              片头 11 字节 (内层校验, 线上被外层掩码覆盖), 块级 AAD, 块号→nonce
+src/wire/block_link.*        块层公共配置/统计/配置校验与 BlockSender/BlockReceiver/LayeredSender 接口
 src/wire/block_sender.cpp    发送侧攒块 → 加密 → 切片 → 校验 → 交织 → 发, 反馈对账
 src/wire/block_receiver.cpp  接收侧槽位, 重组, 交付, 观测结算与反馈
 src/wire/critical_parity.cpp 关键类自适应副本控制环 (m 升档/退回判据)
@@ -111,7 +112,7 @@ src/wire/layered_sender.cpp  分层发送器 (关键流副本 / 连续流块编�
 src/wire/feedback.*          84 字节反馈, 按类交换发送与结算边界及分类累计计数
 src/wire/send_pacer.*        发送侧整形: 有界优先级队列 + stream 令牌桶 (critical 直发) + RTT 退让
 src/wire/record_pacer.*      直通模式中继 UDP 整形: 记录层帧走同一份 SendPacer/LinkBudget
-src/wire/flow_density.h      稀疏/密集流节奏判定 (LayeredSender 与 RecordPacer 共用)
+src/wire/flow_density.*      稀疏/密集流节奏判定 (LayeredSender 与 RecordPacer 共用)
 src/wire/link_budget.*       路径共享预算: 探测速率, UDP/TCP 分配, 丢包折扣与 TCP 硬上限, `[link]` 快照同源
 src/wire/rate_probe.*        速率探测环: 积压且 RTT 干净才抬速, 越线暂停/退让/冷却
 src/wire/rtt_threshold.*     RTT 长期分位数包络, 路径漂移检测与阈值计算
@@ -135,7 +136,7 @@ src/tools/stats_sim.*        `ga stats-sim` 离线核算
 src/tools/udp_echo.*         `ga udp-echo` loopback 冒烟
 src/tools/keygen.*           `ga keygen` PSK 生成
 src/tools/cli.*              隧道两端的参数表: 解析、角色过滤 (client/server) 与 `--help` 同源
-src/tools/format.h           速率文本自动单位 (Kbps/Mbps), 累计流量单位 (B..PB), 日志与 watch 共用
+src/tools/format.*           速率文本自动单位 (Kbps/Mbps), 累计流量单位 (B..PB), 日志与 watch 共用
 src/monitor/monitor.*        本地监控快照结构, GAW1 线格式与编解码 (同版本)
 src/monitor/hub.*            进程内槽位快照 hub + 只读 Unix socket 推送线程
 src/tools/watch.*            `ga watch` 客户端: 自动发现, 仪表盘 TUI (overview/focus/chart/detail) 与 --once/--recent-average
