@@ -2,13 +2,15 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
-#include <netdb.h>
 #include <poll.h>
 #include <unistd.h>
 
 #include <cerrno>
 #include <charconv>
 #include <cstring>
+#include <vector>
+
+#include "net/dns_resolver.h"
 
 namespace ga::net {
 
@@ -211,7 +213,7 @@ bool parse_addr(const std::string& host, uint16_t default_port,
 }
 
 bool resolve_peer(const std::string& spec, uint16_t default_port,
-                  sockaddr_storage* out) {
+                  const std::string& dns_servers, sockaddr_storage* out) {
   if (parse_addr(spec, default_port, out)) {
     return true;
   }
@@ -232,18 +234,12 @@ bool resolve_peer(const std::string& spec, uint16_t default_port,
   if (host.empty()) {
     return false;
   }
-  addrinfo hints{};
-  hints.ai_family = AF_INET;  // 与 parse_addr / 出口 UDP socket 一致
-  hints.ai_socktype = SOCK_DGRAM;
-  addrinfo* res = nullptr;
-  if (::getaddrinfo(host.c_str(), nullptr, &hints, &res) != 0 ||
-      res == nullptr) {
+  std::vector<sockaddr_storage> addrs;
+  if (!resolve_hosts_sync(host, port, false, true, dns_servers, &addrs) ||
+      addrs.empty()) {
     return false;
   }
-  std::memset(out, 0, sizeof(*out));
-  std::memcpy(out, res->ai_addr, sizeof(sockaddr_in));
-  reinterpret_cast<sockaddr_in*>(out)->sin_port = htons(port);
-  ::freeaddrinfo(res);
+  *out = addrs.front();
   return true;
 }
 

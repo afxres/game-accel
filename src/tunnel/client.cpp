@@ -649,6 +649,7 @@ void TunnelClient::init_session_state() {
   std::printf("tunnel client: %s  proto ga/%u  %s\n", cable->describe().c_str(),
               static_cast<unsigned>(ga::crypto::kHandshakeVersion),
               args.fec ? "fec requested" : "passthrough");
+  std::printf("  dns-servers: %s\n", args.dns_servers.c_str());
   if (args.fec) {
     std::printf(
         "  fec request: k=%d max_m=%d shard_max=%d interleave=%d class=%s "
@@ -2141,8 +2142,9 @@ int TunnelClient::run(int argc, char** argv, const char* build_rev) {
     end = SessionEnd::kProbeDone;
     on_demand = false;
 
-    if (!ga::net::resolve_peer(
-            args.peer, args.listen_port != 0 ? args.listen_port : 4042, &dst)) {
+    if (!ga::net::resolve_peer(args.peer,
+                               args.listen_port != 0 ? args.listen_port : 4042,
+                               args.dns_servers, &dst)) {
       std::fprintf(stderr, "cannot resolve peer: %s (DNS?)\n",
                    args.peer.c_str());
       if (!local_ingress) {

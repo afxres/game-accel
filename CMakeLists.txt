@@ -9,13 +9,13 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif()
 
-# 只剩 OpenSSL 一个外部依赖, 而且只用到 EVP 原语这一层. ngtcp2 随 QUIC 一起
-# 移除了 — 这不是"少装一个包", 而是说项目里再没有别的东西"替我们决定"重传,
-# 拥塞控制和丢包恢复这三件本来就不该由库来决定的事.
+# 外部依赖只有两个: OpenSSL (只用 EVP 原语) 和 c-ares (异步 DNS).
+# ngtcp2 随 QUIC 一起移除了 — 重传/拥塞控制/丢包恢复本来就不该由库来决定.
 #
 # 链接的是 OpenSSL::Crypto 而不是 OpenSSL::SSL: 我们不需要 libssl 的任何一个
 # 符号, 包括它的证书验证栈.
 find_package(OpenSSL 3.5 REQUIRED COMPONENTS Crypto)
+find_package(c-ares CONFIG REQUIRED)
 
 # 实现编成静态库, `ga` 只是它的壳. 拆库的唯一理由是单测: `ga` 的绝大多数逻辑
 # 要走真实 socket 和事件循环, 而 tests/ 需要直接构造 Session, BlockSender,
@@ -27,7 +27,7 @@ list(REMOVE_ITEM GA_CORE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
 add_library(ga_core STATIC ${GA_CORE_SOURCES})
 
 target_include_directories(ga_core PUBLIC src)
-target_link_libraries(ga_core PUBLIC OpenSSL::Crypto)
+target_link_libraries(ga_core PUBLIC OpenSSL::Crypto c-ares::cares)
 # 零警告是基线 (见 AGENTS.md 的"提交前检查"一节). -Werror 把"下次再说"变成构建失败 — 这个仓库的
 # 失败大多不带症状, 警告是唯一提前出现的信号.
 target_compile_options(

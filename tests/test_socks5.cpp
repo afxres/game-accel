@@ -454,12 +454,6 @@ TEST_CASE("socks5: UDP 请求头剥离与 FRAG 拒绝") {
   const std::uint8_t dom_ok[4] = {3, 'a', 'b', 'c'};
   CHECK(ga::proxy::domain_of(dom_ok) == "abc");
 
-  // 域名里的内嵌 NUL 会让 getaddrinfo 截断成另一个主机; 必须在调用前拒绝.
-  sockaddr_storage resolved{};
-  CHECK_FALSE(ga::proxy::resolve_domain("", 53, &resolved));
-  CHECK_FALSE(ga::proxy::resolve_domain(std::string("local\0host", 10), 53,
-                                        &resolved));
-
   // IPv4 地址长度不对也要拒绝.
   sockaddr_storage back{};
   const std::uint8_t v4short[3] = {1, 2, 3};
@@ -646,13 +640,6 @@ TEST_CASE("socks5: 辅助函数空输入、不支持命令与分片域名请求"
     const std::uint8_t payload[1] = {0x42};
     CHECK_FALSE(
         ga::proxy::write_flow_envelope(7, weird, payload, &buf));
-  }
-
-  // 不存在的域名解析失败返回 false (RFC 2606 保留 TLD).
-  {
-    sockaddr_storage resolved{};
-    CHECK_FALSE(
-        ga::proxy::resolve_domain("does-not-exist.invalid", 53, &resolved));
   }
 
   // BIND (0x02) 明确拒绝: 回 0x07 后关闭连接.

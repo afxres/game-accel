@@ -7,5 +7,5 @@ FROM docker.io/library/debian:trixie
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      cmake g++ make libssl-dev ca-certificates \
+      cmake g++ make libssl-dev libc-ares-dev ca-certificates \
  && rm -rf /var/lib/apt/lists/*

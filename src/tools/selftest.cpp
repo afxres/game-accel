@@ -66,7 +66,8 @@ using ga::tunnel::kDnsTtlNs;
 using ga::tunnel::kMaxDnsCacheEntries;
 using ga::tunnel::PeerFrameLoss;
 using ga::tunnel::probe_loss;
-using ga::tunnel::relay_target;
+using ga::tunnel::relay_target_async;
+using ga::tunnel::RelayTargetStatus;
 using ga::tunnel::rtt_is_fresh;
 
 // Pure-function checks for the fakeTCP header layer.
@@ -774,10 +775,12 @@ int selftest_crypto() {
     domain_env.addr = dom;
     domain_env.port = 27015;
     sockaddr_storage target{};
-    const bool hit_ok = relay_target(&hit, domain_env, 50, &target);
+    const RelayTargetStatus hit_status =
+        relay_target_async(&hit, domain_env, 50, &target);
     const auto* target_in = reinterpret_cast<const sockaddr_in*>(&target);
     check("dns cached domain target resolves without lookup",
-          hit_ok && target_in->sin_addr.s_addr == htonl(0xCB007107) &&
+          hit_status == RelayTargetStatus::kOk &&
+              target_in->sin_addr.s_addr == htonl(0xCB007107) &&
               target_in->sin_port == htons(27015));
   }
 

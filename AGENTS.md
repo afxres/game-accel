@@ -7,24 +7,8 @@
 
 ### 每次默认跑: `bash scripts/regress-all.sh quick`
 
-提交前直接跑这一条, 不用再单独拼下面的六个体检脚本: 它按构建 → 六项体检 →
-`ctest` (`unit` / `selftest` / `cli_smoke`) → quick 档无 root 回归
-(`regress-relay`, `regress-fullcone`, `regress-multi`, `regress-log-period`,
-`regress-watch`) 串跑, 全部通过才算完. 只修某个检查时可以单独跑对应的
-`check-*.sh`, 但提交前仍以 `quick` 全绿为准.
-
-六项体检是 `quick` 的一部分:
-
-| 命令 | 查什么 | 不绿怎么办 |
-|---|---|---|
-| `bash scripts/check-shell.sh` | `scripts/`, `deploy/` 下每个 `.sh` 的语法, `shfmt` 风格, shebang, 755, shellcheck | `--fix` 能改掉格式, mode, shebang; 剩下的手工改 |
-| `bash scripts/check-format.sh` | `src/` 下 C++ 源码是否符合 `.clang-format` | 跑 `--fix`; 没装 `clang-format` 先装 |
-| `bash scripts/check-cmake-format.sh` | `CMakeLists.txt` 与 `*.cmake` 是否符合 `.cmakefmt.yaml` (`cmakefmt`) | 跑 `--fix`; 没装 `cmakefmt` 先装 |
-| `bash scripts/check-docs.sh` | 文档死链, 孤儿页, `源文件:<行号>` 锚点, `selftest N 项` / `代码 N 行` / `N 个提交`, 文档与代码/脚本注释里的文档引用 (标题不存在或写成编号) | 删数字换章节标题, 见"文档纪律"一节 |
-| `bash scripts/check-secrets.sh` | 真实 IP, 真实主机名, 邮箱, 家目录, 私钥 | 换代号或文档保留段, 见"脱敏"一节; `--report-only` 只在脱敏进行中临时用 |
-| `bash scripts/check-text.sh` | 全角标点, `——`, 中英接缝与 `)` 后缺空格, `)(` 相邻, 同级列表项之间的空行与 marker 不一致 (散文, 注释, `ga --help` 输出; 代码块与行内代码豁免) | 换半角标点, 接缝处补一个空格, 列表收紧 |
-
-六个都 `ok` / `clean` 才算完.
+提交前直接跑这一条, 全部通过才算完; 具体包含内容见"quick 档包含什么"一节. 只修某个检查时
+可以单独跑对应的 `check-*.sh`, 但提交前仍以 `quick` 全绿为准.
 
 ### 构建与测试
 
@@ -34,6 +18,18 @@
 - `ctest` 里 `unit`, `selftest`, `cli_smoke` 都绿: `unit` 是 `tests/` 下的单测
   (vendored doctest), 它不跑 `ga` 本体; `cli_smoke` 反过来只从可执行文件这一层
   点一遍子命令 (含本机 UDP 回环), 三者谁也替代不了谁.
+
+### quick 档包含什么
+
+| 命令 | 查什么 | 不绿怎么办 |
+|---|---|---|
+| `bash scripts/check-shell.sh` | `scripts/`, `deploy/` 下每个 `.sh` 的语法, `shfmt` 风格, shebang, 755, shellcheck | `--fix` 能改掉格式, mode, shebang; 剩下的手工改 |
+| `bash scripts/check-format.sh` | `src/` 下 C++ 源码是否符合 `.clang-format` | 跑 `--fix`; 没装 `clang-format` 先装 |
+| `bash scripts/check-cmake-format.sh` | `CMakeLists.txt` 与 `*.cmake` 是否符合 `.cmakefmt.yaml` (`cmakefmt`) | 跑 `--fix`; 没装 `cmakefmt` 先装 |
+| `bash scripts/check-docs.sh` | 文档死链, 孤儿页, `源文件:<行号>` 锚点, `selftest N 项` / `代码 N 行` / `N 个提交`, 文档与代码/脚本注释里的文档引用 (标题不存在或写成编号) | 删数字换章节标题, 见"文档纪律"一节 |
+| `bash scripts/check-secrets.sh` | 真实 IP, 真实主机名, 邮箱, 家目录, 私钥 | 换代号或文档保留段, 见"脱敏"一节; `--report-only` 只在脱敏进行中临时用 |
+| `bash scripts/check-text.sh` | 全角标点, `——`, 中英接缝与 `)` 后缺空格, `)(` 相邻, 同级列表项之间的空行与 marker 不一致 (散文, 注释, `ga --help` 输出; 代码块与行内代码豁免) | 换半角标点, 接缝处补一个空格, 列表收紧 |
+| `bash scripts/check-dns.sh` | `src/` 内出现 glibc `getaddrinfo` | 域名解析统一走 `net/dns_resolver` 的 c-ares (`ares_getaddrinfo` 不算) |
 
 ### 按改动面追加的回归
 
@@ -64,6 +60,7 @@
 | 按需重连的 SOCKS5 入口 (`wait_for_local_request` 的 SOCKS5 控制连接路径) | `bash scripts/regress-reconnect-socks.sh` | 无 root 回环: 业务闲时断连后在等待状态仍可新建 UDP ASSOCIATE 且不触发重连; 关联上的首个 UDP 包触发重连并原样回显; 再次闲时断连后 SOCKS5 TCP CONNECT 触发 local TCP CONNECT 重连, 目标拒绝回失败码并关闭连接; 重连后旧 UDP 关联仍通, 两端存活无认证失败 | 否 |
 | 业务闲时重连 soak | `sudo scripts/soak-reconnect.sh build/ga` | 30 轮闲时↔建链后 fd/RSS 不增长; 等待状态空载 10s 的 CPU 增量 <=5 jiffies; 空闲后 50 发 burst 全回 | 是 |
 | 业务闲时重连并发压测 | `sudo scripts/stress-reconnect.sh build/ga` | 6 客户端各 10 轮"活动几发 → 静默 → 按需重连"风暴: 180/180 发都有回包; 服务端不退出, 无致命/环境错误, 无跨客户端 slot 抢占; fd 不增长 | 是 |
+| DNS / c-ares 异步解析与出口域名压测 (`tunnel/exit_relay.*`, `net/dns_resolver.*`, `server.cpp` 异步解析/等待队列) | `bash scripts/stress-dns.sh build/ga` | 本地 mock DNS + `--cable udp` 直通模式: 热点域名 1000 发 100% 回显且无新增 DNS 查询; 80 个唯一域名缓存未命中 100% 回显; 重复 NXDOMAIN 负缓存查询数不随包数增长, 60 个唯一坏域名洪水; 20 个 UDP TC 响应走 TCP 回退; 200 帧不响应上游打满 64 帧等待队列计 dnsdrop, 期间 IP 字面量探测 <1s; 两端存活, fd 稳定 | 否 |
 | 发送侧整形, critical 优先级, 拥塞退让 (`wire/send_pacer`, `wire/block_link`) | `sudo scripts/regress-pacing.sh build/ga` | 1 Mbit/s 瓶颈下 bulk 持续灌流: game (60Hz) 回程 ≥95%, p95 ≤100ms; stream 批次被限速丢弃且估算速率受控, 进程存活 | 是 |
 | 直通模式中继 UDP 整形 (`wire/record_pacer.*`, `wire/flow_density.*`, `wire/link_budget.*`) | `ctest --test-dir build -R unit` + `bash scripts/regress-fullcone.sh build/ga` | 稀疏流 critical 直发, 密集流进 stream 桶; UDP stream 单边 0.70R, 与活跃 TCP 平分 0.90R (各 0.45R), 空闲 TCP 流不占速率份额; 直通中继两端打印 `[link]` 且无 TCP 时不输出 `floss`, full-cone 流表/端点语义不变 | 否 |
 | 整形器空载处理, 低流量延迟 (`wire/send_pacer` 的 RTT 基线/退让, PING 周期) | `sudo scripts/regress-lowflow-latency.sh build/ga` | 空载 8s 后起 60Hz game: 干净链路 p95 ≤2xdelay+8ms, 5% 丢包链路 ≤2xdelay+12ms, 首秒不劣化; 干净链路叠加 260pps 轻 stream 时 game 仍达标; 全程 bko=0, 估算速率不低于下限, q 不积压且无丢弃 | 是 |
@@ -99,10 +96,14 @@ socks-udp 同时比对面板与 netem 设定, 两边都在骗人的时候才会�
   不为"旧端还能跑"多写任何代码 (标记位兜底, 双格式解析, 回退分支都算). 留兼容层的
   代价是每次改动都变成两套行为, 而两套行为在面板上长得一样, 没人分得出来.
 - `src/carrier/` 是冻结层 (理由见 `docs/DESIGN.md` 硬约束 1). 想改它, 先说明为什么载荷层或调度层做不到.
-- 依赖只有 `libcrypto`. 不引 `libssl`, 不引第三方网络库. 这条**只约束 `ga` 的依赖面**:
-  测试目标可以用 vendored 的单头 doctest (`tests/third_party/`, MIT), 它只被 `ga_tests`
-  链接, `ga` 一行都不沾. 纯函数的轻量断言仍优先写 `tools/selftest.cpp` 的 `check(名称, 条件)`;
-  需要构造对象, 喂畸形字节的, 写进 `tests/`, 别把 selftest 撑成第二个测试框架.
+- 依赖只有 `libcrypto` 和 `libcares` (异步 DNS). 不引 `libssl`, 不引其它第三方网络/异步库.
+  这条**只约束 `ga` 的依赖面**: 测试目标可以用 vendored 的单头 doctest
+  (`tests/third_party/`, MIT), 它只被 `ga_tests` 链接, `ga` 一行都不沾. 纯函数的轻量断言
+  仍优先写 `tools/selftest.cpp` 的 `check(名称, 条件)`; 需要构造对象, 喂畸形字节的,
+  写进 `tests/`, 别把 selftest 撑成第二个测试框架.
+- **`src/` 内禁止调用 `getaddrinfo`.** 所有域名解析统一走 `net/dns_resolver` 的 c-ares
+  (只读 `--dns-servers`, 不读系统 resolv.conf/hosts); `scripts/check-dns.sh` 会机械拦截.
+  `tests/` 不受此限.
 - **新增一条路径, 先问"它失败时哪个计数器会动".** 这个仓库最贵的 bug 全是静默失败:
   截断, `seal()` 返回 false, `send` 返回值没人看, 面板整段被 `if` 关掉. 要么计数, 要么打印,
   两个都不做的路径等于不存在.

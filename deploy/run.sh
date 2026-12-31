@@ -89,6 +89,7 @@ if on TCP; then ARGS+=(--tcp); fi
 if [[ -n "$(get TCP_MAX_STREAMS)" ]]; then ARGS+=(--tcp-max-streams "$(get TCP_MAX_STREAMS)"); fi
 if [[ -n "$(get TCP_IDLE_MS)" ]]; then ARGS+=(--tcp-idle-ms "$(get TCP_IDLE_MS)"); fi
 if [[ -n "$(get TCP_RATE_KBPS)" ]]; then ARGS+=(--tcp-rate-kbps "$(get TCP_RATE_KBPS)"); fi
+if [[ -n "$(get DNS_SERVERS)" ]]; then ARGS+=(--dns-servers "$(get DNS_SERVERS)"); fi
 
 if [[ "$ROLE" == server ]]; then
   CMD=tunnel-server
@@ -106,8 +107,8 @@ else
   [[ "$PEER" == *:* && -n "${PEER%:*}" && "$peer_port" =~ ^[0-9]+$ ]] ||
     die "PEER must be host:port, got '$PEER'"
   # 域名原样交给二进制: 它启动时解析一次, 之后**每次重连都重新解析** (数字
-  # 地址优先, 否则 getaddrinfo). 服务端换 IP 后不用重启客户端, 开机时 DNS
-  # 未就绪的失败也由程序自己的退避重试吸收.
+  # 地址优先, 否则用 c-ares 查 --dns-servers). 服务端换 IP 后不用重启客户端,
+  # 开机时 DNS 未就绪的失败也由程序自己的退避重试吸收.
   ARGS+=(--peer "$PEER" --psk-file "$PSK")
   # 本地源端口与对端端口错开, 避免 sport==dport 这条最明显的被动指纹.
   # 不配则保留旧行为; RST 抑制规则会跟着 tunnel_port() 走.

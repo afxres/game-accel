@@ -10,7 +10,9 @@
 #include <utility>
 
 #include "doctest.h"
+#include "net/dns_resolver.h"
 #include "net/udp_socket.h"
+#include "support/mock_dns.h"
 
 // MSG_TRUNC 的语义.
 //
@@ -105,34 +107,47 @@ TEST_SUITE("udp_socket") {
     CHECK(l.rx.recv(buf, &peer, 500) == static_cast<ssize_t>(kBufSize));
   }
 
-  // --peer 的解析规则: 数字优先, 域名走 getaddrinfo, 端口写了就必须合法.
+  // --peer 的解析规则: 数字优先, 域名走 c-ares, 端口写了就必须合法.
   // 客户端每次重连都要走一遍这条路径 (服务端换 IP 不用重启客户端), 所以
-  // "localhost 被当成非法地址"这种回归必须在单测里拦住.
+  // 域名解析失败/端口非法这类回归必须在单测里拦住.
   TEST_CASE("resolve_peer: numeric address wins and keeps its port") {
     sockaddr_storage ss{};
-    REQUIRE(ga::net::resolve_peer("127.0.0.1:1234", 80, &ss));
+    REQUIRE(ga::net::resolve_peer("127.0.0.1:1234", 80,
+                                  ga::net::kDefaultDnsServers, &ss));
     CHECK(ga::net::format_addr(ss) == "127.0.0.1:1234");
     // 省略端口时用 default_port.
-    REQUIRE(ga::net::resolve_peer("127.0.0.1", 4242, &ss));
+    REQUIRE(
+        ga::net::resolve_peer("127.0.0.1", 4242,
+                              ga::net::kDefaultDnsServers, &ss));
     CHECK(ga::net::format_addr(ss) == "127.0.0.1:4242");
   }
 
-  TEST_CASE("resolve_peer: hostname goes through getaddrinfo") {
+  TEST_CASE("resolve_peer: hostname goes through c-ares") {
+    ga::test::MockDnsServer dns;
+    REQUIRE(dns.ok());
+    dns.set_a("peer.test", {"127.0.0.1"});
     sockaddr_storage ss{};
-    REQUIRE(ga::net::resolve_peer("localhost:5678", 80, &ss));
+    REQUIRE(ga::net::resolve_peer("peer.test:5678", 80, dns.servers_csv(),
+                                  &ss));
     CHECK(reinterpret_cast<const sockaddr_in*>(&ss)->sin_family == AF_INET);
     CHECK(ga::net::format_addr(ss) == "127.0.0.1:5678");
+    CHECK(dns.queries() > 0);
   }
 
   TEST_CASE("resolve_peer: malformed specs are rejected, not defaulted") {
+    ga::test::MockDnsServer dns;
+    REQUIRE(dns.ok());
+    const std::string servers = dns.servers_csv();
     sockaddr_storage ss{};
     // 端口不是整数 / 越界: 不能悄悄退回 default_port, 否则会连到错误端口.
-    CHECK_FALSE(ga::net::resolve_peer("localhost:abc", 80, &ss));
-    CHECK_FALSE(ga::net::resolve_peer("localhost:70000", 80, &ss));
-    CHECK_FALSE(ga::net::resolve_peer(":1234", 80, &ss));
-    CHECK_FALSE(ga::net::resolve_peer("", 80, &ss));
-    // 不存在的名字 (RFC 2606 保留 TLD), 解析失败必须返回 false.
-    CHECK_FALSE(ga::net::resolve_peer("does-not-exist.invalid:1234", 80, &ss));
+    CHECK_FALSE(ga::net::resolve_peer("peer.test:abc", 80, servers, &ss));
+    CHECK_FALSE(ga::net::resolve_peer("peer.test:70000", 80, servers, &ss));
+    CHECK_FALSE(ga::net::resolve_peer(":1234", 80, servers, &ss));
+    CHECK_FALSE(ga::net::resolve_peer("", 80, servers, &ss));
+    // 不存在的名字: mock DNS 回 NXDOMAIN, 解析失败必须返回 false.
+    CHECK_FALSE(
+        ga::net::resolve_peer("does-not-exist.invalid:1234", 80, servers,
+                              &ss));
   }
 
   TEST_CASE("parse_ip_literal accepts IPv4 and IPv6 literals") {

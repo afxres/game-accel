@@ -22,6 +22,9 @@ RELAY=1
 # RELAY_BIND6=::
 # 出口侧域名解析族偏好: v4 (默认, 先 A 再 AAAA 回退) 或 v6 (先 AAAA 再 A).
 # RELAY_DNS_PREFER=v4
+# 上游 DNS 服务器 (两端共用, 逗号分隔); 未指定时只查 8.8.8.8,1.1.1.1,
+# 不读系统 resolv.conf / hosts.
+# DNS_SERVERS=8.8.8.8,1.1.1.1
 
 # ── TCP 流代理 (可选) ──────────────────────────────────────────────────────
 # 打开 --tcp (需 RELAY=1): 接受客户端 SOCKS5 CONNECT 与 --tcp-forward 的

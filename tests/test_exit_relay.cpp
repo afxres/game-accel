@@ -1,33 +1,45 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "doctest.h"
 #include "net/addr.h"
+#include "net/dns_resolver.h"
 #include "proxy/socks5.h"
+#include "support/mock_dns.h"
 #include "tunnel/exit_relay.h"
+#include "util/clock.h"
 
 // 出口中继的纯逻辑: 流表准入/淘汰, TTL 回收, 域名缓存与目标解析.
-// 不碰真实目标与网络 DNS (只用 /etc/hosts 里的 localhost 验证解析成功分支).
+// 域名解析用本地 mock DNS 驱动 c-ares, 不依赖外网或 /etc/hosts.
 
 using ga::proxy::Envelope;
 using ga::proxy::kAtypDomain;
 using ga::proxy::kAtypIpv4;
 using ga::proxy::kAtypIpv6;
 using ga::tunnel::dns_cache_store;
+using ga::tunnel::exit_relay_append_pollfds;
+using ga::tunnel::exit_relay_next_deadline_ns;
+using ga::tunnel::exit_relay_process_poll;
 using ga::tunnel::ExitRelay;
 using ga::tunnel::expire_flows;
 using ga::tunnel::kDefaultMaxUdpFlows;
+using ga::tunnel::kDnsFailTtlNs;
 using ga::tunnel::kDnsTtlNs;
 using ga::tunnel::kMaxDnsCacheEntries;
+using ga::tunnel::poll_dns;
 using ga::tunnel::relay_flow;
-using ga::tunnel::relay_target;
+using ga::tunnel::relay_target_async;
+using ga::tunnel::RelayTargetStatus;
 
 namespace {
 
@@ -64,6 +76,58 @@ Envelope domain_envelope(const std::string& host,
   return e;
 }
 
+bool drive_relay_once(ExitRelay* relay, int timeout_ms) {
+  std::vector<pollfd> fds;
+  exit_relay_append_pollfds(relay, &fds);
+  const int rc =
+      ::poll(fds.empty() ? nullptr : fds.data(), fds.size(), timeout_ms);
+  const std::int64_t after = ga::util::steady_ns();
+  if (rc > 0) {
+    exit_relay_process_poll(relay, fds, after);
+  }
+  poll_dns(relay, after);
+  return rc > 0;
+}
+
+bool drive_relay_until_cache(ExitRelay* relay, const std::string& host,
+                             int max_ms = 2000) {
+  const std::int64_t deadline =
+      ga::util::steady_ns() + static_cast<std::int64_t>(max_ms) * 1'000'000;
+  for (;;) {
+    const std::int64_t now = ga::util::steady_ns();
+    poll_dns(relay, now);
+    if (relay->dns.contains(host)) {
+      return true;
+    }
+    const std::int64_t d = exit_relay_next_deadline_ns(relay, now);
+    int timeout_ms = 20;
+    if (d <= now) {
+      timeout_ms = 0;
+    } else if (d < now + 20 * 1'000'000LL) {
+      timeout_ms = static_cast<int>((d - now + 999'999) / 1'000'000);
+    }
+    (void)drive_relay_once(relay, timeout_ms);
+    if (ga::util::steady_ns() >= deadline) {
+      return false;
+    }
+  }
+}
+
+bool drive_relay_until_idle(ExitRelay* relay, int max_ms = 2000) {
+  const std::int64_t deadline =
+      ga::util::steady_ns() + static_cast<std::int64_t>(max_ms) * 1'000'000;
+  for (;;) {
+    poll_dns(relay, ga::util::steady_ns());
+    if (relay->dns_resolver == nullptr || relay->dns_resolver->idle()) {
+      return true;
+    }
+    (void)drive_relay_once(relay, 20);
+    if (ga::util::steady_ns() >= deadline) {
+      return false;
+    }
+  }
+}
+
 }  // namespace
 
 TEST_CASE("exit relay: relay_target 解析 IPv4/IPv6 与非法类型") {
@@ -76,7 +140,7 @@ TEST_CASE("exit relay: relay_target 解析 IPv4/IPv6 与非法类型") {
   e.atyp = kAtypIpv4;
   e.addr = v4;
   e.port = 8080;
-  REQUIRE(relay_target(&relay, e, 0, &out));
+  REQUIRE(relay_target_async(&relay, e, 0, &out) == RelayTargetStatus::kOk);
   const auto* in = reinterpret_cast<const sockaddr_in*>(&out);
   CHECK(in->sin_family == AF_INET);
   CHECK(ntohl(in->sin_addr.s_addr) == 0x7f000001u);
@@ -87,30 +151,30 @@ TEST_CASE("exit relay: relay_target 解析 IPv4/IPv6 与非法类型") {
   e.atyp = kAtypIpv6;
   e.addr = v6;
   e.port = 443;
-  REQUIRE(relay_target(&relay, e, 0, &out));
+  REQUIRE(relay_target_async(&relay, e, 0, &out) == RelayTargetStatus::kOk);
   CHECK(reinterpret_cast<const sockaddr_in6*>(&out)->sin6_family == AF_INET6);
   CHECK(ntohs(reinterpret_cast<const sockaddr_in6*>(&out)->sin6_port) == 443);
 
   // 未知 atyp 直接拒绝.
   e.atyp = 0x09;
   e.addr = v4;
-  CHECK_FALSE(relay_target(&relay, e, 0, &out));
+  CHECK(relay_target_async(&relay, e, 0, &out) == RelayTargetStatus::kError);
 
   // 域名长度字节为 0: domain_of 返回空串, 拒绝且不计 DNS 失败.
   const std::uint8_t empty_domain[1] = {0};
   e.atyp = kAtypDomain;
   e.addr = empty_domain;
-  CHECK_FALSE(relay_target(&relay, e, 0, &out));
+  CHECK(relay_target_async(&relay, e, 0, &out) == RelayTargetStatus::kError);
   CHECK(relay.unresolved == 0);
 
-  // 域名非法 (内嵌 NUL): resolve_domain 拒绝, 计 unresolved.
+  // 域名非法 (内嵌 NUL): 直接拒绝并计 unresolved, 不发查询.
   const std::uint8_t nul_domain[4] = {3, 'a', 0, 'b'};
   e.addr = nul_domain;
-  CHECK_FALSE(relay_target(&relay, e, 0, &out));
+  CHECK(relay_target_async(&relay, e, 0, &out) == RelayTargetStatus::kError);
   CHECK(relay.unresolved == 1);
 }
 
-TEST_CASE("exit relay: relay_target 命中/刷新域名缓存") {
+TEST_CASE("exit relay: relay_target 命中域名缓存") {
   ExitRelay relay;
   relay.bind_addr4 = "127.0.0.1";
   sockaddr_storage out{};
@@ -120,26 +184,12 @@ TEST_CASE("exit relay: relay_target 命中/刷新域名缓存") {
   dns_cache_store(&relay, "game.example", cached, 100 * kSec);
   std::vector<std::uint8_t> storage;
   const Envelope e = domain_envelope("game.example", &storage);
-  REQUIRE(relay_target(&relay, e, 120 * kSec, &out));
+  REQUIRE(relay_target_async(&relay, e, 120 * kSec, &out) ==
+          RelayTargetStatus::kOk);
   const auto* in = reinterpret_cast<const sockaddr_in*>(&out);
   CHECK(ntohl(in->sin_addr.s_addr) == 0xc0000207u);
   CHECK(ntohs(in->sin_port) == 5353);
-
-  // 缓存过期后重新解析 (localhost 在 /etc/hosts 里, 不依赖外网 DNS),
-  // 并把新结果写回缓存.
-  const Envelope local = domain_envelope("localhost", &storage);
-  dns_cache_store(&relay, "localhost", cached, 0);
-  REQUIRE(relay.dns.find("localhost") != relay.dns.end());
-  relay.dns["localhost"].expires_ns = 1;
-  const std::int64_t now = 200 * kSec;
-  REQUIRE(relay_target(&relay, local, now, &out));
-  const auto* lo = reinterpret_cast<const sockaddr_in*>(&out);
-  CHECK(lo->sin_family == AF_INET);
-  CHECK(ntohl(lo->sin_addr.s_addr) == 0x7f000001u);
-  CHECK(ntohs(lo->sin_port) == 5353);
-  CHECK(relay.dns["localhost"].expires_ns == now + kDnsTtlNs);
-  CHECK(ntohl(reinterpret_cast<const sockaddr_in*>(&relay.dns["localhost"].addr)
-                  ->sin_addr.s_addr) == 0x7f000001u);
+  CHECK(relay.dns_resolver == nullptr);
 }
 
 TEST_CASE("exit relay: cached IPv6 domain target sets sin6_port") {
@@ -149,7 +199,8 @@ TEST_CASE("exit relay: cached IPv6 domain target sets sin6_port") {
   std::vector<std::uint8_t> storage;
   const Envelope e = domain_envelope("game6.example", &storage);
   sockaddr_storage out{};
-  REQUIRE(relay_target(&relay, e, 120 * kSec, &out));
+  REQUIRE(relay_target_async(&relay, e, 120 * kSec, &out) ==
+          RelayTargetStatus::kOk);
   const auto* got = reinterpret_cast<const sockaddr_in6*>(&out);
   CHECK(got->sin6_family == AF_INET6);
   CHECK(ntohs(got->sin6_port) == 5353);
@@ -169,7 +220,7 @@ TEST_CASE("exit relay: v4-mapped IPv6 literals normalize to IPv4") {
   e.addr = addr_bytes;
   e.port = 8080;
   sockaddr_storage out{};
-  REQUIRE(relay_target(&relay, e, 0, &out));
+  REQUIRE(relay_target_async(&relay, e, 0, &out) == RelayTargetStatus::kOk);
   CHECK(out.ss_family == AF_INET);
   const auto* v4 = reinterpret_cast<const sockaddr_in*>(&out);
   CHECK(ntohl(v4->sin_addr.s_addr) == 0x7f000001u);
@@ -230,56 +281,6 @@ TEST_CASE("exit relay: non-loopback IPv6 target binds relay-bind6") {
       &reinterpret_cast<const sockaddr_in6*>(&bound)->sin6_addr));
 }
 
-TEST_CASE("exit relay: resolve_domain_candidates rejects invalid names") {
-  std::vector<sockaddr_storage> out;
-  CHECK_FALSE(
-      ga::proxy::resolve_domain_candidates("", 53, false, &out));
-  CHECK_FALSE(ga::proxy::resolve_domain_candidates(std::string("a\0b", 3), 53,
-                                                    false, &out));
-  CHECK(out.empty());
-
-  REQUIRE(ga::proxy::resolve_domain_candidates("localhost", 5353, false,
-                                               &out));
-  REQUIRE(!out.empty());
-  CHECK(out.front().ss_family == AF_INET);
-  CHECK(ntohs(reinterpret_cast<const sockaddr_in*>(&out.front())->sin_port) ==
-        5353);
-}
-
-TEST_CASE("exit relay: order_domain_candidates prefers family stably") {
-  const sockaddr_storage v4a = v4_addr(0xc0000201u, 1);
-  const sockaddr_storage v4b = v4_addr(0xc0000202u, 1);
-  const sockaddr_storage v6a = v6_addr("2001:db8::1", 1);
-  const sockaddr_storage v6b = v6_addr("2001:db8::2", 1);
-  const sockaddr_storage weird{};
-  std::vector<sockaddr_storage> list{v6a, v4a, v6b, v4b, weird};
-  ga::proxy::order_domain_candidates(&list, false);
-  REQUIRE(list.size() == 4);
-  CHECK(list[0].ss_family == AF_INET);
-  CHECK(list[1].ss_family == AF_INET);
-  CHECK(list[2].ss_family == AF_INET6);
-  CHECK(list[3].ss_family == AF_INET6);
-  CHECK(reinterpret_cast<const sockaddr_in*>(&list[0])->sin_addr.s_addr ==
-        reinterpret_cast<const sockaddr_in*>(&v4a)->sin_addr.s_addr);
-  CHECK(reinterpret_cast<const sockaddr_in*>(&list[1])->sin_addr.s_addr ==
-        reinterpret_cast<const sockaddr_in*>(&v4b)->sin_addr.s_addr);
-
-  ga::proxy::order_domain_candidates(&list, true);
-  REQUIRE(list.size() == 4);
-  CHECK(list[0].ss_family == AF_INET6);
-  CHECK(list[1].ss_family == AF_INET6);
-  CHECK(list[2].ss_family == AF_INET);
-  CHECK(list[3].ss_family == AF_INET);
-  CHECK(std::memcmp(&reinterpret_cast<const sockaddr_in6*>(&list[0])
-                         ->sin6_addr,
-                    &reinterpret_cast<const sockaddr_in6*>(&v6a)->sin6_addr,
-                    sizeof(in6_addr)) == 0);
-  CHECK(std::memcmp(&reinterpret_cast<const sockaddr_in6*>(&list[1])
-                         ->sin6_addr,
-                    &reinterpret_cast<const sockaddr_in6*>(&v6b)->sin6_addr,
-                    sizeof(in6_addr)) == 0);
-}
-
 TEST_CASE("exit relay: dns_cache_store 过期清理、满员淘汰与原地更新") {
   ExitRelay relay;
   const sockaddr_storage a = v4_addr(0xc0000201u, 1);
@@ -322,6 +323,83 @@ TEST_CASE("exit relay: dns_cache_store 过期清理、满员淘汰与原地更�
   dns_cache_store(&relay, "new", b, now);
   CHECK(relay.dns.size() == 1);
   CHECK(relay.dns.contains("new"));
+}
+
+TEST_CASE("exit relay: c-ares async pending, dedup and positive cache") {
+  ga::test::MockDnsServer server;
+  REQUIRE(server.ok());
+  server.set_a("async.test", {"203.0.113.9"});
+  ExitRelay relay;
+  relay.dns_servers = server.servers_csv();
+  std::vector<std::uint8_t> storage;
+  const Envelope e = domain_envelope("async.test", &storage);
+  sockaddr_storage out{};
+  const std::int64_t now = ga::util::steady_ns();
+  CHECK(relay_target_async(&relay, e, now, &out) ==
+        RelayTargetStatus::kPending);
+  CHECK(relay_target_async(&relay, e, now, &out) ==
+        RelayTargetStatus::kPending);
+  REQUIRE(relay.dns_resolver != nullptr);
+  CHECK(relay.dns_resolver->in_flight("async.test"));
+  CHECK(exit_relay_next_deadline_ns(&relay, now) > now);
+  CHECK(drive_relay_until_cache(&relay, "async.test"));
+  REQUIRE(relay.dns.contains("async.test"));
+  CHECK(relay.dns["async.test"].resolved);
+  CHECK(relay_target_async(&relay, e, ga::util::steady_ns(), &out) ==
+        RelayTargetStatus::kOk);
+  const auto* in = reinterpret_cast<const sockaddr_in*>(&out);
+  CHECK(ntohl(in->sin_addr.s_addr) == 0xcb007109u);
+  CHECK(ntohs(in->sin_port) == 5353);
+  CHECK(server.queries() > 0);
+}
+
+TEST_CASE("exit relay: c-ares failure negative cache and expiry retry") {
+  ga::test::MockDnsServer server;
+  REQUIRE(server.ok());
+  ExitRelay relay;
+  relay.dns_servers = server.servers_csv();
+  std::vector<std::uint8_t> storage;
+  const Envelope e = domain_envelope("missing.test", &storage);
+  sockaddr_storage out{};
+  const std::int64_t now = ga::util::steady_ns();
+  CHECK(relay_target_async(&relay, e, now, &out) ==
+        RelayTargetStatus::kPending);
+  CHECK(drive_relay_until_cache(&relay, "missing.test"));
+  REQUIRE(relay.dns.contains("missing.test"));
+  CHECK_FALSE(relay.dns["missing.test"].resolved);
+  const std::int64_t fail_expiry = relay.dns["missing.test"].expires_ns;
+  CHECK(fail_expiry > now);
+  CHECK(fail_expiry <= ga::util::steady_ns() + kDnsFailTtlNs);
+  const int queries_before = server.queries();
+  const std::uint64_t unresolved_before = relay.unresolved;
+  CHECK(relay_target_async(&relay, e, ga::util::steady_ns(), &out) ==
+        RelayTargetStatus::kError);
+  CHECK(relay.unresolved == unresolved_before + 1);
+  CHECK(server.queries() == queries_before);
+
+  const std::int64_t retry_now = fail_expiry + 1;
+  CHECK(relay_target_async(&relay, e, retry_now, &out) ==
+        RelayTargetStatus::kPending);
+  CHECK(drive_relay_until_idle(&relay));
+  CHECK(relay.dns["missing.test"].expires_ns > fail_expiry);
+  CHECK(server.queries() > queries_before);
+}
+
+TEST_CASE("exit relay: invalid dns-servers config fails closed and caches") {
+  ExitRelay relay;
+  relay.dns_servers = "not-an-ip";
+  std::vector<std::uint8_t> storage;
+  const Envelope e = domain_envelope("badcfg.test", &storage);
+  sockaddr_storage out{};
+  const std::int64_t now = ga::util::steady_ns();
+  CHECK(relay_target_async(&relay, e, now, &out) ==
+        RelayTargetStatus::kError);
+  CHECK(relay.unresolved == 1);
+  REQUIRE(relay.dns.find("badcfg.test") != relay.dns.end());
+  CHECK_FALSE(relay.dns["badcfg.test"].resolved);
+  CHECK(relay_target_async(&relay, e, now + 1, &out) ==
+        RelayTargetStatus::kError);
+  CHECK(relay.unresolved == 2);
 }
 
 TEST_CASE("exit relay: relay_flow 准入、全表 LRU 与上限可配") {

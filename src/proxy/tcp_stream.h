@@ -92,6 +92,13 @@ class TcpStreamManager {
   // 返回 true 时把目标信封解析成 sockaddr (出口侧做 DNS). 仅服务端需要.
   using TargetResolver = std::function<bool(std::span<const std::uint8_t>,
                                             std::int64_t, sockaddr_storage*)>;
+  enum class ResolveStatus : std::uint8_t {
+    kResolved,
+    kFailed,
+    kPending,
+  };
+  using AsyncTargetResolver = std::function<ResolveStatus(
+      std::span<const std::uint8_t>, std::int64_t, sockaddr_storage*)>;
 
   TcpStreamManager(Config cfg, FrameSender sender,
                    TargetResolver resolver = {});
@@ -101,6 +108,9 @@ class TcpStreamManager {
   TcpStreamManager& operator=(const TcpStreamManager&) = delete;
 
   void set_sender(FrameSender sender);
+  // 非阻塞目标解析 (服务端出口侧异步 DNS). 设置后优先于同步 resolver_:
+  // kPending 时流停在 kResolving, 之后每次 poll 重试直到有结果或超时.
+  void set_async_resolver(AsyncTargetResolver resolver);
   // floss < 0 = 未知; 有样本时为 0..1. 仅调整后续令牌桶速率.
   void set_floss(double floss);
   // PONG 的往返样本 (与 UDP stream 的 SendPacer 同源): 驱动速率探测/退让.
@@ -139,6 +149,7 @@ class TcpStreamManager {
  private:
   enum class State : std::uint8_t {
     kOpening,     // 客户端: 已回? 等 OPEN_OK/OPEN_ERR
+    kResolving,   // 服务端: 等异步 DNS 解析目标
     kConnecting,  // 服务端: 非阻塞 connect 目标中
     kOpen,        // 已建立 (服务端未确认前不读目标)
     kOpenErr,     // 服务端: 连接失败墓碑, 重发 OPEN_ERR 直到过期
@@ -191,6 +202,9 @@ class TcpStreamManager {
                         bool timeout);
   void fail_server_connect(Stream* s, int err, std::int64_t now_ns,
                            bool timeout);
+  void fail_server_resolve(Stream* s, std::int64_t now_ns);
+  void start_server_connect(Stream* s, const sockaddr_storage& dst,
+                            std::int64_t now_ns);
   void enter_open_ok(Stream* s, std::int64_t now_ns);
   bool handle_open(const tcp::Frame& f, std::int64_t now_ns);
   void handle_open_ok(const tcp::Frame& f, std::int64_t now_ns);
@@ -218,6 +232,7 @@ class TcpStreamManager {
   Config cfg_;
   FrameSender sender_;
   TargetResolver resolver_;
+  AsyncTargetResolver async_resolver_;
   // 复用编码与解码缓冲, 避免每帧一次堆分配.
   std::vector<std::uint8_t> wire_buf_;
   tcp::Frame rx_frame_;

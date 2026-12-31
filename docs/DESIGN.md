@@ -19,7 +19,7 @@
    `fakeTCP 载体加固`).
 2. **配置文件永不 `source`** (`AGENTS.md` 的"代码纪律"一节): 给 conf 加一行不该等于给代码执行权.
 3. **只在本地提交, 推送要用户明确同意** (`AGENTS.md` 的"提交纪律"一节).
-4. **`ga` 的依赖只有 OpenSSL 的 `libcrypto`** (3.5+, `AGENTS.md` 的"代码纪律"一节): 不要引 `libssl`, 不要引第三方网络库.
+4. **`ga` 的外部依赖只有 OpenSSL 的 `libcrypto` 和 c-ares (`libcares`)** (3.5+, `AGENTS.md` 的"代码纪律"一节): 不要引 `libssl`, 不要引其它第三方网络/异步库.
 5. **文档不写易漂移的数字** (`AGENTS.md` 的"文档纪律"一节): 引用代码用符号名, `scripts/check-docs.sh` 会拦.
 
 ## 1. 分层与边界
@@ -120,6 +120,7 @@ src/wire/block_link_internal.h  块层内部共享断言/类型
 src/wire/fec_negotiation.*   会话选项: 客户端的 FEC 请求 / 服务端的校验与夹住 / 定长编解码
 src/tunnel/probe.*           PING/PONG 探活载荷编解码与发送
 src/tunnel/exit_relay.*      出口中继流表 / DNS 缓存 / 目标解析 (一条流一个 UDP socket)
+src/net/dns_resolver.*       c-ares 异步 DNS 封装: 上游列表, 超时/重试, 同步/异步解析
 src/tunnel/link_metrics.*    链路观测窗口: rtt / 丢包率 / 线速与对账
 src/tunnel/panels.*          [FEC]/[CABLE]/[link]/[tcp] 周期面板打印
 src/tunnel/monitor_slot.*    把运行时计数装进 SlotSnapshot (watch 数据源)
@@ -146,7 +147,6 @@ src/tools/watch_render_common.* 面板共用: 行缓冲/边框/数值格式/指�
 src/tools/watch_render_internal.h  watch_render_*.cpp 内部共享件
 src/tools/watch_render_overview.cpp / _focus.cpp / _chart.cpp / _detail.cpp  各面板块 (单测直接构造快照覆盖)
 src/proxy/socks5.*           SOCKS5 控制状态机 (UDP ASSOCIATE + CONNECT 移交) + 隧道载荷信封
-src/proxy/socks5_internal.h  域名候选过滤/去重内部辅助 (单测直接喂合成 addrinfo)
 src/proxy/tcp_protocol.*     TCP 流代理帧编解码与收发窗口/乱序/FIN 纯状态机
 src/proxy/tcp_stream.*       TCP 流表: SOCKS CONNECT / 静态 TCP 映射 / 出口目标桥接, 流上限/空闲回收/令牌桶
 src/proxy/tcp_stream_internal.h  连接 errno 映射与 poll/getsockopt 检查内部辅助
@@ -476,16 +476,21 @@ CONNECT 不是把 TCP 塞进这个 UDP 信封, 而是 `--tcp` 打开时的独立
 
 ### 域名在出口侧解析, TTL 60s
 在本机解析会把 CDN 选到**用户附近**而不是出口附近, 那正好和加速相反. 所以 ATYP=3 原样带过隧道.
-**代价**: IP 目标零成本, 域名目标在缓存未命中时阻塞一个 DNS 往返; TTL 60s 让 DNS 能变化
-(永久缓存会把所有玩家钉死在同一台服, 看起来像"分错区"). 另外依赖系统 NSS: 发布是动态链接,
-所以可用; 真要改全静态构建, 得先在出口自带 DNS 解析器.
-缓存有上限 (`kMaxDnsCacheEntries = 256`), 满时先清过期项, 仍满则淘汰最早过期的一条, 持续换
-域名不会把表撑大. 域名来自线上信封, 解析前拒绝空串与内嵌 NUL (`getaddrinfo` 遇 NUL 会在
-中间截断, 把 `a.example\0.b` 解析成另一台主机).
-出口解析同时取 A/AAAA (`getaddrinfo(AF_UNSPEC)`), 按 `--relay-dns-prefer` 排序候选:
+**代价**: IP 目标零成本. 域名解析统一走 c-ares (`net/dns_resolver.*`), `src/` 内禁止调用
+系统 `getaddrinfo`; 上游由 `--dns-servers` 指定, 两端共用, 未指定时默认只查
+`8.8.8.8,1.1.1.1`, 不读系统 `resolv.conf` / hosts, 不保留系统回退; 单次超时 2s, 重试 2 次.
+每个事件循环一个 `ares_channel`, 其 UDP/TCP fd 接入主循环 poll 集合, 回调只收集结果, 主循环
+不被 DNS 阻塞. 服务端 UDP 域名解析期间最多暂存 64 帧, 超限丢新包并计 `dnsdrop`; TCP OPEN 的
+流停在 `kResolving`, 解析成功后转非阻塞 connect, 失败/超时回 `OPEN_ERR` host unreachable.
+解析失败与超时写 5s 负缓存, 同一坏域名在 TTL 内不重复查询.
+TTL 60s 让 DNS 能变化 (永久缓存会把所有玩家钉死在同一台服, 看起来像"分错区").
+缓存有上限 (`kMaxDnsCacheEntries = 256`, 正负缓存共用), 满时先清过期项, 仍满则淘汰最早过期的
+一条, 持续换域名不会把表撑大. 域名来自线上信封, 解析前拒绝空串与内嵌 NUL (c-ares 与 libc
+解析器同样会在 NUL 处截断).
+出口解析同时取 A/AAAA (`AF_UNSPEC`), 按 `--relay-dns-prefer` 排序候选:
 默认 `v4` 先 A 再 AAAA, `v6` 先 AAAA 再 A; 偏好族缺失时自然回退到另一族. 这里的偏好只是
 候选排序, 首选族有记录但目标不可达时不会自动换族重试. 缓存只存选中的第一条地址, TTL 过期后
-重查可以跟随 DNS 变族. 偏好是服务端进程级配置, 不进入线上信封; 客户端与应用侧仍是 IPv4.
+重查可以跟随 DNS 变族. 偏好是服务端进程级配置, 不进入线上信封; 客户端 `--peer` 仍只查 A (IPv4).
 
 ### 流 ID 放在载荷里, 不放传输层, 也不复用块号
 线上格式: `flow_id(4, 大端) | atyp | addr | port | data`, 由客户端按**本地 UDP 源地址**分配.
@@ -988,10 +993,10 @@ TCP 段在记录层 AEAD 之外, 构造合法形状的伪造段不需要 PSK; �
 - **`--psk-file` 权限**: 打开后先 `fstat`, 组/其他人有任何权限位 (即不是 0600/0400 这类
   owner-only) 就拒绝读取并退出 2; `keygen --out` 落盘本来就是 0600. 提示文案要求 `chmod 600`.
 - `Handshake::feed` 里重复且不可达的 `role_ == kInitiator` 分支已删除.
-- **保留的边界**: 域名缓存未命中仍会在主循环里阻塞一个 DNS 往返 (见上); 出口中继仍允许目标为
-  回环/私网/元数据地址 — 静态映射到 `127.0.0.1` 与内网目标是合法用法, 且本地 SOCKS5 默认只绑
-  回环, 客户端与出口共享 PSK 是信任边界. 如果将来把客户端视为不完全可信, 需要另加目标白名单/
-  私有地址拒绝, 那会同时改掉静态映射的现有语义.
+- **保留的边界**: 域名解析已异步化并有 2s 超时/2 次重试/5s 负缓存/并发上限 (见"域名在出口侧
+  解析"一节); 出口中继仍允许目标为回环/私网/元数据地址 — 静态映射到 `127.0.0.1` 与内网目标
+  是合法用法, 且本地 SOCKS5 默认只绑回环, 客户端与出口共享 PSK 是信任边界. 如果将来把客户端
+  视为不完全可信, 需要另加目标白名单/私有地址拒绝, 那会同时改掉静态映射的现有语义.
 
 ### 已做: PSK 认证的 `mac1`
 先分清两种威胁:

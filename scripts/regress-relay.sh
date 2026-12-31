@@ -14,9 +14,11 @@
 # as an AEAD failure, with `bad 0` and nothing else);
 # 3. neither end reports an authentication failure;
 # 4. two domain-name envelopes (ATYP=3) are resolved on the exit side and use the
-#    DNS cache: the server runs with HOSTALIASES mapping an alias the client
-#    cannot resolve; after the first echo the alias file is broken, so the second
-#    envelope only succeeds if the exit-side 60s cache is hit.
+#    DNS cache: the server points --dns-servers at a local mock DNS that answers
+#    the first A query for gaexitonly and then fails every later query, so the
+#    second envelope only succeeds if the exit-side 60s cache is hit.
+# 5. SOCKS5 TCP CONNECT to a domain target exercises the server-side async DNS
+#    pending -> connect path through TcpStreamManager.
 #
 # `--fec` is kept on purpose so the block-mode panel (`[FEC]`) is covered too;
 # passthrough mode only prints the `[CABLE]` periodic line.
@@ -45,6 +47,7 @@ command -v python3 >/dev/null || {
 PORT_SRV=${GA_T_SRV:-40421}
 PORT_SOCKS=${GA_T_SOCKS:-15081}
 PORT_TGT=${GA_T_TGT:-15001}
+PORT_TCP_TGT=${GA_T_TCP_TGT:-15002}
 
 TMP=$(mktemp -d)
 SRV_LOG=$TMP/server.log
@@ -55,7 +58,7 @@ fail=0
 
 cleanup() {
   # shellcheck disable=SC2086
-  kill ${TGT_PID:-} ${SRV_PID:-} ${CLI_PID:-} 2>/dev/null
+  kill ${TGT_PID:-} ${TCP_TGT_PID:-} ${DNS_PID:-} ${SRV_PID:-} ${CLI_PID:-} 2>/dev/null
   wait 2>/dev/null
   rm -rf "$TMP"
 }
@@ -73,16 +76,83 @@ while True:
 PY
 TGT_PID=$!
 
-# 只有服务端能解析 gaexitonly (客户端进程没有 HOSTALIASES), 用来证明出口侧解析.
-printf 'gaexitonly localhost\n' >"$TMP/hosts"
-HOSTALIASES="$TMP/hosts" stdbuf -oL "$BIN" tunnel-server --listen "$PORT_SRV" --bind 127.0.0.1 \
-  --cable udp --psk-hex "$PSK" --relay --relay-bind4 127.0.0.1 \
+# TCP echo target for SOCKS5 CONNECT + domain resolution test.
+python3 - "$PORT_TCP_TGT" >"$TMP/tcp_target.log" 2>&1 <<'PY' &
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(('127.0.0.1', int(sys.argv[1])))
+s.listen(8)
+while True:
+    c, a = s.accept()
+    data = b''
+    while True:
+        d = c.recv(65536)
+        if not d:
+            break
+        c.sendall(d)
+    c.close()
+PY
+TCP_TGT_PID=$!
+
+# 本地 mock DNS: 每个测试域名第一次 A 查询返回 127.0.0.1, 之后 A 查询都失败;
+# AAAA 返回空应答. 服务端只配置这一个上游, 用来证明出口侧解析 + 60s 缓存命中.
+python3 - "$TMP/dns.port" >"$TMP/dns.log" 2>&1 <<'PY' &
+import socket, struct, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(('127.0.0.1', 0))
+with open(sys.argv[1], 'w') as f:
+    f.write(str(s.getsockname()[1]))
+answered = set()
+names = {'gaexitonly', 'gatcp'}
+while True:
+    data, addr = s.recvfrom(2048)
+    if len(data) < 12:
+        continue
+    off = 12
+    labels = []
+    while off < len(data) and data[off] != 0:
+        n = data[off]
+        labels.append(data[off + 1:off + 1 + n].decode('ascii', 'ignore').lower())
+        off += 1 + n
+    if off + 5 > len(data):
+        continue
+    qend = off + 1 + 4
+    qtype = struct.unpack('!H', data[off + 1:off + 3])[0]
+    name = '.'.join(labels)
+    if name == 'gadrop':
+        continue
+    if name in names and qtype == 1 and name not in answered:
+        answered.add(name)
+        resp = data[:2] + struct.pack('!HHHHH', 0x8180, 1, 1, 0, 0) + data[12:qend]
+        resp += struct.pack('!HHHIH', 0xc00c, 1, 1, 60, 4) + socket.inet_aton('127.0.0.1')
+    elif name in names and qtype == 28:
+        resp = data[:2] + struct.pack('!HHHHH', 0x8180, 1, 0, 0, 0) + data[12:qend]
+    else:
+        resp = data[:2] + struct.pack('!HHHHH', 0x8183, 1, 0, 0, 0) + data[12:qend]
+    s.sendto(resp, addr)
+PY
+DNS_PID=$!
+for _ in $(seq 1 40); do
+  [ -s "$TMP/dns.port" ] && break
+  sleep 0.05
+done
+DNS_PORT=$(cat "$TMP/dns.port" 2>/dev/null)
+if [ -z "$DNS_PORT" ]; then
+  echo "regress-relay: mock DNS failed to start" >&2
+  cat "$TMP/dns.log" >&2
+  exit 1
+fi
+
+stdbuf -oL "$BIN" tunnel-server --listen "$PORT_SRV" --bind 127.0.0.1 \
+  --cable udp --psk-hex "$PSK" --relay --relay-bind4 127.0.0.1 --tcp \
+  --dns-servers "127.0.0.1:$DNS_PORT" \
   --stats-ms 500 --log-ms 500 --idle-ms 20000 >"$SRV_LOG" 2>&1 &
 SRV_PID=$!
 sleep 0.6
 
 stdbuf -oL "$BIN" tunnel-client --peer "127.0.0.1:$PORT_SRV" --cable udp \
-  --psk-hex "$PSK" --fec --socks5 "127.0.0.1:$PORT_SOCKS" \
+  --psk-hex "$PSK" --fec --tcp --socks5 "127.0.0.1:$PORT_SOCKS" \
   --stats-ms 500 --log-ms 500 --idle-ms 20000 >"$CLI_LOG" 2>&1 &
 CLI_PID=$!
 
@@ -127,8 +197,55 @@ if ! grep -qx 100 "$TGT_LOG"; then
   exit 1
 fi
 
-# 破坏别名映射后再发第二条: 如果重新解析会失败, 只有命中出口侧缓存才能回显.
-printf 'gaexitonly no-such-host.invalid\n' >"$TMP/hosts"
+# SOCKS5 TCP CONNECT 到域名 gatcp: 服务端异步解析在途 -> kResolving -> connect.
+if python3 - "$PORT_SOCKS" "$PORT_TCP_TGT" <<'PY'
+import socket, struct, sys
+proxy, tgt_port = int(sys.argv[1]), int(sys.argv[2])
+s = socket.create_connection(('127.0.0.1', proxy), timeout=5)
+s.sendall(b'\x05\x01\x00')
+assert s.recv(2) == b'\x05\x00'
+name = b'gatcp'
+s.sendall(b'\x05\x01\x00\x03' + bytes([len(name)]) + name + struct.pack('!H', tgt_port))
+head = b''
+while len(head) < 4:
+    d = s.recv(4 - len(head))
+    if not d:
+        raise SystemExit('short socks reply')
+    head += d
+assert head[0] == 5 and head[1] == 0, head
+if head[3] == 1:
+    rest = 4 + 2
+elif head[3] == 4:
+    rest = 16 + 2
+elif head[3] == 3:
+    l = s.recv(1)
+    rest = l[0] + 2
+else:
+    raise SystemExit('bad bind atyp')
+bnd = b''
+while len(bnd) < rest:
+    d = s.recv(rest - len(bnd))
+    if not d:
+        raise SystemExit('short bind addr')
+    bnd += d
+payload = b'ga-tcp-domain-ok'
+s.sendall(payload)
+got = b''
+while len(got) < len(payload):
+    d = s.recv(len(payload) - len(got))
+    if not d:
+        break
+    got += d
+assert got == payload, got
+s.close()
+PY
+then
+  ok "SOCKS5 TCP CONNECT to domain resolved via c-ares"
+else
+  bad "SOCKS5 TCP CONNECT to domain resolved via c-ares" "see logs"
+fi
+
+# mock DNS 已不再回答 gaexitonly: 重新解析会失败, 只有命中出口侧缓存才能回显.
 python3 - "$RELAY_PORT" "$PORT_TGT" <<'PY'
 import socket, struct, sys
 relay, tgt = int(sys.argv[1]), int(sys.argv[2])
@@ -200,6 +317,52 @@ grep -q "unresolved 0" <<<"$SPANEL" &&
 grep -qiE "key confirmation|auth fail|rx_auth_fail [1-9]" "$SRV_LOG" "$CLI_LOG" &&
   bad "no authentication failures on either end" ||
   ok "no authentication failures on either end"
+
+# TCP CONNECT to an unknown domain: server c-ares fails NXDOMAIN, SOCKS5 gets 0x04.
+if python3 - "$PORT_SOCKS" "$PORT_TCP_TGT" <<'PY'
+import socket, struct, sys
+proxy, tgt_port = int(sys.argv[1]), int(sys.argv[2])
+s = socket.create_connection(('127.0.0.1', proxy), timeout=5)
+s.sendall(b'\x05\x01\x00')
+assert s.recv(2) == b'\x05\x00'
+name = b'missing-tcp'
+s.sendall(b'\x05\x01\x00\x03' + bytes([len(name)]) + name + struct.pack('!H', tgt_port))
+head = b''
+while len(head) < 4:
+    d = s.recv(4 - len(head))
+    if not d:
+        raise SystemExit('short socks reply')
+    head += d
+assert head[0] == 5 and head[1] == 4, head
+s.close()
+PY
+then
+  ok "SOCKS5 TCP CONNECT to unknown domain maps to 0x04"
+else
+  bad "SOCKS5 TCP CONNECT to unknown domain maps to 0x04" "see logs"
+fi
+
+# 70 个待解析帧 (mock DNS 对 gadrop 不应答) 填满服务端 64 帧等待队列,
+# 多出的应计入 dnsdrop.
+python3 - "$RELAY_PORT" "$PORT_TGT" <<'PY'
+import socket, struct, sys
+relay, tgt = int(sys.argv[1]), int(sys.argv[2])
+name = b'gadrop'
+dom = b'\x03' + bytes([len(name)]) + name + struct.pack('!H', tgt)
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for _ in range(70):
+    s.sendto(b'\x00\x00\x00' + dom + b'Z' * 16, ('127.0.0.1', relay))
+PY
+DNSDROP=0
+for _ in $(seq 1 15); do
+  SDNS=$(grep -E '^\[srv[0-9]+\]\[relay\]' "$SRV_LOG" | tail -1)
+  DNSDROP=$(field "$SDNS" dnsdrop)
+  [ "${DNSDROP:-0}" -ge 1 ] 2>/dev/null && break
+  sleep 0.1
+done
+[ "${DNSDROP:-0}" -ge 1 ] 2>/dev/null &&
+  ok "pending relay queue overflow counted as dnsdrop (dnsdrop=$DNSDROP)" ||
+  bad "pending relay queue overflow counted as dnsdrop" "${SDNS:-<none>}"
 
 if [ "$fail" -ne 0 ]; then
   echo "regress-relay: FAIL" >&2

@@ -77,6 +77,7 @@ TEST_CASE("tunnel cli: defaults") {
   CHECK(a.relay_bind4 == "0.0.0.0");
   CHECK(a.relay_bind6 == "::");
   CHECK(a.relay_dns_prefer == "v4");
+  CHECK(a.dns_servers == "8.8.8.8,1.1.1.1");
   CHECK(a.workers == 8);
   CHECK(a.relay_class == "adaptive");
   CHECK(a.socks5_port == 0);
@@ -105,8 +106,8 @@ TEST_CASE("tunnel cli: help is rendered from the same table") {
       "--critical",    "--fb-ms",      "--stats-ms",    "--flow-ttl-ms",
       "--udp-max-flows",
       "--sim-loss",    "--workers",    "--relay",       "--relay-bind4",
-      "--relay-bind6", "--relay-dns-prefer", "--relay-class", "--socks5",
-      "--udp-forward", "--tcp-forward",
+      "--relay-bind6", "--relay-dns-prefer", "--dns-servers", "--relay-class",
+      "--socks5", "--udp-forward", "--tcp-forward",
       "--rekey-ms",
       "--no-retx",     "--business-idle-ms", "--tcp", "--tcp-max-streams",
       "--tcp-idle-ms", "--tcp-rate-kbps", "--probe-max-kbps",
@@ -121,6 +122,7 @@ TEST_CASE("tunnel cli: help is rendered from the same table") {
   CHECK(help.find("(default 600000)") != std::string::npos);
   CHECK(help.find("(default adaptive)") != std::string::npos);
   CHECK(help.find("(default v4)") != std::string::npos);
+  CHECK(help.find("(default 8.8.8.8,1.1.1.1)") != std::string::npos);
   CHECK(help.find("(default ::)") != std::string::npos);
   CHECK(help.find("(default 96)") != std::string::npos);
   CHECK(help.find("(default 1200000)") != std::string::npos);
@@ -439,6 +441,15 @@ TEST_CASE("tunnel cli: relay IPv6 bind and DNS preference") {
   CHECK(a.relay_dns_prefer == "v6");
   CHECK(ga::cli::validate_tunnel_args(a, &err));
 
+  TunnelArgs dns;
+  REQUIRE(parse({"--dns-servers", "192.0.2.53:5353,[2001:db8::1]:53"}, &dns,
+                &err));
+  CHECK(dns.dns_servers == "192.0.2.53:5353,[2001:db8::1]:53");
+  CHECK(ga::cli::validate_tunnel_args(dns, &err));
+  dns.dns_servers = "not-an-ip";
+  CHECK_FALSE(ga::cli::validate_tunnel_args(dns, &err));
+  CHECK(err == "--dns-servers DNS server must be an IP literal: not-an-ip");
+
   // 旧参数名不做兼容: 必须明确落到 unknown argument, 不能静默忽略.
   TunnelArgs old;
   CHECK_FALSE(parse({"--relay-bind", "127.0.0.1"}, &old, &err));
@@ -715,6 +726,7 @@ TEST_CASE("tunnel cli: empty strings and bad numbers are rejected explicitly") {
   rejects({"--relay-bind4", ""}, "--relay-bind4 empty value");
   rejects({"--relay-bind6", ""}, "--relay-bind6 empty value");
   rejects({"--relay-dns-prefer", ""}, "--relay-dns-prefer empty value");
+  rejects({"--dns-servers", ""}, "--dns-servers empty value");
   rejects({"--relay-class", ""}, "--relay-class empty value");
   rejects({"--shard-max", "abc"}, "--shard-max expects an integer, got abc");
   rejects({"--crit-gap-ms", "x"}, "--crit-gap-ms expects an integer, got x");
@@ -805,6 +817,8 @@ TEST_CASE("tunnel cli: help is filtered by role") {
   CHECK(srv.find("--relay-bind4") != std::string::npos);
   CHECK(srv.find("--relay-bind6") != std::string::npos);
   CHECK(srv.find("--relay-dns-prefer") != std::string::npos);
+  CHECK(srv.find("--dns-servers") != std::string::npos);
+  CHECK(cli.find("--dns-servers") != std::string::npos);
   CHECK(cli.find("--fec") != std::string::npos);
   CHECK(cli.find("--relay-class") != std::string::npos);
   CHECK(cli.find("--relay-bind4") == std::string::npos);

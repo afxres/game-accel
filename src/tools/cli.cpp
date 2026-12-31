@@ -294,6 +294,16 @@ bool apply_relay_dns_prefer(TunnelArgs* a, const char* v, std::string* e) {
   return true;
 }
 
+bool apply_dns_servers(TunnelArgs* a, const char* v, std::string* e) {
+  std::string tmp;
+  if (!set_string(v, &tmp, e)) {
+    *e = std::string("--dns-servers ") + *e;
+    return false;
+  }
+  a->dns_servers = std::move(tmp);
+  return true;
+}
+
 bool apply_relay_class(TunnelArgs* a, const char* v, std::string* e) {
   std::string tmp;
   if (!set_string(v, &tmp, e)) {
@@ -470,6 +480,10 @@ const OptDef kOptions[] = {
     {"--relay-bind6", "<ipv6>", "egress IPv6 socket bind address",
      [](const TunnelArgs& a) { return a.relay_bind6; }, apply_relay_bind6,
      OptScope::kServer},
+    {"--dns-servers", "<ip[:port][,ip[:port]...]>",
+     "upstream DNS servers on both ends; default 8.8.8.8,1.1.1.1",
+     [](const TunnelArgs& a) { return a.dns_servers; }, apply_dns_servers,
+     OptScope::kBoth},
     {"--relay-dns-prefer", "<v4|v6>",
      "exit DNS preference: v4 tries A then AAAA, v6 tries AAAA then A",
      [](const TunnelArgs& a) { return a.relay_dns_prefer; },
@@ -654,6 +668,10 @@ bool validate_tunnel_args(const TunnelArgs& args, std::string* err) {
   }
   if (args.relay_dns_prefer != "v4" && args.relay_dns_prefer != "v6") {
     *err = "--relay-dns-prefer must be v4 or v6";
+    return false;
+  }
+  if (!ga::net::validate_dns_servers(args.dns_servers, err)) {
+    *err = "--dns-servers " + *err;
     return false;
   }
   sockaddr_storage bind_ss{};

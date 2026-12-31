@@ -42,6 +42,7 @@ ROOT_SLOW_SCRIPTS=(
   stress-tcp-forward
   stress-tcp-proxy
 )
+ROOTLESS_SLOW_SCRIPTS=(stress-dns)
 
 TIER=quick
 ROUNDS=1
@@ -133,7 +134,8 @@ run_cmd() {
 run_rootless() {
   local name=$1
   local log=${2:-$RUNDIR/$name.log}
-  run_cmd "$name" "$log" timeout "$TIMEOUT_S" \
+  local label=${3:-$name}
+  run_cmd "$label" "$log" timeout "$TIMEOUT_S" \
     env GA_BIN="$BIN" bash "$ROOT/scripts/$name.sh" "$BIN" || true
 }
 
@@ -172,7 +174,7 @@ if [ ! -x "$BIN" ]; then
 fi
 
 for check in check-shell check-format check-cmake-format check-docs \
-  check-secrets check-text; do
+  check-secrets check-text check-dns; do
   run_cmd "$check" "$RUNDIR/$check.log" timeout "$TIMEOUT_S" \
     bash "$ROOT/scripts/$check.sh" || true
 done
@@ -195,6 +197,15 @@ fi
 
 if [ "$TIER" = full ]; then
   for round in $(seq 1 "$ROUNDS"); do
+    for script in "${ROOTLESS_SLOW_SCRIPTS[@]}"; do
+      label=$script
+      log="$RUNDIR/$script.log"
+      if [ "$ROUNDS" -gt 1 ]; then
+        label="$script#r$round"
+        log="$RUNDIR/$script-r$round.log"
+      fi
+      run_rootless "$script" "$log" "$label"
+    done
     for script in "${ROOT_SLOW_SCRIPTS[@]}"; do
       label=$script
       log="$RUNDIR/$script.log"

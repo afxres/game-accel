@@ -16,6 +16,7 @@
 #include "monitor/process_stats.h"
 #include "net/accept_gate.h"
 #include "net/addr.h"
+#include "net/dns_resolver.h"
 #include "net/forward_spec.h"
 #include "net/udp_socket.h"
 #include "proxy/socks5.h"
@@ -163,14 +164,12 @@ TEST_CASE("proxy edge: socks5 listen errors, envelope types and domain list") {
       std::span<const std::uint8_t>(domain.data(), domain.size()), 1, &ss));
 
   std::vector<sockaddr_storage> out;
-  ga::proxy::order_domain_candidates(nullptr, false);
-  CHECK_FALSE(ga::proxy::resolve_domain_candidates("localhost", 53, false,
-                                                   nullptr));
-  const std::string too_long = std::string(70, 'a') + ".invalid";
-  CHECK_FALSE(
-      ga::proxy::resolve_domain_candidates(too_long, 53, false, &out));
-  CHECK(out.empty());
-  CHECK(ga::proxy::resolve_domain_candidates("::1", 5353, true, &out));
+  ga::net::order_domain_candidates(nullptr, false);
+  std::string dns_err;
+  CHECK(ga::net::validate_dns_servers("8.8.8.8,1.1.1.1", &dns_err));
+  CHECK_FALSE(ga::net::validate_dns_servers("not-an-ip", &dns_err));
+  CHECK(ga::net::resolve_hosts_sync("::1", 5353, true, false,
+                                    "127.0.0.1:1", &out));
   REQUIRE(!out.empty());
   CHECK(out.front().ss_family == AF_INET6);
 }
@@ -220,11 +219,13 @@ TEST_CASE("exit relay edge: null/bad envelope and rebuild bind failure") {
   relay.bind_addr6 = "not-an-ip";
   Envelope e;
   sockaddr_storage out{};
-  CHECK_FALSE(ga::tunnel::relay_target(&relay, e, 0, nullptr));
+  CHECK(ga::tunnel::relay_target_async(&relay, e, 0, nullptr) ==
+        ga::tunnel::RelayTargetStatus::kError);
 
   e.atyp = kAtypIpv4;
   e.port = 9;
-  CHECK_FALSE(ga::tunnel::relay_target(&relay, e, 0, &out));
+  CHECK(ga::tunnel::relay_target_async(&relay, e, 0, &out) ==
+        ga::tunnel::RelayTargetStatus::kError);
 
   sockaddr_storage loop{};
   auto* v4 = reinterpret_cast<sockaddr_in*>(&loop);

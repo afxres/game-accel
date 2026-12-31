@@ -2,7 +2,6 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
-#include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -11,7 +10,6 @@
 #include <cstring>
 
 #include "net/tcp_keepalive.h"
-#include "proxy/socks5_internal.h"
 
 namespace ga::proxy {
 namespace {
@@ -247,134 +245,6 @@ std::string domain_of(std::span<const std::uint8_t> addr) {
     return {};
   }
   return std::string(reinterpret_cast<const char*>(addr.data() + 1), n);
-}
-
-bool resolve_domain(const std::string& host, std::uint16_t port,
-                    sockaddr_storage* out) {
-  // 名字来自线上信封, 可能带内嵌 NUL: getaddrinfo 会在第一个 NUL 截断,
-  // 把 "allowed.example\0.evil" 解析成另一台主机. 这种字节序列直接拒绝.
-  if (host.empty() || host.find('\0') != std::string::npos || out == nullptr) {
-    return false;
-  }
-  addrinfo hints{};
-  hints.ai_family =
-      AF_INET;  // socks_probe 仍按 IPv4 解析; 出口中继走 candidates
-  hints.ai_socktype = SOCK_DGRAM;
-  addrinfo* res = nullptr;
-  if (::getaddrinfo(host.c_str(), nullptr, &hints, &res) != 0 ||
-      res == nullptr) {
-    return false;
-  }
-  std::memset(out, 0, sizeof(*out));
-  std::memcpy(out, res->ai_addr, sizeof(sockaddr_in));
-  reinterpret_cast<sockaddr_in*>(out)->sin_port = htons(port);
-  ::freeaddrinfo(res);
-  return true;
-}
-
-void order_domain_candidates(std::vector<sockaddr_storage>* addrs,
-                             bool prefer_v6) {
-  if (addrs == nullptr) {
-    return;
-  }
-  std::vector<sockaddr_storage> preferred;
-  std::vector<sockaddr_storage> fallback;
-  for (const auto& a : *addrs) {
-    if (a.ss_family != AF_INET && a.ss_family != AF_INET6) {
-      continue;
-    }
-    const bool v6 = a.ss_family == AF_INET6;
-    if (v6 == prefer_v6) {
-      preferred.push_back(a);
-    } else {
-      fallback.push_back(a);
-    }
-  }
-  addrs->clear();
-  addrs->insert(addrs->end(), preferred.begin(), preferred.end());
-  addrs->insert(addrs->end(), fallback.begin(), fallback.end());
-}
-
-bool collect_domain_candidates(const addrinfo* res, std::uint16_t port,
-                               std::vector<sockaddr_storage>* out) {
-  if (out == nullptr) {
-    return false;
-  }
-  out->clear();
-  for (const addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
-    if (ai->ai_family != AF_INET && ai->ai_family != AF_INET6) {
-      continue;
-    }
-    const std::size_t len =
-        ai->ai_family == AF_INET6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in);
-    if (ai->ai_addr == nullptr ||
-        static_cast<std::size_t>(ai->ai_addrlen) < len) {
-      continue;
-    }
-    sockaddr_storage ss{};
-    std::memcpy(&ss, ai->ai_addr, len);
-    if (ss.ss_family == AF_INET6) {
-      reinterpret_cast<sockaddr_in6*>(&ss)->sin6_port = htons(port);
-    } else {
-      reinterpret_cast<sockaddr_in*>(&ss)->sin_port = htons(port);
-    }
-    bool duplicate = false;
-    for (const auto& prev : *out) {
-      if (prev.ss_family != ss.ss_family) {
-        continue;
-      }
-      if (ss.ss_family == AF_INET6) {
-        const auto* a = reinterpret_cast<const sockaddr_in6*>(&prev);
-        const auto* b = reinterpret_cast<const sockaddr_in6*>(&ss);
-        if (std::memcmp(&a->sin6_addr, &b->sin6_addr, sizeof(a->sin6_addr)) ==
-                0 &&
-            a->sin6_scope_id == b->sin6_scope_id) {
-          duplicate = true;
-          break;
-        }
-      } else {
-        const auto* a = reinterpret_cast<const sockaddr_in*>(&prev);
-        const auto* b = reinterpret_cast<const sockaddr_in*>(&ss);
-        if (a->sin_addr.s_addr == b->sin_addr.s_addr) {
-          duplicate = true;
-          break;
-        }
-      }
-    }
-    if (!duplicate) {
-      out->push_back(ss);
-    }
-  }
-  return !out->empty();
-}
-
-bool resolve_domain_candidates(const std::string& host, std::uint16_t port,
-                               bool prefer_v6,
-                               std::vector<sockaddr_storage>* out) {
-  if (out == nullptr) {
-    return false;
-  }
-  out->clear();
-  // 与 resolve_domain 同一条边界: 线上名字可能带内嵌 NUL, getaddrinfo 会在
-  // NUL 处截断成另一台主机.
-  if (host.empty() || host.find('\0') != std::string::npos) {
-    return false;
-  }
-  addrinfo hints{};
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_DGRAM;
-  addrinfo* res = nullptr;
-  if (::getaddrinfo(host.c_str(), nullptr, &hints, &res) != 0 ||
-      res == nullptr) {
-    return false;
-  }
-  const bool ok = collect_domain_candidates(res, port, out);
-  ::freeaddrinfo(res);
-  if (!ok) {
-    return false;
-  }
-  order_domain_candidates(out, prefer_v6);
-  return true;
 }
 
 // ── 控制连接 ────────────────────────────────────────────────────────────────

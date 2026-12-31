@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -83,6 +84,8 @@ namespace {
 // 入向端口加 SYN 限速, 见 docs/OPERATIONS.md 的"防火墙"一节).
 constexpr int kServerTcpAckTimeoutMs = 2000;
 constexpr std::int64_t kPreAuthTimeoutMs = 5000;
+// 域名解析在途时暂存的 UDP 帧上限; 每帧最大一条信封, 防止坏域名洪水撑大内存.
+constexpr std::size_t kMaxPendingRelayFrames = 64;
 using ga::net::AcceptGate;
 
 // 一个 worker 这一轮的结果: kDone 表示会话结束 (包括"这一轮根本没对端"),
@@ -127,6 +130,12 @@ class ServerSession {
   bool check_idle(std::int64_t tns);
   void wait_for_events(std::int64_t& tns);
   void relay_down(std::int64_t tns);
+  void send_relay_up(const ga::proxy::FlowEnvelope& fe,
+                     const sockaddr_storage& target, std::int64_t tns);
+  void deliver_relay_frame(const ga::proxy::FlowEnvelope& fe,
+                           std::span<const std::uint8_t> frame,
+                           std::int64_t tns);
+  void flush_pending_relay(std::int64_t tns);
   void poll_tx(std::int64_t tns, bool fb_due);
   void poll_tcp_and_budget(std::int64_t tns);
   void maybe_send_ping(std::int64_t tns, bool ping_due);
@@ -189,6 +198,10 @@ class ServerSession {
   std::array<uint8_t, kMaxDatagram> relay_buf{};
   std::vector<uint8_t> env;
   std::vector<uint8_t> framed;
+  struct PendingRelayFrame {
+    std::vector<uint8_t> frame;
+  };
+  std::deque<PendingRelayFrame> pending_relay;
   sockaddr_storage last_from{};
   bool have_from = false;
   std::unique_ptr<ga::proxy::TcpStreamManager> tcp_mgr;
@@ -290,16 +303,25 @@ void ServerSession::init_tcp_manager() {
     tcfg.idle_timeout_ns =
         static_cast<std::int64_t>(args.tcp_idle_ms) * 1'000'000;
     tcfg.link_budget = link_budget;
-    auto resolver = [this](std::span<const std::uint8_t> target,
-                           std::int64_t now_tns, sockaddr_storage* out) {
+    tcp_mgr = std::make_unique<ga::proxy::TcpStreamManager>(
+        tcfg, ga::proxy::TcpStreamManager::FrameSender{});
+    tcp_mgr->set_async_resolver([this](std::span<const std::uint8_t> target,
+                                       std::int64_t now_tns,
+                                       sockaddr_storage* out) {
       ga::proxy::Envelope target_env;
       if (!ga::proxy::parse_envelope(target, &target_env)) {
-        return false;
+        return ga::proxy::TcpStreamManager::ResolveStatus::kFailed;
       }
-      return relay_target(relay.get(), target_env, now_tns, out);
-    };
-    tcp_mgr = std::make_unique<ga::proxy::TcpStreamManager>(
-        tcfg, ga::proxy::TcpStreamManager::FrameSender{}, resolver);
+      const RelayTargetStatus status =
+          relay_target_async(relay.get(), target_env, now_tns, out);
+      if (status == RelayTargetStatus::kOk) {
+        return ga::proxy::TcpStreamManager::ResolveStatus::kResolved;
+      }
+      if (status == RelayTargetStatus::kPending) {
+        return ga::proxy::TcpStreamManager::ResolveStatus::kPending;
+      }
+      return ga::proxy::TcpStreamManager::ResolveStatus::kFailed;
+    });
     tcp_mgr->set_sender([this](std::span<const std::uint8_t> frame) {
       if (session == nullptr || !have_from) {
         return false;
@@ -532,6 +554,7 @@ void ServerSession::wait_for_events(std::int64_t& tns) {
       for (const auto& entry : relay->flows) {
         poll_add(&poll_fds, entry.second->sock.fd());
       }
+      exit_relay_append_pollfds(relay.get(), &poll_fds);
     }
     if (tcp_mgr != nullptr && tcp_session) {
       tcp_mgr->append_pollfds(&poll_fds, tns);
@@ -552,6 +575,10 @@ void ServerSession::wait_for_events(std::int64_t& tns) {
     }
     if (tcp_mgr != nullptr && tcp_session) {
       wait_until = earlier(wait_until, tcp_mgr->next_deadline_ns(tns));
+    }
+    if (relay != nullptr) {
+      wait_until =
+          earlier(wait_until, exit_relay_next_deadline_ns(relay.get(), tns));
     }
     wait_until = earlier(wait_until, cable->next_timer_ns());
     const std::int64_t limit_ms = idle_limit_ms();
@@ -576,7 +603,72 @@ void ServerSession::wait_for_events(std::int64_t& tns) {
     // 稳定地比真实往返大 150~250ms, 看起来像线路抖动, 其实是把等待算进去了;
     // 块层 flush 与反馈帧时间戳同样会晚一个周期.
     tns = steady_ns();
+    if (relay != nullptr && session != nullptr) {
+      exit_relay_process_poll(relay.get(), poll_fds, tns);
+    }
   }  // !skip_poll
+}
+
+void ServerSession::send_relay_up(const ga::proxy::FlowEnvelope& fe,
+                                  const sockaddr_storage& target,
+                                  std::int64_t tns) {
+  ExitRelay::Flow* fp = relay_flow(relay.get(), fe.flow_id, &target, tns);
+  if (fp == nullptr) {
+    return;
+  }
+  if (fp->sock.send(fe.env.data, target) < 0) {
+    ++relay->send_failed;
+    return;
+  }
+  ++relay->up;
+  ++fp->up;
+  local_udp_rx_bytes += fe.env.data.size();
+}
+
+void ServerSession::deliver_relay_frame(const ga::proxy::FlowEnvelope& fe,
+                                        std::span<const std::uint8_t> frame,
+                                        std::int64_t tns) {
+  sockaddr_storage target{};
+  const RelayTargetStatus status =
+      relay_target_async(relay.get(), fe.env, tns, &target);
+  if (status == RelayTargetStatus::kPending) {
+    if (pending_relay.size() < kMaxPendingRelayFrames) {
+      PendingRelayFrame item;
+      item.frame.assign(frame.begin(), frame.end());
+      pending_relay.push_back(std::move(item));
+    } else {
+      ++relay->dns_dropped;
+    }
+    return;
+  }
+  if (status == RelayTargetStatus::kOk) {
+    send_relay_up(fe, target, tns);
+  }
+}
+
+void ServerSession::flush_pending_relay(std::int64_t tns) {
+  if (relay == nullptr || pending_relay.empty()) {
+    return;
+  }
+  for (auto it = pending_relay.begin(); it != pending_relay.end();) {
+    ga::proxy::FlowEnvelope fe;
+    if (!ga::proxy::parse_flow_envelope(it->frame, &fe)) {
+      ++relay->malformed;
+      it = pending_relay.erase(it);
+      continue;
+    }
+    sockaddr_storage target{};
+    const RelayTargetStatus status =
+        relay_target_async(relay.get(), fe.env, tns, &target);
+    if (status == RelayTargetStatus::kPending) {
+      ++it;
+      continue;
+    }
+    if (status == RelayTargetStatus::kOk) {
+      send_relay_up(fe, target, tns);
+    }
+    it = pending_relay.erase(it);
+  }
 }
 
 void ServerSession::relay_down(std::int64_t tns) {
@@ -838,7 +930,7 @@ void ServerSession::print_panels(std::int64_t tns) {
     // 出口 socket 建不出来.
     std::printf(
         "[%s][relay] flows %zu/%u  up %llu  down %llu  "
-        "bad %llu  trunc %llu  unresolved %llu  sendfail %llu  "
+        "bad %llu  trunc %llu  unresolved %llu  dnsdrop %llu  sendfail %llu  "
         "bindfail %llu  expired %llu\n",
         tag.c_str(), relay->flows.size(), relay->max_flows,
         static_cast<unsigned long long>(relay->up),
@@ -846,6 +938,7 @@ void ServerSession::print_panels(std::int64_t tns) {
         static_cast<unsigned long long>(relay->malformed),
         static_cast<unsigned long long>(relay->truncated),
         static_cast<unsigned long long>(relay->unresolved),
+        static_cast<unsigned long long>(relay->dns_dropped),
         static_cast<unsigned long long>(relay->send_failed),
         static_cast<unsigned long long>(relay->bind_failed),
         static_cast<unsigned long long>(relay->expired));
@@ -1067,21 +1160,7 @@ bool ServerSession::on_shard(const ga::crypto::OuterHeader& oh,
           ++relay->malformed;
           return;
         }
-        sockaddr_storage target{};
-        if (!relay_target(relay.get(), fe.env, tns, &target)) {
-          return;
-        }
-        ExitRelay::Flow* fp = relay_flow(relay.get(), fe.flow_id, &target, tns);
-        if (fp == nullptr) {
-          return;
-        }
-        if (fp->sock.send(fe.env.data, target) < 0) {
-          ++relay->send_failed;
-          return;
-        }
-        ++relay->up;
-        ++fp->up;
-        local_udp_rx_bytes += fe.env.data.size();
+        deliver_relay_frame(fe, frame, tns);
       });
       return true;
     }
@@ -1196,21 +1275,7 @@ bool ServerSession::on_record(const ga::crypto::OuterHeader& oh,
       ++relay->malformed;
       return true;
     }
-    sockaddr_storage target{};
-    if (!relay_target(relay.get(), fe.env, tns, &target)) {
-      return true;
-    }
-    ExitRelay::Flow* fp = relay_flow(relay.get(), fe.flow_id, &target, tns);
-    if (fp == nullptr) {
-      return true;
-    }
-    if (fp->sock.send(fe.env.data, target) < 0) {
-      ++relay->send_failed;
-      return true;
-    }
-    ++relay->up;
-    ++fp->up;
-    local_udp_rx_bytes += fe.env.data.size();
+    deliver_relay_frame(fe, plain, tns);
     return true;
   }
   if (!session->seal(plain, &sealed)) {
@@ -1256,12 +1321,13 @@ void ServerSession::cleanup_and_report() {
     // 在游戏里都是"卡住不动".
     std::printf(
         "[srv%d] relay: flows %zu  up %llu  down %llu  bad %llu  trunc %llu  "
-        "unresolved %llu  sendfail %llu\n",
+        "unresolved %llu  dnsdrop %llu  sendfail %llu\n",
         wid, relay->flows.size(), static_cast<unsigned long long>(relay->up),
         static_cast<unsigned long long>(relay->down),
         static_cast<unsigned long long>(relay->malformed),
         static_cast<unsigned long long>(relay->truncated),
         static_cast<unsigned long long>(relay->unresolved),
+        static_cast<unsigned long long>(relay->dns_dropped),
         static_cast<unsigned long long>(relay->send_failed));
   }
   if (announce_wait != nullptr && authenticated) {
@@ -1286,10 +1352,12 @@ ServeResult ServerSession::run() {
     relay->bind_addr4 = args.relay_bind4;
     relay->bind_addr6 = args.relay_bind6;
     relay->dns_prefer_v6 = args.relay_dns_prefer == "v6";
+    relay->dns_servers = args.dns_servers;
     relay->max_flows = static_cast<std::uint32_t>(args.udp_max_flows);
     std::printf("  exit relay: %s / %s  dns=%s  flows<=%d  class=negotiated\n",
                 args.relay_bind4.c_str(), args.relay_bind6.c_str(),
                 args.relay_dns_prefer.c_str(), args.udp_max_flows);
+    std::printf("  dns-servers: %s\n", args.dns_servers.c_str());
     std::fflush(stdout);
   }
   init_tcp_manager();
@@ -1323,6 +1391,10 @@ ServeResult ServerSession::run() {
       break;
     }
     wait_for_events(tns);
+    if (relay != nullptr) {
+      poll_dns(relay.get(), tns);
+      flush_pending_relay(tns);
+    }
     relay_down(tns);
     poll_tx(tns, fb_due);
     poll_tcp_and_budget(tns);

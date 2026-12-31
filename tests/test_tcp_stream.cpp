@@ -1392,6 +1392,119 @@ TEST_CASE("TcpStreamManager: 服务端目标解析回调成功与失败") {
   ::close(lfd);
 }
 
+TEST_CASE("TcpStreamManager: 服务端异步解析 pending, 成功/失败/超时") {
+  std::uint16_t port = 0;
+  const int lfd = make_tcp_listener(&port);
+  REQUIRE(lfd >= 0);
+  TcpStreamManager::Config cfg;
+  cfg.server = true;
+  cfg.connect_timeout_ns = 100 * kMs;
+  std::vector<std::vector<std::uint8_t>> sent;
+  auto sender = [&](std::span<const std::uint8_t> frame) {
+    sent.emplace_back(frame.begin(), frame.end());
+    return true;
+  };
+  TcpStreamManager mgr(cfg, sender);
+  int calls = 0;
+  TcpStreamManager::ResolveStatus mode =
+      TcpStreamManager::ResolveStatus::kPending;
+  mgr.set_async_resolver([&](std::span<const std::uint8_t>, std::int64_t,
+                             sockaddr_storage* out) {
+    ++calls;
+    if (mode == TcpStreamManager::ResolveStatus::kResolved) {
+      *out = ga::test::loopback_addr(port);
+    }
+    return mode;
+  });
+  mgr.link_up(0);
+  ga::proxy::tcp::Frame open;
+  open.type = ga::proxy::tcp::kFrameOpen;
+  open.stream_id = 31;
+  open.target = ipv4_target(port);
+  const std::vector<std::uint8_t> open_wire = encode_or_fail(open);
+  mgr.on_frame(open_wire, 0);
+  CHECK(calls == 1);
+  CHECK(mgr.active_streams() == 1);
+  CHECK(mgr.stats().open_ok == 0);
+  CHECK(mgr.stats().open_fail == 0);
+  CHECK(sent.empty());
+
+  // 在途重复 OPEN 只计 duplicate_open, 不提前回错误.
+  mgr.on_frame(open_wire, 1 * kMs);
+  CHECK(mgr.stats().duplicate_open == 1);
+  CHECK(sent.empty());
+  mgr.poll(2 * kMs);
+  CHECK(mgr.stats().open_fail == 0);
+
+  mode = TcpStreamManager::ResolveStatus::kResolved;
+  mgr.poll(3 * kMs);
+  int tfd = -1;
+  for (int i = 0; i < 100 && tfd < 0; ++i) {
+    mgr.poll((3 + i) * kMs);
+    tfd = ::accept(lfd, nullptr, nullptr);
+    if (tfd < 0) {
+      ::usleep(1000);
+    }
+  }
+  REQUIRE(tfd >= 0);
+  mgr.poll(30 * kMs);
+  CHECK(mgr.stats().open_ok == 1);
+  bool saw_open_ok = false;
+  for (const auto& raw : sent) {
+    ga::proxy::tcp::Frame f;
+    if (ga::proxy::tcp::decode_frame(raw, &f) &&
+        f.type == ga::proxy::tcp::kFrameOpenOk && f.stream_id == 31) {
+      saw_open_ok = true;
+    }
+  }
+  CHECK(saw_open_ok);
+
+  // 解析失败: 回 OPEN_ERR host unreachable, 记 open_fail/connect_fail.
+  sent.clear();
+  mode = TcpStreamManager::ResolveStatus::kPending;
+  open.stream_id = 32;
+  mgr.on_frame(encode_or_fail(open), 40 * kMs);
+  mode = TcpStreamManager::ResolveStatus::kFailed;
+  mgr.poll(41 * kMs);
+  CHECK(mgr.stats().open_fail == 1);
+  CHECK(mgr.stats().connect_fail == 1);
+  ga::proxy::tcp::Frame err;
+  REQUIRE_FALSE(sent.empty());
+  REQUIRE(ga::proxy::tcp::decode_frame(sent.back(), &err));
+  CHECK(err.type == ga::proxy::tcp::kFrameOpenErr);
+  CHECK(err.stream_id == 32);
+  CHECK(err.rep == ga::proxy::kRepHostUnreachable);
+
+  // 解析在 OPEN 当轮立即失败: 不等 poll 就回 OPEN_ERR.
+  sent.clear();
+  mode = TcpStreamManager::ResolveStatus::kFailed;
+  open.stream_id = 34;
+  mgr.on_frame(encode_or_fail(open), 42 * kMs);
+  CHECK(mgr.stats().open_fail == 2);
+  CHECK(mgr.stats().connect_fail == 2);
+  REQUIRE_FALSE(sent.empty());
+  REQUIRE(ga::proxy::tcp::decode_frame(sent.back(), &err));
+  CHECK(err.type == ga::proxy::tcp::kFrameOpenErr);
+  CHECK(err.stream_id == 34);
+  CHECK(err.rep == ga::proxy::kRepHostUnreachable);
+
+  // 解析一直 pending 到连接超时: 同样按解析失败处理, 不永久占流槽.
+  sent.clear();
+  mode = TcpStreamManager::ResolveStatus::kPending;
+  open.stream_id = 33;
+  mgr.on_frame(encode_or_fail(open), 50 * kMs);
+  mgr.poll(50 * kMs + cfg.connect_timeout_ns + 1);
+  CHECK(mgr.stats().open_fail == 3);
+  CHECK(mgr.stats().connect_fail == 3);
+  REQUIRE_FALSE(sent.empty());
+  REQUIRE(ga::proxy::tcp::decode_frame(sent.back(), &err));
+  CHECK(err.type == ga::proxy::tcp::kFrameOpenErr);
+  CHECK(err.stream_id == 33);
+  CHECK(err.rep == ga::proxy::kRepHostUnreachable);
+  ::close(tfd);
+  ::close(lfd);
+}
+
 TEST_CASE("TcpStreamManager: 配置归一化与未 link_up 时的安全默认值") {
   auto sender = [](std::span<const std::uint8_t>) { return true; };
   TcpStreamManager::Config cfg;

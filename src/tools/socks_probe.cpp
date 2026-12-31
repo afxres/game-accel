@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "net/dns_resolver.h"
 #include "net/udp_socket.h"
 #include "proxy/socks5.h"
 
@@ -215,18 +216,27 @@ int socks_probe_run(const std::string& proxy_spec,
 
   sockaddr_storage proxy{};
   sockaddr_storage target{};
-  if (!ga::proxy::resolve_domain(phost, pport, &proxy)) {
+  std::vector<sockaddr_storage> proxy_addrs;
+  if (!ga::net::resolve_hosts_sync(phost, pport, false, true,
+                                   ga::net::kDefaultDnsServers, &proxy_addrs) ||
+      proxy_addrs.empty()) {
     std::fprintf(stderr, "socks-probe: cannot resolve proxy %s\n",
                  phost.c_str());
     return 1;
   }
+  proxy = proxy_addrs.front();
   // 目标用解析后的地址比对: 目标是域名时, 回程带的是出口侧解析出来的 IP,
   // 按字面比会永远报 wrong return addr (假失败).
-  if (!ga::proxy::resolve_domain(thost, tport, &target)) {
+  std::vector<sockaddr_storage> target_addrs;
+  if (!ga::net::resolve_hosts_sync(thost, tport, false, true,
+                                   ga::net::kDefaultDnsServers,
+                                   &target_addrs) ||
+      target_addrs.empty()) {
     std::fprintf(stderr, "socks-probe: cannot resolve target %s\n",
                  thost.c_str());
     return 1;
   }
+  target = target_addrs.front();
   const std::string expect = ga::net::format_addr(target);
 
   const int ctl = tcp_connect_timeout(proxy, 6000);

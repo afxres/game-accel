@@ -44,8 +44,9 @@ mapfile -t FILES < <(
 )
 
 # Addresses that are safe by construction: loopback, wildcard, the RFC 5737
-# documentation ranges, the netns lab, and the textbook example.
-SAFE_IP='^(127\.|0\.0\.0\.0$|255\.255\.255\.255$|10\.99\.0\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|1\.2\.3\.4$)'
+# documentation ranges, the netns lab, the textbook example, and the two
+# public DNS resolvers that are the documented default for --dns-servers.
+SAFE_IP='^(127\.|0\.0\.0\.0$|255\.255\.255\.255$|10\.99\.0\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|1\.2\.3\.4$|8\.8\.8\.8$|1\.1\.1\.1$)'
 
 scan() {
   local f=$1

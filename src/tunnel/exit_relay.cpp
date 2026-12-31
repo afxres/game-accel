@@ -5,9 +5,11 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "net/addr.h"
 #include "net/flow_table.h"
@@ -139,14 +141,12 @@ std::size_t expire_flows(ExitRelay* r, std::int64_t now_ns,
 
 // 信封里的地址 → 可直接 sendto 的 sockaddr.
 //
-// 域名在这里解析 (解析属于出口侧, 见 proxy/socks5.h 的理由). 缓存未命中时
-// 会阻塞一个 DNS 往返 — 这是全链路唯一的阻塞点, 也是最该被知道的一处代价:
-// IP 目标完全不受影响, 域名目标只在 TTL 过期后的第一个包上付出它.
-void dns_cache_store(ExitRelay* r, const std::string& host,
-                     const sockaddr_storage& addr, std::int64_t now_ns) {
-  ExitRelay::Dns entry;
-  entry.addr = addr;
-  entry.expires_ns = now_ns + kDnsTtlNs;
+// 域名在出口侧解析 (见 proxy/socks5.h 的理由). 正缓存与负缓存共用一张表,
+// 写入/淘汰走同一套上限逻辑; 负缓存条目 resolved=false, TTL 内不再查询.
+namespace {
+
+void dns_cache_put(ExitRelay* r, const std::string& host,
+                   const ExitRelay::Dns& entry, std::int64_t now_ns) {
   if (r->dns.find(host) == r->dns.end() &&
       r->dns.size() >= kMaxDnsCacheEntries) {
     for (auto it = r->dns.begin(); it != r->dns.end();) {
@@ -169,48 +169,122 @@ void dns_cache_store(ExitRelay* r, const std::string& host,
   r->dns.insert_or_assign(host, entry);
 }
 
-bool relay_target(ExitRelay* r, const ga::proxy::Envelope& e, std::int64_t tns,
-                  sockaddr_storage* out) {
-  if (out == nullptr) {
-    return false;
+ga::net::CaresResolver* ensure_dns_resolver(ExitRelay* r) {
+  if (!r->dns_resolver) {
+    r->dns_resolver = std::make_unique<ga::net::CaresResolver>(r->dns_servers);
+  }
+  return r->dns_resolver.get();
+}
+
+}  // namespace
+
+void dns_cache_store(ExitRelay* r, const std::string& host,
+                     const sockaddr_storage& addr, std::int64_t now_ns) {
+  ExitRelay::Dns entry;
+  entry.addr = addr;
+  entry.expires_ns = now_ns + kDnsTtlNs;
+  entry.resolved = true;
+  dns_cache_put(r, host, entry, now_ns);
+}
+
+void dns_cache_store_failure(ExitRelay* r, const std::string& host,
+                             std::int64_t now_ns) {
+  ExitRelay::Dns entry;
+  entry.expires_ns = now_ns + kDnsFailTtlNs;
+  entry.resolved = false;
+  dns_cache_put(r, host, entry, now_ns);
+}
+
+void poll_dns(ExitRelay* r, std::int64_t now_ns) {
+  if (r == nullptr || !r->dns_resolver) {
+    return;
+  }
+  r->dns_resolver->tick(now_ns);
+  std::vector<ga::net::DnsAnswer> results;
+  r->dns_resolver->drain(&results);
+  for (const ga::net::DnsAnswer& res : results) {
+    if (res.ok && !res.addrs.empty()) {
+      sockaddr_storage addr = res.addrs.front();
+      normalize_v4_mapped(&addr);
+      dns_cache_store(r, res.host, addr, now_ns);
+    } else {
+      dns_cache_store_failure(r, res.host, now_ns);
+    }
+  }
+}
+
+void exit_relay_append_pollfds(const ExitRelay* r, std::vector<pollfd>* out) {
+  if (r == nullptr || !r->dns_resolver) {
+    return;
+  }
+  r->dns_resolver->append_pollfds(out);
+}
+
+void exit_relay_process_poll(ExitRelay* r, const std::vector<pollfd>& poll_fds,
+                             std::int64_t now_ns) {
+  if (r == nullptr || !r->dns_resolver) {
+    return;
+  }
+  r->dns_resolver->process_poll(poll_fds, now_ns);
+}
+
+std::int64_t exit_relay_next_deadline_ns(const ExitRelay* r,
+                                         std::int64_t now_ns) {
+  if (r == nullptr || !r->dns_resolver) {
+    return std::numeric_limits<std::int64_t>::max();
+  }
+  return r->dns_resolver->next_deadline_ns(now_ns);
+}
+
+RelayTargetStatus relay_target_async(ExitRelay* r, const ga::proxy::Envelope& e,
+                                     std::int64_t tns, sockaddr_storage* out) {
+  if (r == nullptr || out == nullptr) {
+    return RelayTargetStatus::kError;
   }
   sockaddr_storage target{};
   if (e.atyp == ga::proxy::kAtypIpv4 || e.atyp == ga::proxy::kAtypIpv6) {
     if (!ga::proxy::envelope_addr_to_sockaddr(e.atyp, e.addr, e.port,
                                               &target)) {
-      return false;
+      return RelayTargetStatus::kError;
     }
     normalize_v4_mapped(&target);
     *out = target;
-    return true;
+    return RelayTargetStatus::kOk;
   }
   if (e.atyp != ga::proxy::kAtypDomain) {
-    return false;
+    return RelayTargetStatus::kError;
   }
   const std::string host = ga::proxy::domain_of(e.addr);
   if (host.empty()) {
-    return false;
+    return RelayTargetStatus::kError;
   }
+  poll_dns(r, tns);
   auto it = r->dns.find(host);
-  if (it == r->dns.end() || it->second.expires_ns <= tns) {
-    std::vector<sockaddr_storage> candidates;
-    if (!ga::proxy::resolve_domain_candidates(host, 0, r->dns_prefer_v6,
-                                              &candidates) ||
-        candidates.empty()) {
+  if (it != r->dns.end() && it->second.expires_ns > tns) {
+    if (!it->second.resolved) {
       ++r->unresolved;
-      return false;
+      return RelayTargetStatus::kError;
     }
-    sockaddr_storage resolved = candidates.front();
-    normalize_v4_mapped(&resolved);
-    dns_cache_store(r, host, resolved, tns);
-    target = resolved;
-  } else {
     target = it->second.addr;
     normalize_v4_mapped(&target);
+    set_target_port(&target, e.port);
+    *out = target;
+    return RelayTargetStatus::kOk;
   }
-  set_target_port(&target, e.port);
-  *out = target;
-  return true;
+  if (host.find('\0') != std::string::npos) {
+    ++r->unresolved;
+    dns_cache_store_failure(r, host, tns);
+    return RelayTargetStatus::kError;
+  }
+  ga::net::CaresResolver* dns = ensure_dns_resolver(r);
+  if (!dns->valid()) {
+    ++r->unresolved;
+    dns_cache_store_failure(r, host, tns);
+    return RelayTargetStatus::kError;
+  }
+  (void)dns->submit(host, r->dns_prefer_v6, false, tns);
+  // kStarted / kInFlight / kBusy 都表示现在还没有结果, 调用方稍后重试.
+  return RelayTargetStatus::kPending;
 }
 
 }  // namespace ga::tunnel

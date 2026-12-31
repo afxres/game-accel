@@ -10,15 +10,16 @@
 ### 1.1 本地开发构建
 
 ```bash
-sudo apt-get install -y libssl-dev cmake ninja-build
+sudo apt-get install -y libssl-dev libc-ares-dev cmake ninja-build
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build
 ./build/ga version
 ctest --test-dir build --output-on-failure
 ```
 
-唯一的外部依赖是 OpenSSL ≥ 3.5, 而且只链接 `OpenSSL::Crypto` — **不需要 libssl**,
-因为整个项目里没有任何一行代码做证书验证.
+外部依赖只有两个: OpenSSL ≥ 3.5 (只链接 `OpenSSL::Crypto` — **不需要 libssl**, 因为整个
+项目里没有任何一行代码做证书验证) 和 c-ares (`libcares`, 异步 DNS; Debian 构建需要
+`libc-ares-dev`, 运行需要 `libc-ares2`).
 
 `ctest` 跑三条: `selftest` 是整机冒烟 (跑的是 `ga` 本体), `unit` 是 `tests/` 下的单测
 (vendored 的 doctest 单头, 只链接 `ga_core`, 不参与 `ga` 的链接), `cli_smoke` 从可执行
@@ -46,14 +47,16 @@ ssh node-b 'sudo install -m755 /tmp/ga /opt/ga/bin/ga'
 
 两端不存源码副本: 构建只在 `scripts/build-trixie.sh` 里做, 只把二进制 scp 过去.
 
-首次 `podman build` 约 1 分钟 (拉 `debian:trixie` + 装 cmake/g++/libssl-dev), 之后一次构建约 30 秒.
-产物需要的符号版本由容器镜像决定; 升级镜像或目标机发行版前先核对两端的 glibc/libstdc++/OpenSSL.
+首次 `podman build` 约 1 分钟 (拉 `debian:trixie` + 装 cmake/g++/libssl-dev/libc-ares-dev),
+之后一次构建约 30 秒. 产物需要的符号版本由容器镜像决定; 升级镜像或目标机发行版前先核对
+两端的 glibc/libstdc++/OpenSSL/c-ares. 运行机还必须安装 `libc-ares2` (发布包新增动态依赖),
+升级和回滚都要查 `ldd /opt/ga/bin/ga`.
 
 发布是**动态链接** (在上面的 trixie 容器里构建, ABI 由容器钉住), 不是 `-static`. 二进制参数
-解析走 `inet_pton`, 但 `--peer` 也接受域名 (数字地址优先, 否则按 `AF_INET` 调 `getaddrinfo`);
-出口中继的 SOCKS5 ATYP=3 同样依赖 `getaddrinfo`, 但取 `AF_UNSPEC` 的 A/AAAA 候选并按
-`--relay-dns-prefer` 排序. 两者对系统 NSS 的依赖与改全静态构建的注意点见
-`docs/DESIGN.md` 的"域名在出口侧解析"一节.
+解析走 `inet_pton`, `--peer` 和出口中继的 SOCKS5 ATYP=3 都接受域名, 统一由 c-ares 按
+`--dns-servers` 指定的上游解析 (两端都支持该参数; 未指定时只查 `8.8.8.8,1.1.1.1`,
+不读系统 `resolv.conf` / hosts, 也不保留系统回退; 单次超时 2s, 重试 2 次). 出口侧取
+A/AAAA 候选并按 `--relay-dns-prefer` 排序; 细节见 `docs/DESIGN.md` 的"域名在出口侧解析"一节.
 
 客户端的 `PEER` 可以写域名: `deploy/run.sh` 原样传给 `--peer`, 程序启动时解析一次, 之后
 **每次重连都重新解析** — 服务端换 IP 后不用重启客户端, 开机时 DNS 未就绪的失败由程序自己
@@ -84,8 +87,9 @@ sudo scripts/netns-lab.sh down          # 删 ns, veth/路由/表随之消失
 - 每次 `up` 之后都要确认 `rstdrop` 两端都挂; 漏一端, 内核会删掉对方半连接.
 - netns 里没有 `tcpdump`, Python 探针直接在 namespace 里起 socket.
 
-**不用 root 的那一半**: `scripts/regress-fec-pressure.sh` 用 `--cable udp` 和 `--sim-loss` 验证 stream 速率/队列压力下有效 m 被压到 0, 压力解除后恢复; `scripts/regress-relay.sh` 在 `127.0.0.1` 上用 `--cable udp` 跑完整链路
-(SOCKS5 → 隧道 → 出口中继 → 目标), 验三件事: in-MTU 载荷双向通, 超长载荷丢弃并计 `trunc`,
+**不用 root 的那一半**: `scripts/regress-fec-pressure.sh` 用 `--cable udp` 和 `--sim-loss` 验证 stream 速率/队列压力下有效 m 被压到 0, 压力解除后恢复; `scripts/regress-relay.sh` 在 `127.0.0.1` 上用 `--cable udp` 和本地 mock DNS 跑完整链路
+(SOCKS5 → 隧道 → 出口中继 → 目标), 验 in-MTU 载荷双向通, 超长载荷丢弃并计 `trunc`,
+出口侧域名解析与 60s 缓存命中, TCP CONNECT 域名解析与失败码, 待解析队列满 `dnsdrop`,
 两端无认证失败. 约 10 秒, 不碰 netns, 不需要权限 — 改中继/信封/记录层之后先跑它, 再上 netns
 (脚本清单与断言见 `AGENTS.md` 的"提交前检查"一节).
 
@@ -161,6 +165,12 @@ table ip ga_syn_limit {
 
 升级必须**两端一起**(见 `AGENTS.md` 代码纪律): 不做跨版本兼容, 单端升级等于留下两套行为;
 握手线格式 (`mac1`) 也改过一次, 单端升级 = 握手必然失败.
+
+首次升级到带 c-ares 的版本前, 先在两端安装运行库 (缺库时新二进制会在动态链接阶段失败):
+
+```bash
+sudo apt-get install -y libc-ares2
+```
 
 ```bash
 scripts/build-trixie.sh

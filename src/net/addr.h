@@ -6,8 +6,8 @@
 #include <string>
 
 // IPv4 地址文本与路由查询, 以及 IPv4/IPv6 回环判定. 从 main 的 raw 诊断与
-// net/cable 里重复的两份实现收敛到这里; 不做 DNS (会拖进 getaddrinfo/NSS,
-// 破坏全静态构建).
+// net/cable 里重复的两份实现收敛到这里; 不做 DNS (域名解析统一走
+// net/dns_resolver 的 c-ares).
 namespace ga::net {
 
 // host byte order 的 IPv4 → 点分十进制.

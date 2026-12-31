@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "net/dns_resolver.h"
 #include "net/forward_spec.h"
 
 namespace ga::cli {
@@ -118,6 +119,8 @@ struct TunnelArgs {
   std::string relay_bind6 = "::";
   // 出口侧域名解析族偏好: v4 (默认) 优先 A, 无 A 回退 AAAA; v6 反之.
   std::string relay_dns_prefer = "v4";
+  // 两端共用的上游 DNS 服务器列表. 未指定时只查这两个, 不读系统配置.
+  std::string dns_servers = ga::net::kDefaultDnsServers;
 
   // 服务端 worker 数 = 同时服务的客户端数. 每个 worker 一根线缆一条会话,
   // 服务完一个客户端后回去继续等 SYN, 不是一次性线程.

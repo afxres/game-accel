@@ -72,19 +72,17 @@ bool parse_ip_literal(const std::string& ip, uint16_t port,
                       sockaddr_storage* out);
 
 // Parses "1.2.3.4:port" or "1.2.3.4". IPv4 only, no DNS: resolving names
-// would drag in getaddrinfo/NSS, which breaks fully static builds.
+// belongs to net/dns_resolver (c-ares), not this literal parser.
 bool parse_addr(const std::string& host, uint16_t default_port,
                 sockaddr_storage* out);
 
 // 解析对端 spec: 数字 IPv4 (`1.2.3.4[:port]`) 走 parse_addr, 其余按
-// `host[:port]` 交给 getaddrinfo(AF_INET). 省略端口时用 default_port; 写了
-// 端口就必须整串是数字 (与 --socks5 同一理由: strtol 会把 `1080x` 吞成 1080).
+// `host[:port]` 用 c-ares 查 A 记录 (AF_INET, 上游由 dns_servers 指定).
+// 省略端口时用 default_port; 写了端口就必须整串是数字.
 //
 // 单独成一个函数是因为客户端每次重连都要重新解析 --peer: 服务端换 IP 后,
-// 长命进程必须能自己找到新地址, 而不是等一次人工重启. parse_addr 本身仍然
-// 不碰 NSS; getaddrinfo 的依赖只在这一个函数里 (产物早就有: 出口中继的
-// resolve_domain 用的是同一个接口).
+// 长命进程必须能自己找到新地址, 而不是等一次人工重启.
 bool resolve_peer(const std::string& spec, uint16_t default_port,
-                  sockaddr_storage* out);
+                  const std::string& dns_servers, sockaddr_storage* out);
 
 }  // namespace ga::net

@@ -130,6 +130,10 @@ void TcpStreamManager::set_sender(FrameSender sender) {
   sender_ = std::move(sender);
 }
 
+void TcpStreamManager::set_async_resolver(AsyncTargetResolver resolver) {
+  async_resolver_ = std::move(resolver);
+}
+
 void TcpStreamManager::set_floss(double floss) {
   if (budget_ != nullptr) {
     budget_->set_floss(floss);
@@ -610,6 +614,62 @@ void TcpStreamManager::fail_server_connect(Stream* s, int err,
   send_frame(f);
 }
 
+void TcpStreamManager::fail_server_resolve(Stream* s, std::int64_t now_ns) {
+  close_fd(s);
+  s->state = State::kOpenErr;
+  s->err_rep = kRepHostUnreachable;
+  s->open_deadline_ns = now_ns + tcp::kTombstoneNs;
+  ++stats_.open_fail;
+  ++stats_.connect_fail;
+  tcp::Frame f;
+  f.type = tcp::kFrameOpenErr;
+  f.stream_id = s->id;
+  f.rep = kRepHostUnreachable;
+  send_frame(f);
+}
+
+void TcpStreamManager::start_server_connect(Stream* s,
+                                            const sockaddr_storage& dst,
+                                            std::int64_t now_ns) {
+  s->state = State::kConnecting;
+  s->connect_deadline_ns = now_ns + cfg_.connect_timeout_ns;
+  const int fd =
+      ::socket(dst.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    const int e = errno;
+    s->fd = -1;
+    fail_server_connect(s, e, now_ns, false);
+    return;
+  }
+  const int one = 1;
+  ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+  // 服务端↔出口目标这一段同样是真实 TCP, 与本地段同一套 keepalive 参数.
+  if (net::enable_tcp_keepalive(fd)) {
+    ++stats_.keepalive_ok;
+  } else {
+    ++stats_.keepalive_fail;
+  }
+  const socklen_t dst_len = dst.ss_family == AF_INET6
+                                ? static_cast<socklen_t>(sizeof(sockaddr_in6))
+                                : static_cast<socklen_t>(sizeof(sockaddr_in));
+  const int rc =
+      ::connect(fd, reinterpret_cast<const sockaddr*>(&dst), dst_len);
+  if (rc == 0) {
+    s->fd = fd;
+    s->state = State::kOpen;
+    enter_open_ok(s, now_ns);
+    return;
+  }
+  if (errno == EINPROGRESS) {
+    s->fd = fd;
+    return;
+  }
+  const int e = errno;
+  ::close(fd);
+  s->fd = -1;
+  fail_server_connect(s, e, now_ns, false);
+}
+
 void TcpStreamManager::enter_open_ok(Stream* s, std::int64_t now_ns) {
   s->state = State::kOpen;
   s->open_confirmed = false;
@@ -744,7 +804,7 @@ bool TcpStreamManager::handle_open(const tcp::Frame& f, std::int64_t now_ns) {
 
   Stream s;
   s.id = f.stream_id;
-  s.state = State::kConnecting;
+  s.state = State::kResolving;
   s.local_opened = false;
   s.target = f.target;
   s.created_ns = now_ns;
@@ -753,6 +813,24 @@ bool TcpStreamManager::handle_open(const tcp::Frame& f, std::int64_t now_ns) {
   s.send.window = current_window_bytes_;
   s.send.base_rto_ns = base_rto_ns();
   s.send.rto_ns = s.send.base_rto_ns;
+  auto [it, inserted] = streams_.emplace(s.id, std::move(s));
+  (void)inserted;
+  Stream& slot = it->second;
+
+  if (async_resolver_) {
+    sockaddr_storage dst{};
+    const ResolveStatus status = async_resolver_(f.target, now_ns, &dst);
+    if (status == ResolveStatus::kPending) {
+      slot.state = State::kResolving;
+      return true;
+    }
+    if (status == ResolveStatus::kFailed) {
+      fail_server_resolve(&slot, now_ns);
+      return true;
+    }
+    start_server_connect(&slot, dst, now_ns);
+    return true;
+  }
 
   Envelope env;
   sockaddr_storage dst{};
@@ -765,64 +843,10 @@ bool TcpStreamManager::handle_open(const tcp::Frame& f, std::int64_t now_ns) {
     }
   }
   if (!resolved) {
-    s.state = State::kOpenErr;
-    s.err_rep = kRepHostUnreachable;
-    s.open_deadline_ns = now_ns + tcp::kTombstoneNs;
-    auto [it, inserted] = streams_.emplace(s.id, std::move(s));
-    (void)inserted;
-    ++stats_.open_fail;
-    ++stats_.connect_fail;
-    tcp::Frame err;
-    err.type = tcp::kFrameOpenErr;
-    err.stream_id = f.stream_id;
-    err.rep = kRepHostUnreachable;
-    send_frame(err);
+    fail_server_resolve(&slot, now_ns);
     return true;
   }
-
-  const int fd =
-      ::socket(dst.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-  if (fd < 0) {
-    const int e = errno;
-    s.fd = -1;
-    auto [it, inserted] = streams_.emplace(s.id, std::move(s));
-    (void)inserted;
-    fail_server_connect(&it->second, e, now_ns, false);
-    return true;
-  }
-  const int one = 1;
-  ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-  // 服务端↔出口目标这一段同样是真实 TCP, 与本地段同一套 keepalive 参数.
-  if (net::enable_tcp_keepalive(fd)) {
-    ++stats_.keepalive_ok;
-  } else {
-    ++stats_.keepalive_fail;
-  }
-  const socklen_t dst_len = dst.ss_family == AF_INET6
-                                ? static_cast<socklen_t>(sizeof(sockaddr_in6))
-                                : static_cast<socklen_t>(sizeof(sockaddr_in));
-  const int rc =
-      ::connect(fd, reinterpret_cast<const sockaddr*>(&dst), dst_len);
-  if (rc == 0) {
-    s.fd = fd;
-    s.state = State::kOpen;
-    auto [it, inserted] = streams_.emplace(s.id, std::move(s));
-    (void)inserted;
-    enter_open_ok(&it->second, now_ns);
-    return true;
-  }
-  if (errno == EINPROGRESS) {
-    s.fd = fd;
-    auto [it, inserted] = streams_.emplace(s.id, std::move(s));
-    (void)inserted;
-    return true;
-  }
-  const int e = errno;
-  ::close(fd);
-  s.fd = -1;
-  auto [it, inserted] = streams_.emplace(s.id, std::move(s));
-  (void)inserted;
-  fail_server_connect(&it->second, e, now_ns, false);
+  start_server_connect(&slot, dst, now_ns);
   return true;
 }
 
@@ -1261,6 +1285,22 @@ void TcpStreamManager::poll(std::int64_t now_ns) {
       }
       continue;
     }
+    if (s.state == State::kResolving) {
+      if (!async_resolver_ || now_ns >= s.connect_deadline_ns) {
+        fail_server_resolve(&s, now_ns);
+        ++it;
+        continue;
+      }
+      sockaddr_storage dst{};
+      const ResolveStatus status = async_resolver_(s.target, now_ns, &dst);
+      if (status == ResolveStatus::kResolved) {
+        start_server_connect(&s, dst, now_ns);
+      } else if (status == ResolveStatus::kFailed) {
+        fail_server_resolve(&s, now_ns);
+      }
+      ++it;
+      continue;
+    }
     if (s.state == State::kConnecting) {
       int err = 0;
       const int rc = tcp_connect_check(s.fd, &err);
@@ -1414,7 +1454,7 @@ std::int64_t TcpStreamManager::next_deadline_ns(std::int64_t now_ns) {
     const Stream& s = entry.second;
     if (s.state == State::kOpenErr) {
       deadline = std::min(deadline, s.open_deadline_ns);
-    } else if (s.state == State::kConnecting) {
+    } else if (s.state == State::kResolving || s.state == State::kConnecting) {
       deadline = std::min(deadline, s.connect_deadline_ns);
     } else if (s.state == State::kOpening) {
       deadline = std::min(deadline, s.open_retry_ns);
