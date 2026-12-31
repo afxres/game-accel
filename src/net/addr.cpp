@@ -43,9 +43,20 @@ std::uint32_t local_ipv4_for(std::uint32_t dst) {
 }
 
 bool is_loopback_addr(const sockaddr_storage& ss) {
-  const auto* v4 = reinterpret_cast<const sockaddr_in*>(&ss);
-  return v4->sin_family == AF_INET &&
-         (ntohl(v4->sin_addr.s_addr) & 0xff000000u) == 0x7f000000u;
+  if (ss.ss_family == AF_INET) {
+    const auto* v4 = reinterpret_cast<const sockaddr_in*>(&ss);
+    return (ntohl(v4->sin_addr.s_addr) & 0xff000000u) == 0x7f000000u;
+  }
+  if (ss.ss_family == AF_INET6) {
+    const auto* v6 = reinterpret_cast<const sockaddr_in6*>(&ss);
+    if (IN6_IS_ADDR_LOOPBACK(&v6->sin6_addr)) {
+      return true;
+    }
+    if (IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr)) {
+      return v6->sin6_addr.s6_addr[12] == 127u;
+    }
+  }
+  return false;
 }
 
 }  // namespace ga::net

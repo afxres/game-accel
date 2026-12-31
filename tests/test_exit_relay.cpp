@@ -3,11 +3,13 @@
 #include <sys/socket.h>
 
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "doctest.h"
+#include "net/addr.h"
 #include "proxy/socks5.h"
 #include "tunnel/exit_relay.h"
 
@@ -41,6 +43,15 @@ sockaddr_storage v4_addr(std::uint32_t host_order_ip, std::uint16_t port) {
   return ss;
 }
 
+sockaddr_storage v6_addr(const char* ip, std::uint16_t port) {
+  sockaddr_storage ss{};
+  auto* in = reinterpret_cast<sockaddr_in6*>(&ss);
+  in->sin6_family = AF_INET6;
+  in->sin6_port = htons(port);
+  REQUIRE(::inet_pton(AF_INET6, ip, &in->sin6_addr) == 1);
+  return ss;
+}
+
 Envelope domain_envelope(const std::string& host,
                          std::vector<std::uint8_t>* storage) {
   storage->clear();
@@ -57,7 +68,7 @@ Envelope domain_envelope(const std::string& host,
 
 TEST_CASE("exit relay: relay_target 解析 IPv4/IPv6 与非法类型") {
   ExitRelay relay;
-  relay.bind_addr = "127.0.0.1";
+  relay.bind_addr4 = "127.0.0.1";
   sockaddr_storage out{};
 
   const std::uint8_t v4[] = {127, 0, 0, 1};
@@ -101,7 +112,7 @@ TEST_CASE("exit relay: relay_target 解析 IPv4/IPv6 与非法类型") {
 
 TEST_CASE("exit relay: relay_target 命中/刷新域名缓存") {
   ExitRelay relay;
-  relay.bind_addr = "127.0.0.1";
+  relay.bind_addr4 = "127.0.0.1";
   sockaddr_storage out{};
 
   // 预先写入缓存: 直接命中, 不发 DNS; 端口取自信封, 地址取自缓存.
@@ -129,6 +140,144 @@ TEST_CASE("exit relay: relay_target 命中/刷新域名缓存") {
   CHECK(relay.dns["localhost"].expires_ns == now + kDnsTtlNs);
   CHECK(ntohl(reinterpret_cast<const sockaddr_in*>(&relay.dns["localhost"].addr)
                   ->sin_addr.s_addr) == 0x7f000001u);
+}
+
+TEST_CASE("exit relay: cached IPv6 domain target sets sin6_port") {
+  ExitRelay relay;
+  sockaddr_storage cached = v6_addr("2001:db8::7", 0);
+  dns_cache_store(&relay, "game6.example", cached, 100 * kSec);
+  std::vector<std::uint8_t> storage;
+  const Envelope e = domain_envelope("game6.example", &storage);
+  sockaddr_storage out{};
+  REQUIRE(relay_target(&relay, e, 120 * kSec, &out));
+  const auto* got = reinterpret_cast<const sockaddr_in6*>(&out);
+  CHECK(got->sin6_family == AF_INET6);
+  CHECK(ntohs(got->sin6_port) == 5353);
+  const auto* want = reinterpret_cast<const sockaddr_in6*>(&cached);
+  CHECK(std::memcmp(&got->sin6_addr, &want->sin6_addr,
+                    sizeof(want->sin6_addr)) == 0);
+}
+
+TEST_CASE("exit relay: v4-mapped IPv6 literals normalize to IPv4") {
+  ExitRelay relay;
+  sockaddr_storage mapped = v6_addr("::ffff:127.0.0.1", 80);
+  std::vector<std::uint8_t> addr_bytes(16);
+  const auto* in = reinterpret_cast<const sockaddr_in6*>(&mapped);
+  std::memcpy(addr_bytes.data(), &in->sin6_addr, 16);
+  Envelope e;
+  e.atyp = kAtypIpv6;
+  e.addr = addr_bytes;
+  e.port = 8080;
+  sockaddr_storage out{};
+  REQUIRE(relay_target(&relay, e, 0, &out));
+  CHECK(out.ss_family == AF_INET);
+  const auto* v4 = reinterpret_cast<const sockaddr_in*>(&out);
+  CHECK(ntohl(v4->sin_addr.s_addr) == 0x7f000001u);
+  CHECK(ntohs(v4->sin_port) == 8080);
+  CHECK(ga::net::is_loopback_addr(out));
+}
+
+TEST_CASE("exit relay: flow socket follows target family and loopback bind") {
+  ExitRelay relay;
+  relay.bind_addr4 = "127.0.0.1";
+  relay.bind_addr6 = "::1";
+  const sockaddr_storage target4 = v4_addr(0x7f000001u, 5000);
+  ExitRelay::Flow* f = relay_flow(&relay, 7, &target4, 10);
+  REQUIRE(f != nullptr);
+  CHECK(f->family == AF_INET);
+  CHECK(f->loopback_bound);
+  const int fd4 = f->sock.fd();
+  REQUIRE(fd4 >= 0);
+  sockaddr_storage bound4{};
+  socklen_t len = sizeof(bound4);
+  REQUIRE(::getsockname(fd4, reinterpret_cast<sockaddr*>(&bound4), &len) == 0);
+  CHECK(bound4.ss_family == AF_INET);
+  CHECK(ntohl(reinterpret_cast<sockaddr_in*>(&bound4)->sin_addr.s_addr) ==
+        0x7f000001u);
+
+  const sockaddr_storage target6 = v6_addr("::1", 5001);
+  ExitRelay::Flow* f2 = relay_flow(&relay, 7, &target6, 20);
+  CHECK(f2 == f);
+  CHECK(f2->family == AF_INET6);
+  CHECK(f2->loopback_bound);
+  CHECK(f2->sock.fd() != fd4);
+  CHECK(relay.bind_failed == 0);
+  sockaddr_storage bound6{};
+  len = sizeof(bound6);
+  REQUIRE(::getsockname(f2->sock.fd(), reinterpret_cast<sockaddr*>(&bound6),
+                        &len) == 0);
+  CHECK(bound6.ss_family == AF_INET6);
+  CHECK(IN6_IS_ADDR_LOOPBACK(
+      &reinterpret_cast<const sockaddr_in6*>(&bound6)->sin6_addr));
+}
+
+TEST_CASE("exit relay: non-loopback IPv6 target binds relay-bind6") {
+  ExitRelay relay;
+  relay.bind_addr4 = "127.0.0.1";
+  relay.bind_addr6 = "::";
+  const sockaddr_storage target6 = v6_addr("2001:db8::9", 5002);
+  ExitRelay::Flow* f = relay_flow(&relay, 9, &target6, 10);
+  REQUIRE(f != nullptr);
+  CHECK(f->family == AF_INET6);
+  CHECK_FALSE(f->loopback_bound);
+  CHECK(relay.bind_failed == 0);
+  sockaddr_storage bound{};
+  socklen_t len = sizeof(bound);
+  REQUIRE(::getsockname(f->sock.fd(), reinterpret_cast<sockaddr*>(&bound),
+                        &len) == 0);
+  CHECK(bound.ss_family == AF_INET6);
+  CHECK(IN6_IS_ADDR_UNSPECIFIED(
+      &reinterpret_cast<const sockaddr_in6*>(&bound)->sin6_addr));
+}
+
+TEST_CASE("exit relay: resolve_domain_candidates rejects invalid names") {
+  std::vector<sockaddr_storage> out;
+  CHECK_FALSE(
+      ga::proxy::resolve_domain_candidates("", 53, false, &out));
+  CHECK_FALSE(ga::proxy::resolve_domain_candidates(std::string("a\0b", 3), 53,
+                                                    false, &out));
+  CHECK(out.empty());
+
+  REQUIRE(ga::proxy::resolve_domain_candidates("localhost", 5353, false,
+                                               &out));
+  REQUIRE(!out.empty());
+  CHECK(out.front().ss_family == AF_INET);
+  CHECK(ntohs(reinterpret_cast<const sockaddr_in*>(&out.front())->sin_port) ==
+        5353);
+}
+
+TEST_CASE("exit relay: order_domain_candidates prefers family stably") {
+  const sockaddr_storage v4a = v4_addr(0xc0000201u, 1);
+  const sockaddr_storage v4b = v4_addr(0xc0000202u, 1);
+  const sockaddr_storage v6a = v6_addr("2001:db8::1", 1);
+  const sockaddr_storage v6b = v6_addr("2001:db8::2", 1);
+  const sockaddr_storage weird{};
+  std::vector<sockaddr_storage> list{v6a, v4a, v6b, v4b, weird};
+  ga::proxy::order_domain_candidates(&list, false);
+  REQUIRE(list.size() == 4);
+  CHECK(list[0].ss_family == AF_INET);
+  CHECK(list[1].ss_family == AF_INET);
+  CHECK(list[2].ss_family == AF_INET6);
+  CHECK(list[3].ss_family == AF_INET6);
+  CHECK(reinterpret_cast<const sockaddr_in*>(&list[0])->sin_addr.s_addr ==
+        reinterpret_cast<const sockaddr_in*>(&v4a)->sin_addr.s_addr);
+  CHECK(reinterpret_cast<const sockaddr_in*>(&list[1])->sin_addr.s_addr ==
+        reinterpret_cast<const sockaddr_in*>(&v4b)->sin_addr.s_addr);
+
+  ga::proxy::order_domain_candidates(&list, true);
+  REQUIRE(list.size() == 4);
+  CHECK(list[0].ss_family == AF_INET6);
+  CHECK(list[1].ss_family == AF_INET6);
+  CHECK(list[2].ss_family == AF_INET);
+  CHECK(list[3].ss_family == AF_INET);
+  CHECK(std::memcmp(&reinterpret_cast<const sockaddr_in6*>(&list[0])
+                         ->sin6_addr,
+                    &reinterpret_cast<const sockaddr_in6*>(&v6a)->sin6_addr,
+                    sizeof(in6_addr)) == 0);
+  CHECK(std::memcmp(&reinterpret_cast<const sockaddr_in6*>(&list[1])
+                         ->sin6_addr,
+                    &reinterpret_cast<const sockaddr_in6*>(&v6b)->sin6_addr,
+                    sizeof(in6_addr)) == 0);
 }
 
 TEST_CASE("exit relay: dns_cache_store 过期清理、满员淘汰与原地更新") {
@@ -178,7 +327,7 @@ TEST_CASE("exit relay: dns_cache_store 过期清理、满员淘汰与原地更�
 TEST_CASE("exit relay: relay_flow 准入、全表 LRU 与上限可配") {
   CHECK(kDefaultMaxUdpFlows == 96);
   ExitRelay relay;
-  relay.bind_addr = "127.0.0.1";
+  relay.bind_addr4 = "127.0.0.1";
   const sockaddr_storage pub = v4_addr(0xc0000201u, 5000);
   const sockaddr_storage loop = v4_addr(0x7f000001u, 5000);
 
@@ -198,14 +347,14 @@ TEST_CASE("exit relay: relay_flow 准入、全表 LRU 与上限可配") {
 
   // 绑定失败只计数, 不留下半条流.
   ExitRelay bad;
-  bad.bind_addr = "not-an-ip";
+  bad.bind_addr4 = "not-an-ip";
   CHECK(relay_flow(&bad, 1, &pub, 1) == nullptr);
   CHECK(bad.bind_failed == 1);
   CHECK(bad.flows.empty());
 
   // 表满时静态映射流与动态流一样参与 LRU 淘汰.
   ExitRelay full;
-  full.bind_addr = "127.0.0.1";
+  full.bind_addr4 = "127.0.0.1";
   full.max_flows = 3;
   REQUIRE(relay_flow(&full, 2, &loop, 0) != nullptr);
   REQUIRE(relay_flow(&full, 1, &pub, 10) != nullptr);
@@ -222,7 +371,7 @@ TEST_CASE("exit relay: relay_flow 准入、全表 LRU 与上限可配") {
 
 TEST_CASE("exit relay: 回环目标只绑 127.0.0.1, 目标切换时重绑") {
   ExitRelay relay;
-  relay.bind_addr = "0.0.0.0";
+  relay.bind_addr4 = "0.0.0.0";
   const sockaddr_storage pub = v4_addr(0xc0000201u, 5000);
   const sockaddr_storage loop = v4_addr(0x7f000001u, 5000);
   auto bound_v4 = [](const ExitRelay::Flow& f) {
@@ -239,7 +388,7 @@ TEST_CASE("exit relay: 回环目标只绑 127.0.0.1, 目标切换时重绑") {
   CHECK(f->loopback_bound);
   CHECK(ntohl(bound_v4(*f).sin_addr.s_addr) == 0x7f000001u);
 
-  // SOCKS5 动态流同一 flow 切到公网目标: 必须重建为 --relay-bind 绑定.
+  // SOCKS5 动态流同一 flow 切到公网目标: 必须重建为 --relay-bind4 绑定.
   ExitRelay::Flow* same = relay_flow(&relay, 7, &pub, 200);
   REQUIRE(same == f);
   CHECK_FALSE(f->loopback_bound);
@@ -254,7 +403,7 @@ TEST_CASE("exit relay: 回环目标只绑 127.0.0.1, 目标切换时重绑") {
 
 TEST_CASE("exit relay: expire_flows 只回收严格超过 TTL 的流") {
   ExitRelay relay;
-  relay.bind_addr = "127.0.0.1";
+  relay.bind_addr4 = "127.0.0.1";
   const sockaddr_storage pub = v4_addr(0xc0000201u, 5000);
   REQUIRE(relay_flow(&relay, 1, &pub, 100) != nullptr);
   REQUIRE(relay_flow(&relay, 2, &pub, 200) != nullptr);

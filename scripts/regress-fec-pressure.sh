@@ -67,7 +67,7 @@ PY
 SINK_PID=$!
 
 stdbuf -oL "$BIN" tunnel-server --listen "$PORT_SRV" --bind 127.0.0.1 \
-  --cable udp --psk-hex "$PSK" --relay --relay-bind 127.0.0.1 \
+  --cable udp --psk-hex "$PSK" --relay --relay-bind4 127.0.0.1 \
   --stats-ms 500 --log-ms 500 --idle-ms 20000 >"$SRV_LOG" 2>&1 &
 SRV_PID=$!
 sleep 0.5

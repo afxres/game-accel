@@ -1294,10 +1294,13 @@ ServeResult ServerSession::run() {
   // 而服务端只看得到信封. 会话建立前先按默认值, 拿到协商结果再覆盖.
   if (args.relay) {
     relay = std::make_unique<ExitRelay>();
-    relay->bind_addr = args.relay_bind;
+    relay->bind_addr4 = args.relay_bind4;
+    relay->bind_addr6 = args.relay_bind6;
+    relay->dns_prefer_v6 = args.relay_dns_prefer == "v6";
     relay->max_flows = static_cast<std::uint32_t>(args.udp_max_flows);
-    std::printf("  exit relay: %s  flows<=%d  class=negotiated\n",
-                args.relay_bind.c_str(), args.udp_max_flows);
+    std::printf("  exit relay: %s / %s  dns=%s  flows<=%d  class=negotiated\n",
+                args.relay_bind4.c_str(), args.relay_bind6.c_str(),
+                args.relay_dns_prefer.c_str(), args.udp_max_flows);
     std::fflush(stdout);
   }
   init_tcp_manager();
@@ -1494,8 +1497,10 @@ int cmd_tunnel_server(int argc, char** argv, const char* build_rev) {
       args.workers, args.bind.c_str(), args.listen_port,
       static_cast<unsigned>(ga::crypto::kHandshakeVersion));
   if (args.relay) {
-    std::printf("  exit relay: %s  per-flow sockets  class=negotiated\n",
-                args.relay_bind.c_str());
+    std::printf(
+        "  exit relay: %s / %s  per-flow sockets  dns=%s  class=negotiated\n",
+        args.relay_bind4.c_str(), args.relay_bind6.c_str(),
+        args.relay_dns_prefer.c_str());
   }
   if (args.tcp) {
     char rate_buf[24];

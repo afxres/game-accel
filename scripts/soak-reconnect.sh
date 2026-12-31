@@ -73,7 +73,7 @@ ip netns exec "$NS_SRV" "$BIN" socks-probe echo --bind "$IP_SRV" \
   --port "$ECHO_PORT" --seconds 180 >"$RUNDIR/echo.log" 2>&1 &
 ECHO_PID=$!
 ip netns exec "$NS_SRV" "$BIN" tunnel-server --listen "$PORT" --bind 0.0.0.0 \
-  --relay --relay-bind 127.0.0.1 --psk-file "$RUNDIR/psk" \
+  --relay --relay-bind4 127.0.0.1 --psk-file "$RUNDIR/psk" \
   --cable faketcp --business-idle-ms "$BIDLE_MS" --idle-ms 20000 \
   --stats-ms 1000 --log-ms 1000 >"$RUNDIR/server.log" 2>&1 &
 SRV=$!

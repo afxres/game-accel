@@ -70,7 +70,7 @@ PY
 EPID=$!
 
 ip netns exec ga-srv "$BIN" tunnel-server --listen "$PORT" --bind 10.99.0.1 \
-  --cable faketcp --psk-hex "$PSK" --relay --relay-bind 10.99.0.1 \
+  --cable faketcp --psk-hex "$PSK" --relay --relay-bind4 10.99.0.1 \
   --stats-ms 500 --log-ms 500 >/dev/null 2>&1 &
 SPID=$!
 sleep 1

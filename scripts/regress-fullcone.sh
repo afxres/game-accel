@@ -8,11 +8,15 @@
 # 2. 端点无关过滤: 一个从未被本端联系过的第三方直接向该出口端口发一个
 #    datagram, 必须原样到达本地源 (信封源地址是第三方); 本地回给它时
 #    仍然从同一个出口端口出去.
+# 3. IPv6 出口同样满足以上两条: 同一本地源切到两个 ::1 目标 (触发同一流
+#    的出口 socket 按族重建) 看到同一出口 [::1]:端口; 未联系过的 IPv6
+#    第三方直接打该出口端口, 本地源收到且回包仍从同一出口端口出去.
 #
-# 全程在 127.0.0.0/8 回环上用 --cable udp 跑, 不需要 root 或 netns.
+# 全程在 127.0.0.0/8 与 ::1 回环上用 --cable udp 跑, 不需要 root 或 netns.
 # 用法: bash scripts/regress-fullcone.sh [build/ga]
 # 端口可覆盖: GA_FC_SRV=40431 GA_FC_SOCKS=15091
 #             GA_FC_TGT_A=15101 GA_FC_TGT_B=15102
+#             GA_FC_TGT6_A=15103 GA_FC_TGT6_B=15104
 
 set -uo pipefail
 
@@ -34,6 +38,8 @@ PORT_SRV=${GA_FC_SRV:-40431}
 PORT_SOCKS=${GA_FC_SOCKS:-15091}
 PORT_TGT_A=${GA_FC_TGT_A:-15101}
 PORT_TGT_B=${GA_FC_TGT_B:-15102}
+PORT_TGT6_A=${GA_FC_TGT6_A:-15103}
+PORT_TGT6_B=${GA_FC_TGT6_B:-15104}
 
 TMP=$(mktemp -d)
 SRV_LOG=$TMP/server.log
@@ -52,7 +58,8 @@ cleanup() {
 trap cleanup EXIT
 
 stdbuf -oL "$BIN" tunnel-server --listen "$PORT_SRV" --bind 127.0.0.1 \
-  --cable udp --psk-hex "$PSK" --relay --relay-bind 127.0.0.1 \
+  --cable udp --psk-hex "$PSK" --relay --relay-bind4 127.0.0.1 \
+  --relay-bind6 ::1 \
   --stats-ms 200 --log-ms 200 --idle-ms 20000 >"$SRV_LOG" 2>&1 &
 SRV_PID=$!
 sleep 0.5
@@ -68,7 +75,7 @@ if ! wait_log "$CLI_LOG" "handshake complete" 10; then
   exit 1
 fi
 
-if python3 - "$PORT_SOCKS" "$PORT_TGT_A" "$PORT_TGT_B" >"$RESULT" 2>"$RESULT_ERR" <<'PY'
+if python3 - "$PORT_SOCKS" "$PORT_TGT_A" "$PORT_TGT_B" "$PORT_TGT6_A" "$PORT_TGT6_B" >"$RESULT" 2>"$RESULT_ERR" <<'PY'
 import socket
 import struct
 import sys
@@ -76,6 +83,8 @@ import sys
 socks_port = int(sys.argv[1])
 tgt_a = ("127.0.0.1", int(sys.argv[2]))
 tgt_b = ("127.0.0.2", int(sys.argv[3]))
+tgt6_a = ("::1", int(sys.argv[4]))
+tgt6_b = ("::1", int(sys.argv[5]))
 
 
 def die(msg):
@@ -116,18 +125,33 @@ def req_header(addr):
     return b"\x00\x00\x00\x01" + socket.inet_aton(addr[0]) + struct.pack("!H", addr[1])
 
 
+def req_header6(addr):
+    return (
+        b"\x00\x00\x00\x04"
+        + socket.inet_pton(socket.AF_INET6, addr[0])
+        + struct.pack("!H", addr[1])
+    )
+
+
 def parse_resp(resp):
-    if resp[3] != 1:
-        die("unexpected reply atyp %d" % resp[3])
-    host = socket.inet_ntoa(resp[4:8])
-    port = struct.unpack("!H", resp[8:10])[0]
-    return host, port, resp[10:]
+    if resp[3] == 1:
+        host = socket.inet_ntoa(resp[4:8])
+        port = struct.unpack("!H", resp[8:10])[0]
+        return host, port, resp[10:]
+    if resp[3] == 4:
+        host = socket.inet_ntop(socket.AF_INET6, resp[4:20])
+        port = struct.unpack("!H", resp[20:22])[0]
+        return host, port, resp[22:]
+    die("unexpected reply atyp %d" % resp[3])
 
 
 def recv_matching(want):
     while True:
         d, _ = local.recvfrom(4096)
-        if d[10:] == want:
+        if len(d) < 4:
+            continue
+        hlen = 10 if d[3] == 1 else 22 if d[3] == 4 else -1
+        if hlen > 0 and d[hlen:] == want:
             return d
 
 
@@ -165,6 +189,51 @@ reply = b"fc-third-reply"
 local.sendto(req_header(third.getsockname()) + reply, bnd)
 d, src = third.recvfrom(4096)
 print("eif_reply=%d" % (1 if (d == reply and src == src_a) else 0))
+
+# ── IPv6 exit: same flow, socket switches family, same full-cone rules ──────
+ta6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+ta6.bind(tgt6_a)
+ta6.settimeout(4.0)
+tb6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+tb6.bind(tgt6_b)
+tb6.settimeout(4.0)
+third6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+third6.bind(("::1", 0))
+third6.settimeout(4.0)
+
+
+def roundtrip6(tgt_sock, tgt_addr, tag):
+    payload = b"fc6-" + tag
+    local.sendto(req_header6(tgt_addr) + payload, bnd)
+    d, src = tgt_sock.recvfrom(4096)
+    if d != payload:
+        die("target6 %s got wrong payload" % tag.decode())
+    tgt_sock.sendto(d, src)
+    rhost, rport, body = parse_resp(recv_matching(payload))
+    if (rhost, rport) != tgt_addr or body != payload:
+        die("reply6 header mismatch for %s" % tag.decode())
+    return src[:2]
+
+
+src6_a = roundtrip6(ta6, tgt6_a, b"a")
+src6_b = roundtrip6(tb6, tgt6_b, b"b")
+print("exit6_a=[%s]:%d" % (src6_a[0], src6_a[1]))
+print("exit6_b=[%s]:%d" % (src6_b[0], src6_b[1]))
+print("eim6=%d" % (1 if src6_a == src6_b else 0))
+
+unsolicited6 = b"fc6-third-inbound"
+third6.sendto(unsolicited6, src6_a)
+rhost, rport, body = parse_resp(recv_matching(unsolicited6))
+src_ok6 = (rhost, rport) == third6.getsockname()[:2] and body == unsolicited6
+print("eif6_inbound=%d" % (1 if src_ok6 else 0))
+if not src_ok6:
+    print("third6_addr=%s" % (third6.getsockname(),), file=sys.stderr)
+    print("got6_addr=%s:%s" % (rhost, rport), file=sys.stderr)
+
+reply6 = b"fc6-third-reply"
+local.sendto(req_header6(third6.getsockname()) + reply6, bnd)
+d, src = third6.recvfrom(4096)
+print("eif6_reply=%d" % (1 if (d == reply6 and src[:2] == src6_a) else 0))
 PY
 then
   RC=0
@@ -190,6 +259,19 @@ grep -q '^eif_inbound=1$' "$RESULT" &&
 grep -q '^eif_reply=1$' "$RESULT" &&
   ok "回给第三方的包仍走同一出口端口" ||
   bad "回给第三方的包仍走同一出口端口" "$(tr '\n' ' ' <"$RESULT")"
+
+grep -q '^eim6=1$' "$RESULT" &&
+  ok "IPv6: 同一本地源打两个目标共用同一出口地址端口" ||
+  bad "IPv6: 同一本地源打两个目标共用同一出口地址端口" \
+    "$(grep -E '^(exit6|eim6)=' "$RESULT" | tr '\n' ' ')"
+
+grep -q '^eif6_inbound=1$' "$RESULT" &&
+  ok "IPv6: 未联系过的第三方入站到达本地源" ||
+  bad "IPv6: 未联系过的第三方入站到达本地源" "$(tr '\n' ' ' <"$RESULT")"
+
+grep -q '^eif6_reply=1$' "$RESULT" &&
+  ok "IPv6: 回给第三方的包仍走同一出口端口" ||
+  bad "IPv6: 回给第三方的包仍走同一出口端口" "$(tr '\n' ' ' <"$RESULT")"
 
 sleep 0.5
 CPANEL=$(grep -E '^\[socks5\]' "$CLI_LOG" | tail -1)

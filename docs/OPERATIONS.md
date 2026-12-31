@@ -48,8 +48,9 @@ ssh node-b 'sudo install -m755 /tmp/ga /opt/ga/bin/ga'
 产物需要的符号版本由容器镜像决定; 升级镜像或目标机发行版前先核对两端的 glibc/libstdc++/OpenSSL.
 
 发布是**动态链接** (在上面的 trixie 容器里构建, ABI 由容器钉住), 不是 `-static`. 二进制参数
-解析走 `inet_pton`, 但 `--peer` 也接受域名 (数字地址优先, 否则 `getaddrinfo`); 出口中继的
-SOCKS5 ATYP=3 用同一个接口. 两者对系统 NSS 的依赖与改全静态构建的注意点见
+解析走 `inet_pton`, 但 `--peer` 也接受域名 (数字地址优先, 否则按 `AF_INET` 调 `getaddrinfo`);
+出口中继的 SOCKS5 ATYP=3 同样依赖 `getaddrinfo`, 但取 `AF_UNSPEC` 的 A/AAAA 候选并按
+`--relay-dns-prefer` 排序. 两者对系统 NSS 的依赖与改全静态构建的注意点见
 `docs/DESIGN.md` 的"域名在出口侧解析"一节.
 
 客户端的 `PEER` 可以写域名: `deploy/run.sh` 原样传给 `--peer`, 程序启动时解析一次, 之后

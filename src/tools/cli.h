@@ -93,7 +93,7 @@ struct TunnelArgs {
   // 淘汰; 与 TCP 的 --tcp-max-streams 各自独立.
   int udp_max_flows = 96;
   // 中继流的空闲回收 (两端各扫自己那张表). LRU 只在表满时挤掉旧流, 没有
-  // 新流进来时出口 socket 会一直挂在 --relay-bind (默认 0.0.0.0) 上, 游戏退出
+  // 新流进来时出口 socket 会一直挂在 --relay-bind4 (默认 0.0.0.0) 上, 游戏退出
   // 后也无人回收 — 那个随机端口就一直对全网可写. 10 分钟是按"挂机/过场几分钟
   // 不出包是常态"放宽后的值; 代价是静默超过它的流会被重建, 游戏服看到的是新
   // 源端口, 所以它只能当清理, 不能当安全边界.
@@ -113,7 +113,11 @@ struct TunnelArgs {
   // 服务端: 把隧道载荷当 SOCKS5 UDP 信封解, 发往真实目标, 把回复带回来.
   // 关掉时保持原来的 echo 行为 (那是各阶段的验收台, 不能因为加了中继就没了).
   bool relay = false;
-  std::string relay_bind = "0.0.0.0";
+  std::string relay_bind4 = "0.0.0.0";
+  // 出口 IPv6 socket 的非回环绑定地址; 回环目标固定绑 ::1.
+  std::string relay_bind6 = "::";
+  // 出口侧域名解析族偏好: v4 (默认) 优先 A, 无 A 回退 AAAA; v6 反之.
+  std::string relay_dns_prefer = "v4";
 
   // 服务端 worker 数 = 同时服务的客户端数. 每个 worker 一根线缆一条会话,
   // 服务完一个客户端后回去继续等 SYN, 不是一次性线程.

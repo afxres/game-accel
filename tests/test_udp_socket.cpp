@@ -1,9 +1,11 @@
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <sys/socket.h>
 
 #include <array>
 #include <cerrno>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <utility>
 
@@ -131,6 +133,57 @@ TEST_SUITE("udp_socket") {
     CHECK_FALSE(ga::net::resolve_peer("", 80, &ss));
     // 不存在的名字 (RFC 2606 保留 TLD), 解析失败必须返回 false.
     CHECK_FALSE(ga::net::resolve_peer("does-not-exist.invalid:1234", 80, &ss));
+  }
+
+  TEST_CASE("parse_ip_literal accepts IPv4 and IPv6 literals") {
+    sockaddr_storage ss{};
+    REQUIRE(ga::net::parse_ip_literal("127.0.0.1", 1234, &ss));
+    CHECK(ss.ss_family == AF_INET);
+    CHECK(ntohs(reinterpret_cast<sockaddr_in*>(&ss)->sin_port) == 1234);
+
+    REQUIRE(ga::net::parse_ip_literal("::1", 4321, &ss));
+    CHECK(ss.ss_family == AF_INET6);
+    CHECK(ntohs(reinterpret_cast<sockaddr_in6*>(&ss)->sin6_port) == 4321);
+    CHECK(IN6_IS_ADDR_LOOPBACK(
+        &reinterpret_cast<sockaddr_in6*>(&ss)->sin6_addr));
+
+    CHECK_FALSE(ga::net::parse_ip_literal("not-an-ip", 0, &ss));
+    CHECK_FALSE(ga::net::parse_ip_literal("127.0.0.1:80", 0, &ss));
+  }
+
+  TEST_CASE("IPv6 loopback sockets bind and round-trip") {
+    ga::net::UdpSocket rx;
+    REQUIRE(rx.bind(0, "::1"));
+    sockaddr_storage to{};
+    REQUIRE(ga::net::parse_ip_literal("::1", rx.local_port(), &to));
+
+    ga::net::UdpSocket tx;
+    REQUIRE(tx.bind(0, "::1"));
+    sockaddr_storage sender{};
+    REQUIRE(ga::net::parse_ip_literal("::1", tx.local_port(), &sender));
+
+    const std::array<std::uint8_t, 5> payload{1, 2, 3, 4, 5};
+    REQUIRE(tx.send(payload, to) == 5);
+
+    std::array<std::uint8_t, 16> buf{};
+    sockaddr_storage peer{};
+    CHECK(rx.recv(buf, &peer, 500) == 5);
+    CHECK(peer.ss_family == AF_INET6);
+    const auto* want = reinterpret_cast<const sockaddr_in6*>(&sender);
+    const auto* got = reinterpret_cast<const sockaddr_in6*>(&peer);
+    CHECK(std::memcmp(&want->sin6_addr, &got->sin6_addr,
+                      sizeof(want->sin6_addr)) == 0);
+    CHECK(ntohs(got->sin6_port) == tx.local_port());
+  }
+
+  TEST_CASE("socket family mismatch is rejected") {
+    Loopback l;
+    REQUIRE(l.ready);
+    sockaddr_storage v6{};
+    REQUIRE(ga::net::parse_ip_literal("::1", 9999, &v6));
+    const std::array<std::uint8_t, 1> payload{0};
+    CHECK(l.tx.send(payload, v6) == -1);
+    CHECK(errno == EAFNOSUPPORT);
   }
 
   TEST_CASE("default socket guards and move assignment") {

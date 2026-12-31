@@ -1,8 +1,10 @@
 #include "tunnel/exit_relay.h"
 
+#include <arpa/inet.h>
 #include <sys/socket.h>
 
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -24,10 +26,38 @@ namespace ga::tunnel {
 // 网络可写: 任何外来包都会被当成"目标的回包"塞回隧道. 目标既然只在 lo 上,
 // 收窄到回环是零代价的.
 constexpr const char* kRelayLoopbackBind = "127.0.0.1";
+constexpr const char* kRelayLoopbackBind6 = "::1";
 
-// target 是当前包的投递目标, 用来决定出口 socket 的绑定地址: 回环目标必须
-// 只绑 127.0.0.1, 其余绑 --relay-bind. 同一流后续包如果在回环/非回环之间
-// 切换 (SOCKS5 动态流允许每包带不同目标), 重建出口 socket 以维持这个不变量;
+// v4-mapped IPv6 (::ffff:a.b.c.d) 归一化成 IPv4 sockaddr, 让回环判定, 流表
+// 地址族与出口 socket 都以真实族为准, 避免它绕过 ::1/127 的回环绑定保护.
+void normalize_v4_mapped(sockaddr_storage* ss) {
+  if (ss == nullptr || ss->ss_family != AF_INET6) {
+    return;
+  }
+  auto* v6 = reinterpret_cast<sockaddr_in6*>(ss);
+  if (!IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr)) {
+    return;
+  }
+  sockaddr_in v4{};
+  v4.sin_family = AF_INET;
+  v4.sin_port = v6->sin6_port;
+  std::memcpy(&v4.sin_addr, &v6->sin6_addr.s6_addr[12], 4);
+  std::memset(ss, 0, sizeof(*ss));
+  std::memcpy(ss, &v4, sizeof(v4));
+}
+
+void set_target_port(sockaddr_storage* ss, std::uint16_t port) {
+  if (ss->ss_family == AF_INET6) {
+    reinterpret_cast<sockaddr_in6*>(ss)->sin6_port = htons(port);
+  } else if (ss->ss_family == AF_INET) {
+    reinterpret_cast<sockaddr_in*>(ss)->sin_port = htons(port);
+  }
+}
+
+// target 是当前包的投递目标, 用来决定出口 socket 的绑定地址与地址族:
+// 回环目标必须只绑回环 (IPv4 127.0.0.1 / IPv6 ::1), 其余绑 --relay-bind4 /
+// --relay-bind6. 同一流后续包如果在回环/非回环或 IPv4/IPv6 之间切换
+// (SOCKS5 动态流允许每包带不同目标), 重建出口 socket 以维持这些不变量;
 // 静态 --udp-forward 目标固定, 正常不会触发重建.
 ExitRelay::Flow* relay_flow(ExitRelay* r, std::uint32_t id,
                             const sockaddr_storage* target,
@@ -38,20 +68,26 @@ ExitRelay::Flow* relay_flow(ExitRelay* r, std::uint32_t id,
   }
   const bool want_loopback =
       target != nullptr && ga::net::is_loopback_addr(*target);
+  const bool want_v6 = target != nullptr && target->ss_family == AF_INET6;
+  const std::string bind_addr =
+      want_loopback ? (want_v6 ? std::string(kRelayLoopbackBind6)
+                               : std::string(kRelayLoopbackBind))
+                    : (want_v6 ? r->bind_addr6 : r->bind_addr4);
+  const sa_family_t want_family = want_v6 ? AF_INET6 : AF_INET;
   auto it = r->flows.find(id);
   if (it != r->flows.end()) {
     ExitRelay::Flow* f = it->second.get();
     f->last_ns = now_ns;
-    if (want_loopback != f->loopback_bound) {
+    if (want_loopback != f->loopback_bound || want_family != f->family) {
       ga::net::UdpSocket replacement;
-      if (!replacement.bind(
-              0, want_loopback ? kRelayLoopbackBind : r->bind_addr)) {
+      if (!replacement.bind(0, bind_addr)) {
         ++r->bind_failed;
         return nullptr;
       }
       replacement.set_buffers(1 << 20, 1 << 20);
       f->sock = std::move(replacement);
       f->loopback_bound = want_loopback;
+      f->family = want_family;
     }
     return f;
   }
@@ -65,13 +101,14 @@ ExitRelay::Flow* relay_flow(ExitRelay* r, std::uint32_t id,
     }
   }
   auto f = std::make_unique<ExitRelay::Flow>();
-  if (!f->sock.bind(0, want_loopback ? kRelayLoopbackBind : r->bind_addr)) {
+  if (!f->sock.bind(0, bind_addr)) {
     ++r->bind_failed;
     return nullptr;
   }
   f->sock.set_buffers(1 << 20, 1 << 20);
   f->last_ns = now_ns;
   f->loopback_bound = want_loopback;
+  f->family = want_family;
   auto* out = f.get();
   r->flows.emplace(id, std::move(f));
   return out;
@@ -134,8 +171,18 @@ void dns_cache_store(ExitRelay* r, const std::string& host,
 
 bool relay_target(ExitRelay* r, const ga::proxy::Envelope& e, std::int64_t tns,
                   sockaddr_storage* out) {
+  if (out == nullptr) {
+    return false;
+  }
+  sockaddr_storage target{};
   if (e.atyp == ga::proxy::kAtypIpv4 || e.atyp == ga::proxy::kAtypIpv6) {
-    return ga::proxy::envelope_addr_to_sockaddr(e.atyp, e.addr, e.port, out);
+    if (!ga::proxy::envelope_addr_to_sockaddr(e.atyp, e.addr, e.port,
+                                              &target)) {
+      return false;
+    }
+    normalize_v4_mapped(&target);
+    *out = target;
+    return true;
   }
   if (e.atyp != ga::proxy::kAtypDomain) {
     return false;
@@ -146,17 +193,23 @@ bool relay_target(ExitRelay* r, const ga::proxy::Envelope& e, std::int64_t tns,
   }
   auto it = r->dns.find(host);
   if (it == r->dns.end() || it->second.expires_ns <= tns) {
-    sockaddr_storage resolved{};
-    if (!ga::proxy::resolve_domain(host, 0, &resolved)) {
+    std::vector<sockaddr_storage> candidates;
+    if (!ga::proxy::resolve_domain_candidates(host, 0, r->dns_prefer_v6,
+                                              &candidates) ||
+        candidates.empty()) {
       ++r->unresolved;
       return false;
     }
+    sockaddr_storage resolved = candidates.front();
+    normalize_v4_mapped(&resolved);
     dns_cache_store(r, host, resolved, tns);
-    *out = resolved;
+    target = resolved;
   } else {
-    *out = it->second.addr;
+    target = it->second.addr;
+    normalize_v4_mapped(&target);
   }
-  reinterpret_cast<sockaddr_in*>(out)->sin_port = htons(e.port);
+  set_target_port(&target, e.port);
+  *out = target;
   return true;
 }
 

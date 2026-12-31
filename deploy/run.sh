@@ -61,6 +61,9 @@ fi
 if [[ -n "$(get UDP_FORWARD_BIND)" ]]; then
   die "UDP_FORWARD_BIND 已移除: 把 bind 写进每条映射, 例如 UDP_FORWARD_1=0.0.0.0:27015=203.0.113.10:27015"
 fi
+if [[ -n "$(get RELAY_BIND)" ]]; then
+  die "RELAY_BIND 已改名: 出口 IPv4 绑定现在写成 RELAY_BIND4=0.0.0.0 (IPv6 仍是 RELAY_BIND6)"
+fi
 
 # FEC 是**客户端**策略. 服务端不再有自己的 FEC 配置: 块层是否建立, k/m 上限,
 # 片长全部来自客户端握手里的会话选项, 服务端只校验与夹住.
@@ -92,7 +95,9 @@ if [[ "$ROLE" == server ]]; then
   ARGS+=(--listen "$(need LISTEN)" --psk-file "$PSK")
   if [[ -n "$(get BIND)" ]]; then ARGS+=(--bind "$(get BIND)"); fi
   if on RELAY; then ARGS+=(--relay); fi
-  if [[ -n "$(get RELAY_BIND)" ]]; then ARGS+=(--relay-bind "$(get RELAY_BIND)"); fi
+  if [[ -n "$(get RELAY_BIND4)" ]]; then ARGS+=(--relay-bind4 "$(get RELAY_BIND4)"); fi
+  if [[ -n "$(get RELAY_BIND6)" ]]; then ARGS+=(--relay-bind6 "$(get RELAY_BIND6)"); fi
+  if [[ -n "$(get RELAY_DNS_PREFER)" ]]; then ARGS+=(--relay-dns-prefer "$(get RELAY_DNS_PREFER)"); fi
   if [[ -n "$(get WORKERS)" ]]; then ARGS+=(--workers "$(get WORKERS)"); fi
 else
   CMD=tunnel-client

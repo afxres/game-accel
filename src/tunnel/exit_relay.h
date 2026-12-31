@@ -31,13 +31,22 @@ struct ExitRelay {
     std::uint64_t last_ns = 0;
     std::uint64_t up = 0;
     std::uint64_t down = 0;
-    // 当前出口 socket 是否绑在 127.0.0.1 (目标是回环地址时必须只绑回环,
-    // 避免随机端口泄漏到公网). 同一流目标在回环/非回环之间切换时重绑.
+    // 当前出口 socket 是否绑在回环地址 (127.0.0.1 或 ::1; 目标是回环时必须
+    // 只绑回环, 避免随机端口泄漏到公网). 同一流目标在回环/非回环之间切换
+    // 时重绑.
     bool loopback_bound = false;
+    // 当前出口 socket 的地址族. 动态 SOCKS5 流允许每包带不同目标, 目标在
+    // IPv4/IPv6 之间切换或族变化时按新族重建 socket.
+    sa_family_t family = AF_UNSPEC;
   };
 
   std::unordered_map<std::uint32_t, std::unique_ptr<Flow>> flows;
-  std::string bind_addr;
+  std::string bind_addr4 = "0.0.0.0";
+  // IPv6 出口 socket 的非回环绑定地址 (对应 --relay-bind6).
+  std::string bind_addr6 = "::";
+  // 域名目标解析偏好: false (默认 --relay-dns-prefer v4) 优先 A 再 AAAA,
+  // true 优先 AAAA 再 A; 偏好族缺失时回退到另一族.
+  bool dns_prefer_v6 = false;
   std::uint32_t max_flows = kDefaultMaxUdpFlows;
   std::uint64_t up = 0;          // 客户端 → 目标
   std::uint64_t down = 0;        // 目标 → 客户端

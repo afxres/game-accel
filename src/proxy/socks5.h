@@ -135,6 +135,18 @@ std::string domain_of(std::span<const std::uint8_t> addr);
 bool resolve_domain(const std::string& host, std::uint16_t port,
                     sockaddr_storage* out);
 
+// 出口侧双栈解析: 返回去重后的候选地址, 偏好族在前, 另一族在后
+// (偏好族缺失时自然回退到另一族). 族内顺序保持 getaddrinfo 原序.
+// 失败或没有 A/AAAA 记录返回 false 并清空 *out.
+bool resolve_domain_candidates(const std::string& host, std::uint16_t port,
+                               bool prefer_v6,
+                               std::vector<sockaddr_storage>* out);
+
+// 纯排序: 把 IPv4/IPv6 候选按偏好族重排, 族内顺序稳定, 过滤其它族.
+// 单独暴露是为了让单测不依赖本机 DNS/ hosts 内容.
+void order_domain_candidates(std::vector<sockaddr_storage>* addrs,
+                             bool prefer_v6);
+
 // ── SOCKS5 控制连接 ─────────────────────────────────────────────────────────
 //
 // 非阻塞状态机, 由隧道主循环驱动. 开线程在这里是纯亏: 主循环由事件/死线唤醒,

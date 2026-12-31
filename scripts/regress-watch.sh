@@ -57,7 +57,7 @@ trap cleanup EXIT
 
 stdbuf -oL "$BIN" tunnel-server --listen "$PORT_SRV" --bind 127.0.0.1 \
   --cable udp --psk-hex "$PSK" --workers 1 --stats-ms 300 --log-ms 300 \
-  --relay --relay-bind 127.0.0.1 --tcp --tcp-rate-kbps 1024 \
+  --relay --relay-bind4 127.0.0.1 --tcp --tcp-rate-kbps 1024 \
   --watch-socket "$SOCK_S" >"$TMP/srv.log" 2>&1 &
 SRV_PID=$!
 sleep 0.4
@@ -339,7 +339,7 @@ try:
     new_proc = subprocess.Popen(
         [binp, "tunnel-server", "--listen", str(srv_port), "--bind",
          "127.0.0.1", "--cable", "udp", "--psk-hex", psk, "--workers", "1",
-         "--stats-ms", "300", "--relay", "--relay-bind", "127.0.0.1",
+         "--stats-ms", "300", "--relay", "--relay-bind4", "127.0.0.1",
          "--tcp", "--watch-socket", s1],
         stdout=logf, stderr=subprocess.STDOUT)
     r.wait_plain(lambda p: f"pid {new_proc.pid}" in p,

@@ -87,7 +87,7 @@ ip netns exec "$NS_SRV" python3 "$RUNDIR/sink.py" "$IP_SRV" "$SINK_PORT" \
   >"$RUNDIR/sink.log" 2>&1 &
 SINK_PID=$!
 ip netns exec "$NS_SRV" "$BIN" tunnel-server --listen "$PORT" --bind 0.0.0.0 \
-  --relay --relay-bind 127.0.0.1 --psk-file "$RUNDIR/psk" \
+  --relay --relay-bind4 127.0.0.1 --psk-file "$RUNDIR/psk" \
   --stats-ms 500 --log-ms 500 --idle-ms 20000 >"$RUNDIR/server.log" 2>&1 &
 SRV=$!
 sleep 0.5

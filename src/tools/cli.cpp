@@ -264,13 +264,33 @@ bool apply_relay(TunnelArgs* a, const char* /*v*/, std::string* /*e*/) {
   return true;
 }
 
-bool apply_relay_bind(TunnelArgs* a, const char* v, std::string* e) {
+bool apply_relay_bind4(TunnelArgs* a, const char* v, std::string* e) {
   std::string tmp;
   if (!set_string(v, &tmp, e)) {
-    *e = std::string("--relay-bind ") + *e;
+    *e = std::string("--relay-bind4 ") + *e;
     return false;
   }
-  a->relay_bind = std::move(tmp);
+  a->relay_bind4 = std::move(tmp);
+  return true;
+}
+
+bool apply_relay_bind6(TunnelArgs* a, const char* v, std::string* e) {
+  std::string tmp;
+  if (!set_string(v, &tmp, e)) {
+    *e = std::string("--relay-bind6 ") + *e;
+    return false;
+  }
+  a->relay_bind6 = std::move(tmp);
+  return true;
+}
+
+bool apply_relay_dns_prefer(TunnelArgs* a, const char* v, std::string* e) {
+  std::string tmp;
+  if (!set_string(v, &tmp, e)) {
+    *e = std::string("--relay-dns-prefer ") + *e;
+    return false;
+  }
+  a->relay_dns_prefer = std::move(tmp);
   return true;
 }
 
@@ -444,9 +464,16 @@ const OptDef kOptions[] = {
     {"--relay", nullptr,
      "server egress relay: deliver envelopes to real targets", nullptr,
      apply_relay, OptScope::kServer},
-    {"--relay-bind", "<ipv4>", "egress socket bind address",
-     [](const TunnelArgs& a) { return a.relay_bind; }, apply_relay_bind,
+    {"--relay-bind4", "<ipv4>", "egress IPv4 socket bind address",
+     [](const TunnelArgs& a) { return a.relay_bind4; }, apply_relay_bind4,
      OptScope::kServer},
+    {"--relay-bind6", "<ipv6>", "egress IPv6 socket bind address",
+     [](const TunnelArgs& a) { return a.relay_bind6; }, apply_relay_bind6,
+     OptScope::kServer},
+    {"--relay-dns-prefer", "<v4|v6>",
+     "exit DNS preference: v4 tries A then AAAA, v6 tries AAAA then A",
+     [](const TunnelArgs& a) { return a.relay_dns_prefer; },
+     apply_relay_dns_prefer, OptScope::kServer},
     {"--relay-class", "<kind>",
      "relay traffic policy: adaptive | critical | stream",
      [](const TunnelArgs& a) { return a.relay_class; }, apply_relay_class,
@@ -623,6 +650,21 @@ bool validate_tunnel_args(const TunnelArgs& args, std::string* err) {
   if (args.relay_class != "critical" && args.relay_class != "stream" &&
       args.relay_class != "adaptive") {
     *err = "--relay-class must be critical, stream or adaptive";
+    return false;
+  }
+  if (args.relay_dns_prefer != "v4" && args.relay_dns_prefer != "v6") {
+    *err = "--relay-dns-prefer must be v4 or v6";
+    return false;
+  }
+  sockaddr_storage bind_ss{};
+  if (!ga::net::parse_ip_literal(args.relay_bind4, 0, &bind_ss) ||
+      bind_ss.ss_family != AF_INET) {
+    *err = "--relay-bind4 must be an IPv4 literal";
+    return false;
+  }
+  if (!ga::net::parse_ip_literal(args.relay_bind6, 0, &bind_ss) ||
+      bind_ss.ss_family != AF_INET6) {
+    *err = "--relay-bind6 must be an IPv6 literal";
     return false;
   }
   if (args.workers < 1 || args.workers > 64) {

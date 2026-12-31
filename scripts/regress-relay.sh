@@ -76,7 +76,7 @@ TGT_PID=$!
 # 只有服务端能解析 gaexitonly (客户端进程没有 HOSTALIASES), 用来证明出口侧解析.
 printf 'gaexitonly localhost\n' >"$TMP/hosts"
 HOSTALIASES="$TMP/hosts" stdbuf -oL "$BIN" tunnel-server --listen "$PORT_SRV" --bind 127.0.0.1 \
-  --cable udp --psk-hex "$PSK" --relay --relay-bind 127.0.0.1 \
+  --cable udp --psk-hex "$PSK" --relay --relay-bind4 127.0.0.1 \
   --stats-ms 500 --log-ms 500 --idle-ms 20000 >"$SRV_LOG" 2>&1 &
 SRV_PID=$!
 sleep 0.6

@@ -30,8 +30,9 @@ class UdpSocket {
   UdpSocket(UdpSocket&& other) noexcept;
   UdpSocket& operator=(UdpSocket&& other) noexcept;
 
-  // Binds to addr:port. port 0 lets the kernel pick. Returns false on error
-  // with errno set.
+  // Binds to addr:port (IPv4 or IPv6 literal). port 0 lets the kernel pick.
+  // Socket family follows addr; IPv6 sockets set IPV6_V6ONLY so v4-mapped
+  // peers never appear in a v6 flow. Returns false on error with errno set.
   bool bind(uint16_t port, const std::string& addr = "0.0.0.0");
 
   // Waits up to timeout_ms for one datagram. Returns the number of bytes read,
@@ -58,10 +59,17 @@ class UdpSocket {
 
  private:
   int fd_ = -1;
+  int family_ = AF_UNSPEC;
 };
 
 // "1.2.3.4:5678" formatting, IPv4 only for now.
 std::string format_addr(const sockaddr_storage& ss);
+
+// Parses an IPv4 or IPv6 literal (no brackets, no port) with an explicit port.
+// Used by bind addresses and exit-relay targets; unlike parse_addr it accepts
+// both families and does not touch DNS.
+bool parse_ip_literal(const std::string& ip, uint16_t port,
+                      sockaddr_storage* out);
 
 // Parses "1.2.3.4:port" or "1.2.3.4". IPv4 only, no DNS: resolving names
 // would drag in getaddrinfo/NSS, which breaks fully static builds.

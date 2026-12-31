@@ -196,7 +196,8 @@ PONG), 但同一轮算出的 `wait_until` 还包含线缆的延迟 ACK 定时器
 3. **镜像里没有 `tcpdump`**. netns 内抓包用 Python 起 `AF_PACKET` socket.
 4. **node-a 的 `--peer` 解析结果必须是 IPv4**: fakeTCP 是 `AF_INET` raw socket, 而同一台机器上还挂着别的
    地址族 (IPv6 隧道, WireGuard). `--peer` 支持域名 (按 `AF_INET` 解析, 每次重连重新解析),
-   IPv6 字面量会在解析阶段直接失败.
+   IPv6 字面量会在解析阶段直接失败. 这条只约束隧道两端; 服务端出口侧的目标访问支持
+   IPv6 (ATYP=4 与 AAAA 回退, 见 `docs/DESIGN.md` 的"域名在出口侧解析, TTL 60s"一节).
 5. **`User=ga` 但没建用户** → `217/USER`; **psk 是 `0600 root`** → 进程起来但 `cannot open psk file`.
    `install.sh` 现在会建用户并 `chown ga:ga`.
 6. **防火墙规则写成 INPUT 就自断隧道**: 必须拦**出向**的 RST (`-A OUTPUT ... --tcp-flags RST RST -j DROP`).

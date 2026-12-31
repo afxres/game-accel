@@ -136,6 +136,31 @@ else
   ok "无 profile 且无单实例 conf 时失败"
 fi
 
+# 服务端出口绑定键: RELAY_BIND4/RELAY_BIND6/RELAY_DNS_PREFER 透传, 旧 RELAY_BIND 拒绝.
+mkdir -p "$DEST/profiles/srv"
+printf 'psk-for-a\n' >"$DEST/profiles/srv/psk"
+chmod 600 "$DEST/profiles/srv/psk"
+{
+  echo "ROLE=server"
+  echo "LISTEN=40499"
+  echo "PSK_FILE=psk"
+  echo "RELAY=1"
+  echo "RELAY_BIND4=127.0.0.1"
+  echo "RELAY_BIND6=::1"
+  echo "RELAY_DNS_PREFER=v6"
+  echo "FW_ENABLE=0"
+} >"$DEST/profiles/srv/ga.conf"
+OUT_SRV=$(dry srv)
+grep -q -- "--relay-bind4 127.0.0.1 --relay-bind6 ::1 --relay-dns-prefer v6" <<<"$OUT_SRV" &&
+  ok "服务端配置透传 RELAY_BIND4 / RELAY_BIND6 / RELAY_DNS_PREFER" ||
+  bad "服务端配置透传 RELAY_BIND4 / RELAY_BIND6 / RELAY_DNS_PREFER" "$OUT_SRV"
+echo "RELAY_BIND=0.0.0.0" >>"$DEST/profiles/srv/ga.conf"
+if dry srv >/dev/null 2>&1; then
+  bad "旧 RELAY_BIND 被拒绝" "exit 0"
+else
+  ok "旧 RELAY_BIND 被拒绝"
+fi
+
 # 客户端只有模板单元一种形态: 不带 --profile 必须被拒绝, 而不是退回"单实例口径".
 SRC=$TMP/src
 mkdir -p "$SRC/build"
@@ -214,7 +239,7 @@ PY
 
 # B1: FEC 开启的链路.
 stdbuf -oL "$BIN" tunnel-server --listen "$PORT_SRV" --bind 127.0.0.1 \
-  --cable udp --psk-hex "$PSK" --relay --relay-bind 127.0.0.1 \
+  --cable udp --psk-hex "$PSK" --relay --relay-bind4 127.0.0.1 \
   --stats-ms 500 --log-ms 500 --idle-ms 20000 >"$SRV_LOG" 2>&1 &
 SRV_PID=$!
 sleep 0.6
@@ -256,7 +281,7 @@ wait "$CLI_A_PID" "$SRV_PID" 2>/dev/null
 sleep 0.5
 
 stdbuf -oL "$BIN" tunnel-server --listen "$PORT_SRV" --bind 127.0.0.1 \
-  --cable udp --psk-hex "$PSK" --relay --relay-bind 127.0.0.1 \
+  --cable udp --psk-hex "$PSK" --relay --relay-bind4 127.0.0.1 \
   --stats-ms 500 --log-ms 500 --idle-ms 20000 >"$SRV2_LOG" 2>&1 &
 SRV2_PID=$!
 sleep 0.6

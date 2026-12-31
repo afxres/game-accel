@@ -56,7 +56,7 @@ PY
 TGT_PID=$!
 
 stdbuf -oL "$BIN" tunnel-server --listen "$SRV_PORT" --bind 127.0.0.1 \
-  --cable udp --psk-hex "$PSK" --relay --relay-bind 127.0.0.1 --tcp \
+  --cable udp --psk-hex "$PSK" --relay --relay-bind4 127.0.0.1 --tcp \
   --business-idle-ms "$BIDLE_MS" --stats-ms 200 --log-ms 200 \
   --idle-ms 20000 >"$TMP/server.log" 2>&1 &
 SRV_PID=$!
