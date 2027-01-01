@@ -150,8 +150,9 @@ else
   done
 fi
 
-# Local read-only monitor socket for `ga watch`. One path per role/profile;
-# systemd RuntimeDirectory creates the parent; WATCH_SOCKET=off disables it.
+# Local read-only monitor socket for ga-observer / `ga watch --once`. One path
+# per role/profile; systemd RuntimeDirectory creates the parent; WATCH_SOCKET=off
+# disables it.
 WATCH_SOCKET_V="$(get WATCH_SOCKET)"
 if [[ -z "$WATCH_SOCKET_V" ]]; then
   WATCH_SOCKET_V="/run/ga-${ROLE}${PROFILE:+-$PROFILE}/monitor.sock"

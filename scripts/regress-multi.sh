@@ -166,9 +166,14 @@ fi
 
 # 客户端只有模板单元一种形态: 不带 --profile 必须被拒绝, 而不是退回"单实例口径".
 SRC=$TMP/src
+OBS_BIN=${GA_OBS:-$(dirname "$BIN")/ga-observer}
 mkdir -p "$SRC/build"
 cp -r deploy "$SRC/deploy"
+if [[ -d web ]]; then
+  cp -r web "$SRC/web"
+fi
 cp "$BIN" "$SRC/build/ga"
+cp "$OBS_BIN" "$SRC/build/ga-observer"
 INST=$TMP/inst
 if bash "$SRC/deploy/install.sh" "$INST" client >/dev/null 2>&1; then
   bad "客户端不带 --profile 被拒绝" "exit 0"
@@ -176,7 +181,8 @@ else
   ok "客户端不带 --profile 被拒绝"
 fi
 bash "$SRC/deploy/install.sh" --profile a "$INST" client >/dev/null 2>&1 || true
-[ -f "$INST/profiles/a/ga.conf" ] &&
+[ -f "$INST/profiles/a/ga.conf" ] && [ -x "$INST/bin/ga-observer" ] &&
+  [ -f "$INST/observer.conf" ] &&
   ok "install --profile 建出了 profile 目录与配置" ||
   bad "install --profile 建出了 profile 目录与配置"
 

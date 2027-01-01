@@ -10,27 +10,35 @@
 ### 1.1 本地开发构建
 
 ```bash
-sudo apt-get install -y libssl-dev libc-ares-dev cmake ninja-build
+sudo apt-get install -y libssl-dev libc-ares-dev nlohmann-json3-dev cmake ninja-build
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build
 ./build/ga version
+./build/ga-observer --version
 ctest --test-dir build --output-on-failure
 ```
 
-外部依赖只有两个: OpenSSL ≥ 3.5 (只链接 `OpenSSL::Crypto` — **不需要 libssl**, 因为整个
-项目里没有任何一行代码做证书验证) 和 c-ares (`libcares`, 异步 DNS; Debian 构建需要
-`libc-ares-dev`, 运行需要 `libc-ares2`).
+外部依赖: OpenSSL ≥ 3.5 (只链接 `OpenSSL::Crypto` — **不需要 libssl**, 因为整个
+项目里没有任何一行代码做证书验证), c-ares (`libcares`, 异步 DNS; Debian 构建需要
+`libc-ares-dev`, 运行需要 `libc-ares2`) 和 `nlohmann/json` (header-only, 构建需要
+`nlohmann-json3-dev`, 运行时不增加动态库). `ga-observer` 只链接 libc/libstdc++ 与
+nlohmann/json, 不链接数据面库.
 
 `ctest` 跑三条: `selftest` 是整机冒烟 (跑的是 `ga` 本体), `unit` 是 `tests/` 下的单测
 (vendored 的 doctest 单头, 只链接 `ga_core`, 不参与 `ga` 的链接), `cli_smoke` 从可执行
 文件这一层点一遍子命令 (含本机 UDP 回环). 需要 root 或 netns 的检查不在这三条里, 见
 `AGENTS.md` 的"提交前检查"一节.
 
-`ga watch` 的纯渲染逻辑在 `src/tools/watch_render.*`, `tests/test_watch_render.cpp` 直接构造
-`monitor::Snapshot` 覆盖布局与尺寸断点 (列/区块降级, 两位小数与小数点对齐, 多 worker,
-`--ascii`/`NO_COLOR`); 帧读写/重连/头解析在 `src/tools/watch_conn.*`, 由
-`tests/test_watch_conn.cpp` 用 socketpair 单测覆盖 framing 错误; 真实终端交互, 缩放,
-自动发现, 断开重连与 build mismatch 重载仍在 `scripts/regress-watch.sh` 的 pty 段.
+监控协议与面板的测试: `tests/test_monitor.cpp` 覆盖 JSON 快照编解码与严格 proto/build
+校验, `tests/test_hub.cpp` / `tests/test_watch_conn.cpp` 用 socketpair 覆盖 NDJSON 推送,
+行读取与 `ga watch --once` 路径; `tests/test_observer_util.cpp` 覆盖 HTTP 请求解析, URL
+编解码, host:port 解析与曲线历史窗口/裁剪, `tests/test_observer_logs.cpp` 覆盖 journald
+JSON 解析, 日志环与文件 tail, `tests/test_observer_remote.cpp` 用本地假 SOCKS5/HTTP
+服务覆盖远端拉取状态机的成功与错误路径. `scripts/regress-watch.sh` 起 loopback UDP
+隧道两端, 跑 `ga watch --once` / `--recent-average`, 再起 `ga-observer` 验证两个 client
+实例自动发现, 曲线/日志缓存, HTTP/SSE API, 以及客户 observer 经 ga TCP 流 (SOCKS5
+CONNECT) 取服务端 observer 的指标和日志. 前端为 `web/` 下的原生静态文件 (缺失时回归
+跳过静态页面断言, 仍覆盖全部后端接口), 提供后回归覆盖页面可访问与关键配置/主题/字体标记.
 
 ### 1.2 跨机构建 (钉 ABI)
 
@@ -174,17 +182,20 @@ sudo apt-get install -y libc-ares2
 
 ```bash
 scripts/build-trixie.sh
-scp build-trixie/ga node-b:/tmp/ga
-ssh node-b 'sudo install -m755 /tmp/ga /opt/ga/bin/ga && sudo systemctl restart ga-client@<profile>'
-# 再从 node-b 把同一个二进制送到 node-a, 装好后 restart ga-server
-sha256sum /opt/ga/bin/ga  # 两端必须一致
+scp build-trixie/ga build-trixie/ga-observer node-b:/tmp/
+ssh node-b 'sudo install -m755 /tmp/ga /opt/ga/bin/ga && sudo install -m755 /tmp/ga-observer /opt/ga/bin/ga-observer && sudo systemctl restart ga-client@<profile> ga-observer'
+# 再从 node-b 把同一批二进制送到 node-a, 装好后 restart ga-server ga-observer
+sha256sum /opt/ga/bin/ga /opt/ga/bin/ga-observer  # 两端必须一致
 /opt/ga/bin/ga version    # commit 与 built (ISO 构建时间) 两端应一致
+/opt/ga/bin/ga-observer --version
 ```
 
-`ga version` 会输出编译进二进制的 git 提交 hash 与 ISO 构建时间: 提交之后线上二进制报的仍是旧提交 (工作区有改动时带 `-dirty` 后缀). 监控 build 校验用短 commit 加构建时间, 所以同一 dirty 修订重编也会得到不同 build id 并触发 `ga watch` 自动 re-exec; 每次重编后仍要重新部署两端, 别让线上停在旧构建上.
+`ga version` 会输出编译进二进制的 git 提交 hash 与 ISO 构建时间: 提交之后线上二进制报的仍是旧提交 (工作区有改动时带 `-dirty` 后缀). 监控 JSON 协议同样用 proto + build id 做严格校验 (observer 与 `ga` 共享同一次构建的 `GA_BUILD_ID`), 不一致时显式报错; 每次重编后 `ga` 与 `ga-observer` 要一起部署, 别让线上停在旧构建上.
 
 客户端有几个 profile 就重启几个 (`ga-client@<profile-a>`, `ga-client@<profile-b>`, ...); 二进制是共享的,
-所以升级必须让所有实例都重启, 否则一半新一半旧.
+所以升级必须让所有实例都重启, 否则一半新一半旧. `ga-observer` 每台宿主只有一个, 但同样必须跟
+`ga` 同一 build id 一起更新并重启 (`systemctl restart ga-observer`); 只替换 `/opt/ga/web` 静态
+前端资源不用重启任何进程.
 
 装之前先把旧二进制留一份, 后缀用时间而不是原因 — 原因名每换一次就得改文档里的示例,
 时间后缀用占位符就够了:
@@ -219,8 +230,9 @@ sudo systemctl restart ga-server                                            # �
 
 # node-b (客户端)
 sudo systemctl status ga-client@<profile>
-sudo journalctl -u ga-client@<profile> -f                                   # 默认 10 秒一行; 实时细节用 ga watch
-sudo ga watch                                                               # 本机所有实例的实时表格/趋势图 (q 退出)
+sudo journalctl -u ga-client@<profile> -f                                   # 默认 10 秒一行
+sudo systemctl status ga-observer                                           # Web 面板/观察者进程
+sudo systemctl restart ga-observer                                          # 只重启 observer, 不断隧道
 sudo ga watch --once --socket /run/ga-server/monitor.sock                   # 一次实时纯文本快照
 sudo ga watch --once --recent-average --socket /run/ga-server/monitor.sock  # --log-ms 窗口平均
 ```
@@ -228,7 +240,10 @@ sudo ga watch --once --recent-average --socket /run/ga-server/monitor.sock  # --
 监控 socket 由 systemd `RuntimeDirectory` 建在 `/run/ga-server/` 与
 `/run/ga-client-<profile>/`, 每个实例一个 `monitor.sock`; 不监听网络端口, 需要 root 或
 `ga` 组权限读取. 配置里写 `WATCH_SOCKET=off` 可关闭; 绑定失败只打
-`[monitor] disabled: ...` 并继续跑隧道.
+`[monitor] disabled: ...` 并继续跑隧道. Web 面板见 `README.md` 的"实时面板"一节:
+客户端 observer 默认 `0.0.0.0:8080`, 服务端 observer 默认只监听 `127.0.0.1:4043`,
+日志从 journald (`ga-client@<profile>` / `ga-server`) 读取; 观察者以 `ga` 用户运行并加入
+`systemd-journal` 组, 失败不影响隧道数据面.
 
 `README.md` 的"日志字段"一节是面板缩写对照表; `[socks5]` / `[forward]` / `[relay]` 行的 `trunc` 非 0
 说明有超长包被丢弃 (入口/回包超过 1500 B, 或直通记录层 `seal()` 拒绝明文 >1400 B 即应用载荷 >=1390 B);
@@ -277,4 +292,6 @@ journalctl -u ga-client@lab -f
   ga/7, 旧端连不上新端.
 
 客户端只有模板单元一种形态 (`run.sh` 不带参数时读 `/opt/ga/ga.conf`, 那条路径留给服务端和
-手工排查, 客户端单元始终带 `%i`). 回归: `bash scripts/regress-multi.sh` (不需要 root).
+手工排查, 客户端单元始终带 `%i`). `ga-observer` 每台宿主只有一个 `ga-observer.service`, 自动
+发现本机所有 profile, 不需要为每个 profile 单独起观察者. 回归: `bash scripts/regress-multi.sh`
+(不需要 root).

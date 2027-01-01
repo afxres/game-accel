@@ -322,6 +322,34 @@ void start_watch_socket(const TunnelArgs& args, ga::monitor::MonitorHub* hub,
   if (args.watch_socket.empty()) {
     return;
   }
+  // Instance name: `ga-client-<profile>` / `ga-server` from the runtime
+  // directory, or the socket's own file name for ad-hoc / test sockets.
+  std::string instance;
+  {
+    std::string path = args.watch_socket;
+    while (path.size() > 1 && path.back() == '/') {
+      path.pop_back();
+    }
+    const std::size_t slash = path.find_last_of('/');
+    const std::string file =
+        slash == std::string::npos ? path : path.substr(slash + 1);
+    if (file == "monitor.sock" && slash != std::string::npos) {
+      const std::string parent = path.substr(0, slash);
+      const std::size_t ps = parent.find_last_of('/');
+      instance = ps == std::string::npos ? parent : parent.substr(ps + 1);
+    } else {
+      instance = file;
+    }
+  }
+  ga::monitor::MonitorMeta meta;
+  meta.instance = std::move(instance);
+  meta.peer = args.peer;
+  meta.socks5_bind = args.socks5_bind;
+  meta.socks5_port = args.socks5_port;
+  meta.tcp_enabled = (args.tcp || !args.tcp_forwards.empty()) ? 1u : 0u;
+  meta.listen_port =
+      args.listen_port != 0 ? static_cast<std::uint32_t>(args.listen_port) : 0u;
+  hub->set_meta(meta);
   std::string err;
   if (!server->start(hub, args.watch_socket, &err)) {
     std::fprintf(stderr, "[monitor] disabled: %s\n", err.c_str());

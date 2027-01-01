@@ -192,19 +192,20 @@ for attempt in 1 2 3 4 5; do
 done
 [ "$ok" -eq 1 ] || fail "udp-echo loopback (3 sent, 0 lost)"
 
-# watch 的纯参数路径不需要真实 socket.
+# watch / observer 的纯参数路径不需要真实 socket.
 expect_status 0 "$BIN" watch --help
-expect_status 2 "$BIN" watch --refresh-ms 50
-expect_status 2 "$BIN" watch --refresh-ms
-expect_status 2 "$BIN" watch --chart-window 9
-expect_status 2 "$BIN" watch --chart-window 601
-expect_status 2 "$BIN" watch --chart-window abc
-expect_status 2 "$BIN" watch --chart-window
 expect_status 2 "$BIN" watch --bogus
 expect_status 2 "$BIN" watch --recent-average --socket "$TMP/missing.sock"
 expect_status 1 "$BIN" watch --once --socket "$TMP/missing.sock"
-expect_status 1 "$BIN" watch --once --chart-window 600 \
-  --socket "$TMP/missing.sock"
+expect_status 2 "$BIN" watch --once --socket
+expect_status 2 "$BIN" watch --socket "$TMP/missing.sock"
+OBS_BIN="$(dirname "$BIN")/ga-observer"
+if [ -x "$OBS_BIN" ]; then
+  expect_status 0 "$OBS_BIN" --help
+  expect_status 0 "$OBS_BIN" --version
+  expect_status 2 "$OBS_BIN" --bogus
+  expect_status 2 "$OBS_BIN" --listen
+fi
 
 if [ -n "$SERVER_PID" ]; then
   kill "$SERVER_PID" 2>/dev/null || true

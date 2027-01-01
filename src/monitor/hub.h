@@ -19,6 +19,7 @@ class MonitorHub {
   MonitorHub(Role role, std::uint32_t workers, const char* build,
              int sample_ms = 0, int log_ms = 10000);
 
+  void set_meta(const MonitorMeta& meta);
   void publish(std::uint32_t slot, const SlotSnapshot& snapshot);
   void clear(std::uint32_t slot);
   Snapshot snapshot() const;

@@ -3,19 +3,21 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
-// Local monitor snapshots shared by tunnel processes and `ga watch`.
+// Local monitor snapshots shared by tunnel processes, `ga watch --once` and
+// `ga-observer`.
 //
-// 这是同版本内部协议: 线上只在本机 Unix socket 上传输, 两端必须来自同一个
-// 二进制. 因此结构体按本机 ABI 直接编码, 但带 magic, 协议版本, build id
-// 校验; 任何一项不一致都明确拒绝, 不留"同形不同字段"的静默错位.
+// 线上只在同机 Unix socket 上传输, 内容是一条 JSON 行 (NDJSON). 协议版本和
+// build id 都做严格校验: 两端必须来自同一次构建, 不做跨版本兼容.
 namespace ga::monitor {
 
-constexpr std::uint32_t kMagic = 0x47415731u;  // "GAW1"
-constexpr std::uint32_t kProtoVersion = 16;
+constexpr std::uint32_t kMagic = 0x47415732u;  // "GAW2"
+constexpr std::uint32_t kProtoVersion = 17;
 constexpr std::size_t kMaxWorkers = 64;
 constexpr std::size_t kBuildMax = 32;
+constexpr std::size_t kMaxSnapshotJsonBytes = 1024 * 1024;
 
 enum class Role : std::uint32_t {
   kClient = 0,
@@ -28,28 +30,35 @@ struct SnapshotHeader {
   std::uint32_t role = 0;     // Role
   std::uint32_t workers = 1;  // number of slots that follow
   std::uint32_t epoch = 0;    // bumps on every publish/clear
-  std::uint32_t reserved = 0;
   std::int32_t pid = 0;
   std::uint32_t sample_ms = 0;  // daemon snapshot period min(stats-ms, log-ms)
   std::int64_t start_ns = 0;    // monotonic process start
   std::int64_t sampled_ns = 0;  // monotonic last publish
+  // Wall clock timestamps for cross-host charts (same host uses sampled_ns).
+  std::int64_t start_wall_ms = 0;
+  std::int64_t sampled_wall_ms = 0;
   // Process-wide resources (100% CPU = one core); -1 / 0 means not sampled yet.
   double cpu_pct = -1.0;          // ~1s window, for live overview / --once
   double cpu_log_avg_pct = -1.0;  // --log-ms window average
   std::uint64_t rss_bytes = 0;    // current RSS, for live overview / --once
   std::uint64_t rss_log_avg_bytes = 0;  // --log-ms window average
   char build[kBuildMax] = {};  // GA_BUILD_ID: short commit @ ISO build time
+  // Instance identity and local entry metadata for ga-observer.
+  std::string instance;
+  std::string peer;
+  std::string socks5_bind;
+  std::uint32_t tcp_enabled = 0;
+  std::uint32_t socks5_port = 0;
+  std::uint32_t listen_port = 0;
 };
 
 struct SlotSnapshot {
   std::uint64_t seq = 0;
   std::uint32_t active = 0;
-  std::uint32_t reserved = 0;
   std::int64_t sampled_ns = 0;
 
   // Cable / link-health panel.
   std::uint32_t cable_kind = 0;  // 0 = udp, 1 = faketcp
-  std::uint32_t reserved2 = 0;
   std::uint64_t rx_packets = 0;
   std::uint64_t rx_frames = 0;
   std::uint64_t tx_frames = 0;
@@ -110,7 +119,6 @@ struct SlotSnapshot {
   std::uint32_t tcp_active = 0;
   std::uint32_t tcp_max = 0;
   std::uint32_t tcp_win = 0;
-  std::uint32_t reserved3 = 0;
   std::uint64_t tcp_bo = 0;
   std::uint64_t tcp_accepted = 0;
   std::uint64_t tcp_open = 0;
@@ -177,7 +185,6 @@ struct SlotSnapshot {
   std::uint64_t rekey_b = 0;
   std::uint64_t rekey_c = 0;
   std::uint32_t fec_enabled = 0;
-  std::uint32_t reserved4 = 0;
   std::uint64_t blk_tx = 0;
   std::uint64_t blk_rx = 0;
   double pace_mbps = 0.0;
@@ -218,17 +225,25 @@ struct Snapshot {
   std::vector<SlotSnapshot> slots;
 };
 
-// Wire frame: [u32 payload_len][SnapshotHeader][SlotSnapshot * workers].
-// 返回空 vector 表示 header.workers 非法 (0 或超过 kMaxWorkers).
-std::vector<std::uint8_t> encode_snapshot(const Snapshot& snapshot);
+// Instance metadata passed from the tunnel process to MonitorHub.
+struct MonitorMeta {
+  std::string instance;
+  std::string peer;
+  std::string socks5_bind;
+  std::uint32_t tcp_enabled = 0;
+  std::uint32_t socks5_port = 0;
+  std::uint32_t listen_port = 0;
+};
 
-// 解析一个完整的 wire frame (含 4 字节长度前缀). 任何结构/版本错误都写 err
-// 并返回 false; 不修改 out.
-bool decode_snapshot(std::span<const std::uint8_t> wire, Snapshot* out,
-                     std::string* err);
+// 编码为一行 JSON (末尾带 '\n'); slots 为空或超过 kMaxWorkers 时返回空串.
+std::string encode_snapshot(const Snapshot& snapshot);
 
-// 从流式缓冲区头部取出单条消息的长度; 返回 0 表示还没有完整 4 字节前缀,
-// 返回 -1 表示长度非法.
-std::int32_t peek_frame_total(std::span<const std::uint8_t> buf);
+// 解析一行 JSON. 任何结构/版本/字段类型错误都写 err 并返回 false; 不修改 out.
+bool decode_snapshot(std::string_view line, Snapshot* out, std::string* err);
+
+// 严格版本校验: magic, proto 精确相等; build 非空时也要求逐字节相等.
+// 通过返回 true; 否则写 err.
+bool check_snapshot_version(const SnapshotHeader& header,
+                            const char* local_build, std::string* err);
 
 }  // namespace ga::monitor

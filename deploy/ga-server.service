@@ -8,7 +8,7 @@ Type=simple
 User=ga
 Group=ga
 WorkingDirectory=/opt/ga
-# `ga watch` reads the local monitor socket under this directory.
+# ga-observer / `ga watch --once` read the local monitor socket under here.
 RuntimeDirectory=ga-server
 RuntimeDirectoryMode=0750
 ExecStart=/opt/ga/run.sh

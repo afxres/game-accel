@@ -829,7 +829,9 @@ TEST_SUITE("block link edges") {
     std::array<std::uint8_t, ga::fec::kShardHeaderLen> bad_inner{};
     std::array<std::uint8_t, ga::crypto::kOuterHdrLen> hdr{};
     REQUIRE(f2.tx->seal_shard_header(bad_inner, hdr));
-    std::vector<std::uint8_t> dg(hdr.begin(), hdr.end());
+    std::vector<std::uint8_t> dg;
+    dg.reserve(hdr.size() + 1);
+    dg.insert(dg.end(), hdr.begin(), hdr.end());
     dg.push_back(0x01);
     CHECK_FALSE(rx2.feed(dg, 0, &out, &bid));
     CHECK(rx2.stats().rx_shards_malformed == 1);

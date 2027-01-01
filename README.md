@@ -15,7 +15,7 @@ Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-
 (`192.0.2.x`, `203.0.113.x`) 或测试网段 (netns 台的 `10.99.0.x`)**, 不是真实环境. 命名与跳板
 规矩见 `AGENTS.md` 的"脱敏"一节.
 
-构建与测试 (依赖, `ctest` 三条, `ga watch` 渲染单测) 见 `docs/OPERATIONS.md` 的"构建与测试"一节.
+构建与测试 (依赖, `ctest` 三条, observer 回归) 见 `docs/OPERATIONS.md` 的"构建与测试"一节.
 
 ## 命令
 
@@ -37,7 +37,7 @@ Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-
 | `ga tcp-connect --peer <ip:port> [--count n] [--payload s]` | ✅ | 主动方: 三次握手 + 发载荷等回显 |
 | `ga socks-probe probe --proxy <ip:port> --target <ip:port> [--count n] [--interval s] [--payload n]` | | 真走一遍 SOCKS5 UDP ASSOCIATE, 逐个校验回程地址与载荷, 末行 `RESULT OK\|FAIL` |
 | `ga socks-probe echo --port <n> [--bind 127.0.0.1] [--seconds n]` | | 对端临时回显: `udp-echo` 空闲 5 秒就退, 当不了跨机验证的对端 |
-| `ga watch [--socket <path>]... [--once] [--recent-average] [--refresh-ms n] [--chart-window s] [--ascii]` | | 连接本机运行中的 `ga` 监控 socket, 仪表盘式 TUI 实时刷新 (实例总览 / 聚焦指标条 / 趋势图 / 明细面板); `--once` 打一次实时纯文本快照后退出; `--once --recent-average` 改打 `--log-ms` 窗口平均值 (与周期日志同口径); `--chart-window` 图表时间窗 10..600 秒 (默认 300); `--ascii` 强制 ASCII 字符 |
+| `ga watch --once [--recent-average] [--socket <path>]...` | | 读本机 `monitor.sock` 的 JSON 快照打一次纯文本快照后退出; `--recent-average` 改打 `--log-ms` 窗口平均值 (与周期日志同口径); 交互 TUI 已移除, 实时页面用 `ga-observer` Web UI (见"实时面板"一节) |
 | `ga stats-sim --table [--rate-kbps n] [--loss p]` | | 算 k → 冗余 → 块延迟 → 失块率的表 |
 | `ga stats-sim --trace [--seconds n] [--loss p] [--burst n] [--k n]` | | 在合成丢包轨迹 (Gilbert-Elliott) 上跑倍率控制环 |
 | `ga fec-sim [--k n] [--m hi] [--loss p] [--burst n] [--seconds n] [--interleave d]` | | 真编码→真丢包→真重组→真解密, 量出实测失块率与倍率 |
@@ -85,7 +85,7 @@ Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-
 `hbloss` 是**往返**口径 (PING 去程或 PONG 回程丢都算一次), 双向各丢 20% 时它接近 36%.
 
 `rtt` 日志只输出 `--log-ms` 窗口 (默认 10s) 的平均值, 5 秒没有 PONG 视为过期写 `-`;
-瞬时 rtt 与实时曲线在 `ga watch`. `[CABLE]` 的四个丢包字段同样只在 `--log-ms` 窗口内统计,
+瞬时 rtt 与实时曲线在 Web 面板 (`ga-observer`). `[CABLE]` 的四个丢包字段同样只在 `--log-ms` 窗口内统计,
 没有样本写 `-`; `floss` 是按 PING/PONG 报告滑窗算的最近样本, 不走日志窗口.
 周期面板默认每 `--log-ms` (10s) 打一行, 采样与 watch 快照按 `min(--stats-ms, --log-ms)` (默认 2s) 刷新;
 连接建立/断开, rekey, 抢占, 空闲退出等事件日志不聚合, 仍然实时输出.
@@ -104,8 +104,8 @@ Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-
 `floss` 是**出方向**的底层数据帧丢包样本, 不是 TCP 协议自己的丢包: 对端在 PING/PONG 里带回
 它累计收到的帧数, 本端和自己累计发出的帧数对账, 首尾采样间隔 2–5 秒且至少发出 16 帧才出样本.
 零交付计为 100%; 5 秒没有新样本则过期. 只在启用 `--tcp` 时作为 TCP 预算的折扣依据进入
-`[link]` 并在日志/`--once` 输出, 无 `--tcp` 时整个字段不出现. `ga watch` 的 `HBLOSS`
-列/行始终是 `hbloss`, 不会因为开了 `--tcp` 就切到 `floss`.
+`[link]` 并在日志/`--once` 输出, 无 `--tcp` 时整个字段不出现. Web 面板和 `--once` 的
+`HBLOSS` 列/行始终是 `hbloss`, 不会因为开了 `--tcp` 就切到 `floss`.
 
 ### 线缆 `[CABLE]`
 
@@ -136,7 +136,7 @@ fakeTCP 的 CABLE 行不打印 `trunc`; `retx`/`retxB`/`dup` 仅非零时出现.
 | `mem` | 进程常驻内存 RSS (1024 进制自动换算 B/KB/MB/GB) | `--log-ms` 窗口平均 | `/proc/self/statm` |
 
 窗口未满或样本不足时写 `-`; 进程刚启动的第一份 CPU 样本没有差分基线也写 `-`.
-`ga watch` 的 `OVERVIEW` 默认展示实时值 (CPU 约 1 秒窗口, MEM 当前 RSS),
+Web 面板 `OVERVIEW` 默认展示实时值 (CPU 约 1 秒窗口, MEM 当前 RSS),
 `--once --recent-average` 展示同一份 `--log-ms` 窗口平均值, 与 `[PROC]` 同口径.
 
 ### 块层 `[FEC]`
@@ -296,157 +296,58 @@ fakeTCP 的 CABLE 行不打印 `trunc`; `retx`/`retxB`/`dup` 仅非零时出现.
 `cap` (触到 50% 冗余上限). 自检每行 `ok` / `FAIL` 是结果; 末行
 `selftest: N failure(s)` 是整机验收口径.
 
-## 实时面板 `ga watch`
+## 实时面板: monitor.sock + ga-observer
 
 `tunnel-server` / `tunnel-client` 只有显式给 `--watch-socket <path>` 才开启本地只读监控
 socket; 部署脚本 `deploy/run.sh` 默认按实例传入 `/run/ga-<role>[-<profile>]/monitor.sock`
 (systemd `RuntimeDirectory` 建目录, socket 权限 `0660`, 配置写 `WATCH_SOCKET=off` 可关).
-它只接受本机 Unix socket 连接, 不监听网络端口; 用 `sudo ga watch` (或 `ga` 用户) 查看.
+它只接受本机 Unix socket 连接, 不监听网络端口; 内容是每次采样 (`min(--stats-ms, --log-ms)`,
+默认 2s) 一行的 JSON 快照 (NDJSON, magic `GAW2` + proto 17 + build id 严格校验), 连接建立
+立刻收到当前快照; 只传实时统计, 事件日志和周期文本日志仍由 journald 收集.
+
+Web 面板由独立常驻进程 `ga-observer` 提供 (单独 systemd unit, 与隧道进程生命周期解耦),
+安装脚本会装好 `bin/ga-observer`, `web/`, `observer.conf`, `run-observer.sh` 和
+`ga-observer.service`:
 
 ```bash
-ga watch                                                # 自动发现 /run/ga-*/monitor.sock
-ga watch --socket /tmp/ga.sock                          # 手动/开发机
-ga watch --once --socket /tmp/ga.sock                   # 一次实时纯文本快照, 适合脚本
-ga watch --once --recent-average --socket /tmp/ga.sock  # --log-ms 窗口平均值, 同周期日志
-ga watch --refresh-ms 1000                              # TUI 重绘周期 100..5000, 默认 500
-ga watch --chart-window 300                             # 图表时间窗 10..600 秒, 默认 300
+sudo systemctl enable --now ga-observer   # 客户端宿主: Web 服务, 默认 0.0.0.0:8080
+                                          # 服务端宿主: 内部端点, 默认 127.0.0.1:4043
 ```
 
-`ga watch` 连上后会立刻收到完整快照, 之后每次守护进程采样周期 (`min(--stats-ms, --log-ms)`,
-默认 2000) 推送一帧; 周期日志的 `--log-ms` 默认 10000, 两者解耦, 实时面板不会因此变慢.
-`--refresh-ms` 只控制 TUI 重绘周期, 不改变数据刷新周期; 页脚同时显示两者, 如
-`118x40  redraw 500ms  data 2000ms`. 要更快的数据刷新需在 daemon 侧调整 `--stats-ms`
-(例如 `--stats-ms 500`), `--refresh-ms` 不会加快采样. 界面是四区仪表盘, 窄终端/矮终端自动收列或隐藏 `DETAIL`:
-终端高度 <= 30 时 `DETAIL` 只允许 6 行紧凑档, `FOCUS` 固定 7 行, `CHART` 最小 6 行 (含上下边框) 且优先于 `DETAIL`;
-剩余不足 6 行时隐藏 `CHART` 与 `DETAIL` 并留空行. 最小高度按 `OVERVIEW` (至少 1 个实例行) + `FOCUS` + 顶栏/页脚动态判定,
-宽度仍保留 64 列门槛, 不足时显示 `terminal too small`.
+- **自动发现**: observer 周期扫描 `/run/ga-*/monitor.sock` (支持 `--socket` / `--run-dir` /
+  `GA_WATCH_RUN_DIR` 覆盖), 本机所有 `ga-client@<profile>` 实例和 `ga-server` 都自动出现;
+  断线自动重连.
+- **曲线缓存**: observer 常驻采集, 为每个 worker 保留最近 `--history-s` (默认 600 秒) 的
+  趋势数据; 打开页面即可看到之前的曲线, 不再依赖页面一直开着.
+- **日志**: 按实例映射 unit 名 (`ga-client@<profile>`, `ga-server`) 用 `journalctl -o json`
+  采集, 保留最近 `--log-lines` (默认 2000) 行; `--log-file <id>=<path>` 可用于手工运行和回归.
+- **Web UI**: 原生 HTML/CSS/JS, 静态文件在 `/opt/ga/web` (改前端无需重启 observer). 仪表盘
+  覆盖 OVERVIEW 指标卡 / 流量卡片 / 5 张趋势图 (link+TX/RX, budgets, loss, peer loss, RTT) /
+  DETAIL 全字段 / 日志 (回溯, 过滤, 暂停, 跟随). 默认等宽字体, 可在 Settings 配置字体族与字号,
+  支持亮色/暗色/跟随系统主题, 宽度自适应布局; 统一 UTF-8, 不再有 ASCII 开关.
+- **只读 HTTP API**: `GET /api/instances`, `/api/instances/<id>/snapshot`,
+  `/history?window=10..600`, `/logs?after=&limit=`, SSE `/stream` 与 `/logs/stream`.
+  客户端默认监听 `0.0.0.0:8080`, 只读无鉴权, 可用 `OBSERVER_TOKEN` / `--token` 开启只读
+  token 校验; 服务端默认只监听 `127.0.0.1:4043`.
+- **服务端日志过隧道**: 服务端 observer 只监听回环, 采集本机 `ga-server` 的统计和 `ga-server`
+  journald 日志; 客户端 observer 对每个启用 `TCP=1` 且配置了 `SOCKS5` 的 client profile,
+  在浏览器订阅远端实例时经该 profile 的 ga 隧道发 SOCKS5 CONNECT 到服务端
+  `127.0.0.1:<OBSERVER_REMOTE_PORT>` (默认 4043, 服务端需 `RELAY=1`), 按需拉取并合并为
+  `remote-<profile>` 实例; 没有订阅时不保持隧道流. 远端 build/proto 不一致会明确报错.
+- **强版本校验**: 快照 JSON 带 `proto=17` 与编译期 build id, observer/`--once` 要求与 daemon
+  精确一致; 主程序与 observer 必须同一次构建一起升级, 不匹配时显式报错. 只替换
+  `/opt/ga/web` 静态资源不影响运行中的进程.
 
-- **顶栏**: 监控实例的标签页窗口 (高亮当前实例, 后缀状态点; 装不下时以省略号截断), 右侧
-  `LIVE`/`PAUSED` 与本地时钟 (宽度 <76 列时省略时钟).
-- **`OVERVIEW`**: 每个实例一行, `# INSTANCE ROLE STATE TX RX TX VOL RX VOL RTT HBLOSS LINK CPU MEM FLOWS WIN`;
-  字段间统一 1 个空格, 15 列全部显示需要 115 列 (`120` 列下 `INSTANCE` 宽 15).
-  选中行高亮, 数字右对齐, 按阈值着色 (RTT/丢包/表满等). `TX`/`RX` 是实测速率, `TX VOL`/`RX VOL`
-  是连接内按逻辑方向累计的底层 IP 字节数 (1024 进制自动换算 `B/KB/MB/GB/TB/PB`, 含外层
-  IP/UDP/TCP 头); `HBLOSS` 固定是心跳丢包 `hbloss`; `LINK` 是探测速率 R; `CPU` 是进程级
-  CPU 使用率 (约 1 秒窗口, 100% = 1 个核, 多线程可超过 100%); `MEM` 是进程常驻内存 RSS
-  (自动换算 `K/M/G`); `FLOWS` 是 TCP 活跃流与 UDP relay 流之和 (只显示总数), 各协议上限看
-  `FOCUS` 的 `TRAFFIC` 标题行. 终端过窄时按
-  `WIN → ROLE → CPU/MEM → HBLOSS → RTT → FLOWS → TX/RX VOL` 顺序收列;
-  终端够宽时 `INSTANCE` 列吃满剩余宽度, `ROLE` 起的字段全部右对齐贴住右边框.
-  `OVERVIEW` 默认最多展示 4 个实例, 超出时在右边框上以滑块替换边框字符的方式显示滚动条
-  (轨道仍是边框 `│`/`|`, 滑块为 accent 色 `█`/`#`, 不额外占行列), 只有实例数超过当前可展示数时才出现;
-  实例数包含全部探测到的实例 (含 waiting/disconnected/idle). 只有当四个面板都显示且 `DETAIL` 没有任何隐藏字段时,
-  才放宽到最多 12 个实例 (仍需保证 `CHART` 最小 6 行).
-- **`FOCUS`**: 当前实例/worker 的 `TRAFFIC` 与 `LINK BUDGET` 两张卡.
-  `TRAFFIC` 标题行按 `TCP 2/96 UDP 3/96` 展示连接数 (TCP 活跃流/上限,
-  UDP 流表/上限), 左侧带 `TX VOL <累计> RX VOL <累计>` 显示两个方向
-  连接内累计的底层 IP 字节数 (1024 进制自动换算 `B/KB/MB/GB/TB/PB`, 命名与 `OVERVIEW` 一致,
-  `TX VOL` 紫色 / `RX VOL` 蓝色; 宽度不够时先缩成 `TX/RX VOL <up>/<down>`, 再不够则省略);
-  TCP 未启用时写 `TCP -`, 后一项位置不变; 窄终端降级为 `T<n/m> U<n/m>`.
-  宽屏下 `TRAFFIC` 内部再分两列: 左列 `TX`/`RX` 保留条形 (相对探测速率; `RTT`/`HBLOSS` 为纯文字,
-  `HBLOSS` 行带 BO/暂停/拥塞), `TX`/`RX` 末尾是相对探测速率 R 的占比 (条形最多画满,
-  真实值可超过 100%, 此时百分比标黄), 宽度足够时左右两列平分宽度, 右列是本地→隧道逐协议实测吞吐 `TCP TX`/`TCP RX`/`UDP TX`/
-  `UDP RX` (按逻辑方向映射, TX=上行), 数值后跟小条与占该方向总吞吐的百分比 (控制帧/FEC 等
-  开销不计入协议字节, 各项之和可能略低于 100%). 终端过窄时先收起右列, 只留四行主列的
-  `TRAFFIC`, 再窄则整体退化为单栏. `LINK BUDGET` 固定 24 列纯文字, 三行 `probe R`,
-  `UDP cap` (当前 UDP 份额: 无活跃 TCP 70% / 与活跃 TCP 平分 45%), `TCP bud` (当前 TCP 生效预算: 共享份额再乘丢包折扣并受 `--tcp-rate-kbps` 硬上限截断), 数值与百分比之间不留大段空白;
-  第四行左对齐先显示长期窗口 (60s) 的稳健 RTT 标准差 `σL` (如 `σL 4.2ms`, 样本不足时显示 `-`,
-  ASCII 回退 `sigL`), 其后接当前丢包折扣 `floss ×<因子>` (如 `floss ×0.90`, 折扣生效时标黄
-  非粗体, ASCII 回退 `floss x0.90`). `TRAFFIC` 四行里 `BO > 0` 为黄色粗体, 其余告警
-  (RTT/HBLOSS 阈值, `paused`/`cong`, 折扣百分比等) 仅着色非粗体, 与 `DETAIL` 的规则一致.
-  `RTT` 行去掉横条, 左对齐显示 `RTT    136ms base 134ms ±4.3ms thr 167ms` (标签列宽 6, 值和
-  `HBLOSS`/`RX` 同列; RTT 值按阈值着色, `±` 是最近 16 个 RTT 样本的 `mdev` 标准差, ASCII 模式
-  回退为 `+-`, 窄屏放不下时省略 `±` 段). `HBLOSS` 固定取心跳丢包 `hbloss`, 不随 `--tcp`
-  切换口径; TCP 预算折扣对应的 `floss` 在 `[link]` 日志与 `--once` 的 `link` 行里看.
-  `DETAIL` 的 `CARRIER` 列显示探测抖动 `jit` (短名,
-  与 `[link]` 同源; 至少两个连续合格 RTT 样本才显示, 未知时显示 `-`), `LINK` 列显示
-  `crit_tx`/`tcp_wire`/`udp_demand` 实际出线与需求, `FEC` 列显示 `clamp`; `TCP` / `ENTRY` 列
-  在 keepalive 计数非零时显示 `ka ok/fail` (失败标黄). `RELAY` 列包含 `evict`/`dnsdrop`,
-  `TCP` 列包含 `accepted`/`resfail` (`accepted` 是本端 adopt 的本地 TCP 连接数, `resfail` 是
-  出口解析失败且含在 `connfail` 内), `ENTRY` 列包含 `conns`/`reject`/`ctlbad`/`deliverfail`,
-  均与周期日志同源. `ga watch --once`
-  是实时快照: 实例头行带 `cpu` / `mem` (CPU 约 1 秒窗口, MEM 当前 RSS), `rtt` 用瞬时值,
-  `mdev` 用 16 样本 `rtt_mdev_ms`; `--once --recent-average` 改打 `--log-ms` 窗口平均值
-  (`rtt` 窗口平均, `mdev` 窗口标准差, UP/DOWN 窗口平均, `cpu`/`mem` 窗口平均,
-  与 journalctl 周期日志同口径); 表格的 `HBLOSS` 列固定为
-  `hbloss`; `link` 行另外打印 `crit_tx`/`tcp_wire`/`udp_demand` 实际出线三类字节与 stream
-  需求 EWMA, `floss` 字段仅启用 `--tcp` 时出现; 表格的 TCP 列与 link 行的 `tcp_bud`
-  取同一个 TCP 生效预算 (含 `--tcp-rate-kbps` 硬上限).
-- **`CHART`**: 每个 worker 按时间戳保留最近 `--chart-window` 秒内的采样 (`10..600`, 默认 300; 采样时刻取
-  daemon 快照的 `sampled_ns`, 窗前最多留一个前驱样本用于左缘连线), 所有指标/平铺与堆叠布局/UTF-8 与
-  ASCII 共用同一个时间窗: 曲线和刻度统一按 `(t - (t1 - W)) / W` 映射到绘图区点阵, 终端宽度和字符模式
-  只决定横向分辨率 (Braille 每格 2 点, ASCII 每格 1 点), 不再决定显示多少秒.
-  带纵轴刻度 / 网格与 `-Ns`/`now` 标尺; 未满时间窗时曲线按时间比例占右侧, 跨度标签与四等分时间标记
-  跟着曲线实际占用的时间区间走, 满窗后从左侧铺满整个绘图区; 还没有样本时只显示 `-` 与 `now`;
-  同一列落入多个采样时按时间连线自然形成竖直包络.
-  默认 `--stats-ms 2000` 下 300s 窗约 150 点, `--stats-ms 500` 约 600 点, 采样周期只影响平滑度不影响窗长.
-  默认 UTF-8 模式下用 Braille 点阵折线 (每个终端格 2x4 点), 一个终端格只能显示一种前景色:
-  同格内多序列按优先级顺序每个终端格轮换, 每格只画其中一个序列的点迹和颜色: 不因优先级
-  丢线 (矮图里低优先级折线也能看到), 也不把高度不同的线合并成同格双行导致分不清高低.
-  多折线图的标题右侧按覆盖顺序逐序列报可见窗口的 `min cur max` (组内, 组间都用一个空格;
-  放不下时退化为只报 `cur`, 再窄只留首序列), 序列标签与折线同色并沿用 `FOCUS` 的
-  短名 (`probe R` / `RX` / `TX`, `TCP bud` / `UDP cap`, `thr` / `base`); 图下方 `-Ns` 与 `now`
-  之间按时间四等分补额外时间标记 (如 `-90s` / `-60s` / `-30s`).
-  第一个指标 `link + TX/RX` 画三条线, 黄色是探测速率 R (上限), 蓝色是 RX, 紫色是 TX (与 `FOCUS`
-  的 RX/TX 行一致; 优先级 R > RX > TX); 第二个指标 `budgets` 画黄色 R / 绿色 TCP budget (生效预算, 含 `--tcp-rate-kbps` 硬上限) / 蓝色
-  UDP cap (当前 UDP 生效份额, 名义单边 0.70R / 平分 0.45R 再加低需求与反向借用) 三条线 (优先级 R > TCP budget > UDP cap); 第三个指标 `loss` 画本侧
-  `ploss` (红) / `closs` (绿) / `hbloss` (蓝), 第四个 `peer loss` 画对侧经 PING/PONG 报来的
-  同名三项 (语义是对端自己的 `ploss/closs/hbloss`); FEC 关闭时两个 loss 图都只显示 `hbloss`
-  一条并只在标题报 `hbloss`, FEC 开启时才显示三条. 第五个指标 `RTT` 画黄色瞬时 RTT /
-  红色阈值 thr / 绿色基线 base 三条线 (优先级 RTT > thr > base). 标题统计和序列标签统一用
-  `ploss` / `closs` / `hbloss`, 单序列 loss 图也用 `hbloss min cur max` 口径. `--ascii` 同样画
-  多折线, 标题统计与时间轴标记对齐 UTF-8; 区别只是字符格为 1x1 (横向分辨率约为 Braille 的
-  一半, 时间窗和轴跨度一致, 纵向只有 `plot_h` 行). ASCII 每格只有一个点, 多个序列落进同一格时
-  同样按优先级顺序每个终端格轮换取色, 不再回退为方块柱状图.
-  终端宽度 >=160 列且高度足够时, 5 个指标按 2 列平铺 (第二行 `loss` 与 `peer loss` 并排便于
-  对比, 最后一张 `RTT` 占满整行), 不再需要 `c`/`C`
-  切换 (左右两图之间的间隔用面板底色填充); 宽度不够但高度足够时改为单列纵向连续排图
-  (每张最少 3 行图高, 最多 5 张, `c`/`C` 选择起始指标), 但宽度够放 DETAIL 时优先保住 DETAIL,
-  只有余量够叠第二张图时才叠; 高度放不下多张时才回到单图模式. 图高不再设固定上限, 多出来的
-  终端高度会按行均分给图表 (如 270x72 会铺到 DETAIL 之上), 不再留大片空白.
-  `CHART` 最小高度为 6 行 (含上下边框), 空间不足时优先于 `DETAIL`, 放不下时隐藏并在页脚前留空行.
-- **`DETAIL`**: 周期计数日志字段的完整视图 (仅终端足够宽且高时显示). 列宽与行高都按当前
-  内容动态测量并贪心分配, 不写死列宽/行数/宽度阈值: 终端高度 <= 30 时只允许 6 行紧凑档
-  (4 行内容 + 上下边框, 120x30 即是), 展示核心 `RELAY` / `TCP` / `CARRIER` 字段并显示 `compact`.
-  紧凑档放不下时按组内优先级从低到高隐藏字段: `RELAY` 为 `flows > up > down > bad > trunc > expired > evict > unres > dnsdrop > sendfail > bindfail`;
-  `TCP` 为 `active > win > tx > rx > open > fail > timeout > full > retx > wlim > throttle > bad > txsfail > connfail > resfail > accepted > ack > idle > rst > fderr > fast`;
-  `CARRIER` 为 carrier 类型 > `FEC` > `rtt` > `hbloss` > `rx` > `dlv` > `tx` > `txfail` > `bad` > `trunc` > `jit` > `pace` > `blk`.
-  被隐藏字段的小组末尾以一个空格接字面量 `...` (muted 样式, 参与动态宽高计算);
-  三个小组合计隐藏超过 20% 字段时 (按当前字段总数动态计算, 严格大于 20%) 隐藏整个 `DETAIL`,
-  把空间留给 `CHART`. 终端更高时
-  按内容实际行数展开为完整档, 标题右侧显示 `full counters`, 第一段是 `RELAY` / `TCP` /
-  `CARRIER`, 第二段是 `FEC` / `LINK` / `ENTRY`+`REKEY` (客户端本地入口与 rekey 计数独立
-  成组, 服务端只有 `REKEY`), 两段之间用横线分隔; 同列多个分组标题各自另起一行. `LINK` 段
-  包含 `crit_tx`/`tcp_wire`/`udp_demand`, `FEC` 段包含 `clamp`, 与 `[link]`/`[FEC]` 日志
-  及 `--once` 同源. 字段缩写沿用本文件"日志字段"一节; DETAIL 里
-  额外用 `critdlv A/B` 表示 `[FEC]` 的 `crit A/B` (关键类已交付/已定论), `blk x/y` 紧凑档为
-  出块/片数, 完整档在 `FEC` 段拆成 `blk` 与 `shard`. 颜色只表达状态: 分组标题青色粗体, 普通
-  值中性文本, 只有无标签的 carrier 类型 (`faketcp`/`udp`) 默认亮白粗体, `flows`/`active`
-  未满亮白不粗体, 满额黄粗体, `FEC on` 绿, 丢包率按
-  `loss_style` (<=0.05% 绿, >=3% 黄, >=10% 红), `rtt` 按 `rtt_style` (>=0.75 thr 黄,
-  >=thr 红), 非零失败/丢弃计数黄, `auth > 0` 红粗体, `bo`/`bko > 0` 黄粗体,
-  `paused`/`cong > 0` 黄, 方向字段 `up`/`down` 分别紫/蓝, 未知 `-`/`n/a` 灰.
-- **页脚**: 左侧按键提示, 右下角显示当前终端尺寸, TUI 重绘周期与 daemon 快照周期
-  (如 `118x40  redraw 500ms  data 2000ms`).
+`ga watch` 只保留纯文本一次快照 (`--once`), 交互 TUI 已移除:
 
-| 键 | 作用 | 键 | 作用 |
-|---|---|---|---|
-| `q` / Ctrl-C | 退出并恢复终端 | `p` | 暂停/恢复刷新 (冻结当前帧与图表) |
-| `Tab` / Shift-Tab / `h` `l` / ← → | 切换监控实例 | `c` / `C` | 下/上一个图表指标 (link/budgets/loss/peer loss/rtt) |
-| `j` / `k` / ↑ ↓ | 选择下一个/上一个 worker | `1`..`8` | 直接选择 worker |
-| `r` | 清空所有实例/worker 的历史曲线重新采样 | | |
+```bash
+ga watch --once --socket /tmp/ga.sock                   # 一次实时纯文本快照, 适合脚本
+ga watch --once --recent-average --socket /tmp/ga.sock  # --log-ms 窗口平均值, 同周期日志
+ga watch --once --socket /run/ga-client-lab/monitor.sock
+```
 
-字符与颜色: 默认用 UTF-8 制表符/块字符/Braille 点阵; `--ascii` 或 `GA_WATCH_ASCII=1` 切换 ASCII 回退;
-`NO_COLOR` 非空时关闭颜色. `--once` 和 `--once --recent-average` 仍输出无 ANSI 的纯文本快照,
-供脚本与回归使用; `--recent-average` 必须配合 `--once`.
-不传 `--socket` 时自动扫描 `/run/ga-*/monitor.sock`; `GA_WATCH_RUN_DIR` 非空时改扫该目录下的
-`ga-*/monitor.sock` (测试/开发用).
-
-监控 socket 绑定失败时进程只打一行 `[monitor] disabled: ...` 并继续跑隧道, 不拖垮数据面;
-`ga watch --once` 遇到连不上或 build id 不一致会明确报错并非 0 退出. 协议是同版本内部
-格式 (`GAW1` + build id 校验), 不承诺跨版本兼容. 交互式 `ga watch` 重新部署后如果
-连上的 daemon build id 变了且磁盘上的 `ga` 二进制已更新, 会恢复终端并原地 re-exec
-新二进制 (保留原参数) 继续刷新; 若二进制路径本身没变则停在错误提示上, 不会循环重启.
+不传 `--socket` 时自动扫描 `/run/ga-*/monitor.sock`; `GA_WATCH_RUN_DIR` 非空时改扫该目录.
+`--once` 连不上或版本不一致会明确报错并非 0 退出. 完整选项见 `ga watch --help`.
 
 ## 部署: 一个目录装完 (`deploy/`)
 
@@ -456,13 +357,17 @@ ga watch --chart-window 300                             # 图表时间窗 10..60
 
 ```
 /opt/ga/
-  bin/ga          动态链接的二进制 (ABI 由 trixie 容器钉住, 唯一可执行产物)
+  bin/ga          动态链接的二进制 (ABI 由 trixie 容器钉住)
+  bin/ga-observer 独立观察者/Web 服务二进制 (与 ga 同一 build id)
   ga.conf         KEY=VALUE, 值不含空格
+  observer.conf   ga-observer 配置, KEY=VALUE (监听地址/端口/历史/日志行数)
   psk             32 字节, 0600 (组/其他人有权限时进程拒绝启动)
   nftables.conf   RST 抑制模板, 表名与端口由 run.sh 注入
   run.sh          读 ga.conf → 装 RST 抑制规则 (nft / iptables) → exec bin/ga
+  run-observer.sh 读 observer.conf → exec bin/ga-observer
   lib.sh          配置解析与防火墙后端选择
   teardown.sh     撤掉 RST 抑制规则 (ExecStopPost)
+  web/            静态前端 (index.html, app.js, style.css)
   profiles/<name>/ga.conf, psk   客户端实例 (0700 目录, 0600 文件)
 ```
 
@@ -484,9 +389,9 @@ sudo install -m600 /tmp/ga-psk /opt/ga/profiles/<name>/psk && rm -f /tmp/ga-psk
 sudo deploy/install.sh --profile <name> /opt/ga client  # 再跑一次, 这次会保留拷进来的 psk
 ```
 
-重装不覆盖 `ga.conf` 与 `psk` (要轮换就显式删文件再装); 核对命令行可用
-`GA_DRY_RUN=1 /opt/ga/run.sh`, 只打印将要执行的命令行和 `fw:` 行 (仍需读得到 `ga.conf`/`psk`,
-通常是 root 或 `ga` 用户). 配置解析与脚本取舍见
+重装不覆盖 `ga.conf`, `observer.conf` 与 `psk` (要轮换就显式删文件再装); 核对命令行可用
+`GA_DRY_RUN=1 /opt/ga/run.sh` (或 `/opt/ga/run-observer.sh`), 只打印将要执行的命令行和
+`fw:` 行 (仍需读得到 `ga.conf`/`psk`, 通常是 root 或 `ga` 用户). 配置解析与脚本取舍见
 `docs/DESIGN.md` 的"部署脚本与防火墙"一节.
 
 fakeTCP 两端都要抑制本机发出的 RST; `run.sh` 按 `ga.conf` 的 `FW_BACKEND` / `FW_NAME`

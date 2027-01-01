@@ -1,117 +1,270 @@
 #include "tools/watch.h"
 
-#include <dirent.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <signal.h>
-#include <sys/ioctl.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/un.h>
-#include <termios.h>
 #include <unistd.h>
 
 #include <algorithm>
-#include <array>
-#include <cerrno>
-#include <chrono>
 #include <cmath>
-#include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
-#include <ctime>
-#include <deque>
 #include <string>
-#include <string_view>
 #include <vector>
 
 #include "monitor/monitor.h"
+#include "tools/format.h"
 #include "tools/watch_conn.h"
-#include "tools/watch_render.h"
-#include "util/clock.h"
 
 namespace ga::watch {
 namespace {
 
-volatile sig_atomic_t g_quit = 0;
-
-void on_signal(int /*sig*/) { g_quit = 1; }
-
-// ── 终端 / 主循环辅助 ───────────────────────────────────────────────────────
-
-void write_all(int fd, const char* data, std::size_t n) {
-  std::size_t off = 0;
-  while (off < n) {
-    const ssize_t w = ::write(fd, data + off, n - off);
-    if (w > 0) {
-      off += static_cast<std::size_t>(w);
-      continue;
-    }
-    if (w < 0 && errno == EINTR) {
-      continue;
-    }
-    break;
-  }
-}
-
-struct TermGuard {
-  termios orig{};
-  bool active = false;
-
-  bool enter(std::string* err) {
-    if (::tcgetattr(STDIN_FILENO, &orig) != 0) {
-      *err = std::string("stdin is not a tty: ") + std::strerror(errno);
-      return false;
-    }
-    termios raw = orig;
-    ::cfmakeraw(&raw);
-    if (::tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) != 0) {
-      *err = std::string("tcsetattr: ") + std::strerror(errno);
-      return false;
-    }
-    active = true;
-    const char* start = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[H\x1b[2J";
-    write_all(STDOUT_FILENO, start, std::strlen(start));
-    return true;
-  }
-
-  void restore() {
-    if (!active) {
-      return;
-    }
-    const char* end = "\x1b[?7h\x1b[?25h\x1b[?1049l";
-    write_all(STDOUT_FILENO, end, std::strlen(end));
-    ::tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig);
-    active = false;
-  }
-
-  ~TermGuard() { restore(); }
-};
-
-void term_size(int* cols, int* rows) {
-  winsize ws{};
-  if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 &&
-      ws.ws_row > 0) {
-    *cols = ws.ws_col;
-    *rows = ws.ws_row;
-  } else {
-    *cols = 100;
-    *rows = 30;
-  }
-}
-
 void usage() {
   std::printf(
-      "usage: ga watch [--socket <path>]... [--once] [--recent-average] "
-      "[--refresh-ms <ms>] [--chart-window <s>] [--ascii]\n"
+      "usage: ga watch --once [--recent-average] [--socket <path>]...\n"
       "  --socket <path>  monitor socket to connect (repeatable)\n"
-      "  --once           print one real-time plain-text snapshot and exit\n"
+      "  --once           print one plain-text snapshot and exit\n"
       "  --recent-average with --once, use --log-ms window averages\n"
-      "  --refresh-ms     TUI redraw period in 100..5000 (default 500; data\n"
-      "                   cadence follows daemon --stats-ms)\n"
-      "  --chart-window   chart time window in 10..600 seconds (default 300)\n"
-      "  --ascii          use ASCII glyphs instead of UTF-8 box drawing\n");
+      "The interactive TUI was replaced by ga-observer's web UI.\n");
+}
+
+std::string fmt_rate(double mbps, bool space) {
+  if (!(mbps >= 0.0)) {
+    mbps = 0.0;
+  }
+  char buf[64];
+  if (mbps < 1.0) {
+    std::snprintf(buf, sizeof(buf), "%.2f%sKbps", mbps * 1000.0,
+                  space ? " " : "");
+  } else {
+    std::snprintf(buf, sizeof(buf), "%.2f%sMbps", mbps, space ? " " : "");
+  }
+  return buf;
+}
+
+std::string fmt_rtt(double ms) {
+  if (!(ms >= 0.0)) {
+    return "-";
+  }
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%.1fms", ms);
+  return buf;
+}
+
+std::string fmt_rtt_long(double ms) {
+  if (!(ms >= 0.0)) {
+    return "-";
+  }
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%.2fms", ms);
+  return buf;
+}
+
+std::string fmt_pct(double pct) {
+  if (!(pct >= 0.0)) {
+    return "-";
+  }
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%.2f%%", pct);
+  return buf;
+}
+
+std::string fmt_bytes(std::uint64_t n) {
+  char buf[64];
+  ga::fmt::bytes(n, buf, sizeof(buf));
+  return buf;
+}
+
+std::string fmt_cpu(double pct) {
+  if (!(pct >= 0.0)) {
+    return "-";
+  }
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%.1f%%", pct);
+  return buf;
+}
+
+std::string fmt_uptime(std::int64_t ns) {
+  if (ns < 0) {
+    ns = 0;
+  }
+  const long long sec = static_cast<long long>(ns / 1'000'000'000LL);
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%llds", sec);
+  return buf;
+}
+
+double direction_up(const monitor::SnapshotHeader& h,
+                    const monitor::SlotSnapshot& s) {
+  if (static_cast<monitor::Role>(h.role) == monitor::Role::kClient) {
+    return s.tx_mbps;
+  }
+  return s.rx_mbps;
+}
+
+double direction_down(const monitor::SnapshotHeader& h,
+                      const monitor::SlotSnapshot& s) {
+  if (static_cast<monitor::Role>(h.role) == monitor::Role::kClient) {
+    return s.rx_mbps;
+  }
+  return s.tx_mbps;
+}
+
+struct Conn {
+  std::string path;
+  std::string name;
+  monitor::Snapshot snap;
+  bool have = false;
+  std::string err;
+};
+
+std::string plain_row(const Conn& c, std::size_t w, bool recent_average) {
+  const monitor::SlotSnapshot& s = c.snap.slots[w];
+  std::string strm = "-";
+  if (s.tcp_max > 0) {
+    strm = std::to_string(s.tcp_active) + "/" + std::to_string(s.tcp_max);
+  }
+  const bool is_client =
+      static_cast<monitor::Role>(c.snap.header.role) == monitor::Role::kClient;
+  const double up = recent_average ? (is_client ? s.tx_avg_mbps : s.rx_avg_mbps)
+                                   : direction_up(c.snap.header, s);
+  const double down = recent_average
+                          ? (is_client ? s.rx_avg_mbps : s.tx_avg_mbps)
+                          : direction_down(c.snap.header, s);
+  const double rtt = recent_average ? s.rtt_10s_ms : s.rtt_ms;
+  char line[256];
+  std::snprintf(line, sizeof(line),
+                "  %2zu %-6s %-5s %-9s %-9s %-7s %-7s %-9s %-9s %-2llu %-7s", w,
+                s.active != 0 ? "active" : "idle", strm.c_str(),
+                fmt_rate(up, true).c_str(), fmt_rate(down, true).c_str(),
+                fmt_rtt(rtt).c_str(), fmt_pct(s.hbloss_pct).c_str(),
+                fmt_rate(s.link_rate_bps / 1e6, true).c_str(),
+                fmt_rate(s.tcp_budget_bps / 1e6, true).c_str(),
+                static_cast<unsigned long long>(s.link_bo),
+                fmt_bytes(s.tcp_win).c_str());
+  return line;
+}
+
+std::vector<std::string> render_once_lines(const std::vector<Conn>& conns,
+                                           bool recent_average) {
+  std::vector<std::string> lines;
+  lines.push_back(recent_average ? "GA WATCH once (recent-average)"
+                                 : "GA WATCH once");
+  lines.push_back(
+      "  W STATE  STRM  UP        DOWN      RTT     HBLOSS  LINK      TCP      "
+      " "
+      "BO WIN");
+  for (std::size_t i = 0; i < conns.size(); ++i) {
+    const Conn& c = conns[i];
+    std::string head = std::string(i == 0 ? "> " : "  ") + "[" +
+                       std::to_string(i + 1) + "] " + c.name;
+    if (c.have) {
+      const auto& h = c.snap.header;
+      head += std::string("  ") +
+              (static_cast<monitor::Role>(h.role) == monitor::Role::kServer
+                   ? "server"
+                   : "client");
+      head += "  pid " + std::to_string(h.pid) + "  up " +
+              fmt_uptime(h.sampled_ns - h.start_ns);
+      const double cpu_pct = recent_average ? h.cpu_log_avg_pct : h.cpu_pct;
+      const std::uint64_t rss_bytes =
+          recent_average ? h.rss_log_avg_bytes : h.rss_bytes;
+      head += "  cpu " + fmt_cpu(cpu_pct);
+      head +=
+          "  mem " + (rss_bytes > 0 ? fmt_bytes(rss_bytes) : std::string("-"));
+    } else {
+      head += "  disconnected";
+    }
+    if (!c.err.empty()) {
+      head += "  (" + c.err + ")";
+    }
+    lines.push_back(head);
+    if (!c.have) {
+      continue;
+    }
+    for (std::size_t w = 0; w < c.snap.slots.size(); ++w) {
+      lines.push_back(plain_row(c, w, recent_average));
+      const monitor::SlotSnapshot& s = c.snap.slots[w];
+      if (s.active == 0) {
+        continue;
+      }
+      char l1[384];
+      std::snprintf(
+          l1, sizeof(l1),
+          "  relay flows %u/%u up %llu down %llu bad %llu trunc %llu "
+          "exp %llu | tcp open %llu fail %llu timeout %llu full %llu idle "
+          "%llu retx %llu/%llu wlim %llu thr %llu ka %llu/%llu",
+          s.relay_flows, s.relay_max,
+          static_cast<unsigned long long>(s.relay_up),
+          static_cast<unsigned long long>(s.relay_down),
+          static_cast<unsigned long long>(s.relay_bad),
+          static_cast<unsigned long long>(s.relay_trunc),
+          static_cast<unsigned long long>(s.relay_expired),
+          static_cast<unsigned long long>(s.tcp_open),
+          static_cast<unsigned long long>(s.tcp_fail),
+          static_cast<unsigned long long>(s.tcp_timeout),
+          static_cast<unsigned long long>(s.tcp_full),
+          static_cast<unsigned long long>(s.tcp_idle),
+          static_cast<unsigned long long>(s.tcp_retx_frames),
+          static_cast<unsigned long long>(s.tcp_retx_bytes),
+          static_cast<unsigned long long>(s.tcp_wlim),
+          static_cast<unsigned long long>(s.tcp_thr),
+          static_cast<unsigned long long>(s.tcp_ka_ok),
+          static_cast<unsigned long long>(s.tcp_ka_fail));
+      lines.push_back(l1);
+      const auto& hdr = c.snap.header;
+      const bool is_client =
+          static_cast<monitor::Role>(hdr.role) == monitor::Role::kClient;
+      const double tcp_up = is_client ? s.tcp_tx_mbps : s.tcp_rx_mbps;
+      const double tcp_down = is_client ? s.tcp_rx_mbps : s.tcp_tx_mbps;
+      const double udp_up = is_client ? s.udp_tx_mbps : s.udp_rx_mbps;
+      const double udp_down = is_client ? s.udp_rx_mbps : s.udp_tx_mbps;
+      char floss_buf[48] = "";
+      if (s.tcp_max > 0) {
+        std::snprintf(floss_buf, sizeof(floss_buf), "  floss %s",
+                      fmt_pct(s.floss_pct).c_str());
+      }
+      char l2[640];
+      std::snprintf(
+          l2, sizeof(l2),
+          "  link rate %s  udp_cap %s  tcp_bud %s  tcp_tx %s  tcp_rx %s  "
+          "udp_tx %s  udp_rx %s  crit_tx %s  tcp_wire %s  udp_demand %s  "
+          "rtt_base %s  thr %s  jit %s%s  paused %lldms  cong %lldms",
+          fmt_rate(s.link_rate_bps / 1e6, true).c_str(),
+          fmt_rate(s.udp_cap_bps / 1e6, true).c_str(),
+          fmt_rate(s.tcp_budget_bps / 1e6, true).c_str(),
+          fmt_rate(tcp_up, true).c_str(), fmt_rate(tcp_down, true).c_str(),
+          fmt_rate(udp_up, true).c_str(), fmt_rate(udp_down, true).c_str(),
+          fmt_rate(s.critical_recent_bps / 1e6, true).c_str(),
+          fmt_rate(s.tcp_recent_bps / 1e6, true).c_str(),
+          fmt_rate(s.stream_demand_bps / 1e6, true).c_str(),
+          fmt_rtt_long(s.rtt_base_ms).c_str(),
+          fmt_rtt_long(s.rtt_thr_ms).c_str(),
+          fmt_rtt_long(s.rtt_jitter_ms).c_str(), floss_buf,
+          static_cast<long long>(s.paused_ms),
+          static_cast<long long>(s.cong_ms));
+      lines.push_back(l2);
+      const double rtt_val = recent_average ? s.rtt_10s_ms : s.rtt_ms;
+      const double mdev_val =
+          recent_average ? s.rtt_mdev_avg_ms : s.rtt_mdev_ms;
+      char l3[384];
+      std::snprintf(
+          l3, sizeof(l3),
+          "  cable %s  rx %llu  tx %llu  txfail %llu  bad %llu  trunc %llu  "
+          "rtt %s  mdev %s  hbloss %s  blk %llu/%llu  pace %s",
+          s.cable_kind == 1 ? "faketcp" : "udp",
+          static_cast<unsigned long long>(s.rx_frames),
+          static_cast<unsigned long long>(s.tx_frames),
+          static_cast<unsigned long long>(s.tx_failed),
+          static_cast<unsigned long long>(s.rx_malformed),
+          static_cast<unsigned long long>(s.rx_truncated),
+          fmt_rtt(rtt_val).c_str(), fmt_rtt(mdev_val).c_str(),
+          fmt_pct(s.hbloss_pct).c_str(),
+          static_cast<unsigned long long>(s.blk_tx),
+          static_cast<unsigned long long>(s.blk_rx),
+          fmt_rate(s.pace_mbps, false).c_str());
+      lines.push_back(l3);
+    }
+  }
+  return lines;
 }
 
 int run_once(const std::vector<std::string>& paths, const char* build,
@@ -132,12 +285,9 @@ int run_once(const std::vector<std::string>& paths, const char* build,
       continue;
     }
     monitor::Snapshot snap;
-    monitor::SnapshotHeader hdr{};
-    if (!read_one_frame(fd, &snap, &hdr, &err)) {
+    std::string raw;
+    if (!read_snapshot_line(fd, &snap, &raw, &err)) {
       ::close(fd);
-      if (header_needs_reexec(hdr, build)) {
-        err = header_mismatch_error(hdr, build);
-      }
       std::fprintf(stderr, "watch: %s: %s\n", path.c_str(), err.c_str());
       ++failed;
       c.err = err;
@@ -145,18 +295,15 @@ int run_once(const std::vector<std::string>& paths, const char* build,
       continue;
     }
     ::close(fd);
-    const std::string got = header_build(snap.header);
-    if (build != nullptr && got != build) {
-      err = "build mismatch: daemon " + got + ", watch " + std::string(build);
+    if (!monitor::check_snapshot_version(snap.header, build, &err)) {
       std::fprintf(stderr, "watch: %s: %s\n", path.c_str(), err.c_str());
       ++failed;
       c.err = err;
       conns.push_back(std::move(c));
       continue;
     }
-    c.snap = snap;
+    c.snap = std::move(snap);
     c.have = true;
-    c.last_rx_ns = ga::util::steady_ns();
     conns.push_back(std::move(c));
   }
   const int loaded = static_cast<int>(std::count_if(
@@ -176,9 +323,6 @@ int cmd_watch(int argc, char** argv, const char* build) {
   std::vector<std::string> sockets;
   bool once = false;
   bool recent_average = false;
-  bool ascii = false;
-  int refresh_ms = kDefaultRefreshMs;
-  int chart_window_s = kDefaultChartWindowS;
   for (int i = 0; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--help" || a == "-h") {
@@ -197,51 +341,12 @@ int cmd_watch(int argc, char** argv, const char* build) {
       recent_average = true;
       continue;
     }
-    if (a == "--ascii") {
-      ascii = true;
-      continue;
-    }
-    if (a == "--refresh-ms" && i + 1 < argc) {
-      char* end = nullptr;
-      const long v = std::strtol(argv[++i], &end, 10);
-      if (end == nullptr || *end != '\0' || v < kMinRefreshMs ||
-          v > kMaxRefreshMs) {
-        std::fprintf(stderr, "watch: --refresh-ms must be in %d..%d\n",
-                     kMinRefreshMs, kMaxRefreshMs);
-        return 2;
-      }
-      refresh_ms = static_cast<int>(v);
-      continue;
-    }
-    if (a == "--chart-window" && i + 1 < argc) {
-      char* end = nullptr;
-      const long v = std::strtol(argv[++i], &end, 10);
-      if (end == nullptr || *end != '\0' || v < kMinChartWindowS ||
-          v > kMaxChartWindowS) {
-        std::fprintf(stderr, "watch: --chart-window must be in %d..%d\n",
-                     kMinChartWindowS, kMaxChartWindowS);
-        return 2;
-      }
-      chart_window_s = static_cast<int>(v);
-      continue;
-    }
-    if (a == "--socket" || a == "--refresh-ms" || a == "--chart-window") {
+    if (a == "--socket") {
       std::fprintf(stderr, "watch: %s needs a value\n", a.c_str());
       return 2;
     }
     std::fprintf(stderr, "watch: unknown argument: %s\n", a.c_str());
     return 2;
-  }
-  if (const char* env = std::getenv("GA_WATCH_ASCII")) {
-    if (env[0] != '\0' && std::strcmp(env, "0") != 0) {
-      ascii = true;
-    }
-  }
-  bool color = true;
-  if (const char* env = std::getenv("NO_COLOR")) {
-    if (env[0] != '\0') {
-      color = false;
-    }
   }
   if (sockets.empty()) {
     sockets = discover_sockets();
@@ -256,305 +361,13 @@ int cmd_watch(int argc, char** argv, const char* build) {
     std::fprintf(stderr, "watch: --recent-average requires --once\n");
     return 2;
   }
-  if (once) {
-    return run_once(sockets, build, recent_average);
-  }
-  if (!::isatty(STDIN_FILENO) || !::isatty(STDOUT_FILENO)) {
+  if (!once) {
     std::fprintf(stderr,
-                 "watch: interactive mode needs a tty (use --once or --once "
-                 "--recent-average)\n");
+                 "watch: interactive TUI removed; use ga-observer web UI or "
+                 "--once\n");
     return 2;
   }
-
-  const std::int64_t chart_window_ns =
-      static_cast<std::int64_t>(chart_window_s) * 1'000'000'000LL;
-  std::vector<Conn> conns;
-  for (const std::string& path : sockets) {
-    Conn c;
-    c.path = path;
-    c.name = base_name(path);
-    conns.push_back(std::move(c));
-  }
-
-  int sel_inst = 0;
-  std::size_t sel_worker = 0;
-  int metric = 0;
-  bool paused = false;
-
-  Theme theme;
-  theme.color = color;
-  const Glyphs glyphs = make_glyphs(!ascii);
-
-  g_quit = 0;
-  struct sigaction sa{};
-  sa.sa_handler = on_signal;
-  sigemptyset(&sa.sa_mask);
-  ::sigaction(SIGINT, &sa, nullptr);
-  ::sigaction(SIGTERM, &sa, nullptr);
-  ::sigaction(SIGHUP, &sa, nullptr);
-
-  TermGuard term;
-  std::string term_err;
-  if (!term.enter(&term_err)) {
-    std::fprintf(stderr, "watch: %s\n", term_err.c_str());
-    return 2;
-  }
-
-  int last_cols = -1;
-  int last_rows = -1;
-  bool dirty = true;
-  std::int64_t next_draw_ns = 0;
-  std::int64_t next_retry_scan_ns = 0;
-  std::string exe_path = self_exe_path();
-  const FileStamp self_stamp = file_stamp(exe_path);
-
-  // 重新部署后旧 watch 连上新 daemon 会报 build mismatch; 如果磁盘上的二进制
-  // 已经换新, 恢复终端并原地 exec 新二进制, 保持同一终端/参数继续看新面板.
-  // 磁盘文件没变 (比如从旧 build 目录启动) 时不 exec, 避免死循环.
-  auto handle_build_mismatch = [&]() -> bool {
-    bool mismatch = false;
-    for (const Conn& c : conns) {
-      if (c.build_mismatch) {
-        mismatch = true;
-        break;
-      }
-    }
-    if (!mismatch) {
-      return false;
-    }
-    const FileStamp now_stamp = file_stamp(exe_path);
-    if (self_stamp.ok && now_stamp.ok &&
-        !same_file_stamp(self_stamp, now_stamp)) {
-      term.restore();
-      std::vector<char*> av;
-      av.reserve(static_cast<std::size_t>(argc) + 3);
-      av.push_back(exe_path.data());
-      static char kWatch[] = "watch";
-      av.push_back(kWatch);
-      for (int i = 0; i < argc; ++i) {
-        av.push_back(argv[i]);
-      }
-      av.push_back(nullptr);
-      ::execv(exe_path.c_str(), av.data());
-      std::fprintf(stderr, "watch: re-exec %s: %s\n", exe_path.c_str(),
-                   std::strerror(errno));
-      return true;
-    }
-    for (Conn& c : conns) {
-      c.build_mismatch = false;
-    }
-    return false;
-  };
-
-  while (g_quit == 0) {
-    const std::int64_t now = ga::util::steady_ns();
-    if (now >= next_retry_scan_ns) {
-      for (Conn& c : conns) {
-        if (c.fd < 0 && now >= c.next_retry_ns) {
-          try_reconnect(&c, build, paused, chart_window_ns);
-          dirty = true;
-        }
-      }
-      next_retry_scan_ns = now + 100'000'000;
-      if (handle_build_mismatch()) {
-        return 1;
-      }
-    }
-
-    std::vector<pollfd> pfds;
-    std::vector<int> map;
-    pfds.push_back(pollfd{STDIN_FILENO, POLLIN, 0});
-    map.push_back(-1);
-    for (std::size_t i = 0; i < conns.size(); ++i) {
-      if (conns[i].fd >= 0) {
-        pfds.push_back(pollfd{conns[i].fd, POLLIN, 0});
-        map.push_back(static_cast<int>(i));
-      }
-    }
-    int timeout = refresh_ms;
-    for (const Conn& c : conns) {
-      if (c.fd < 0) {
-        timeout = std::min(timeout, 200);
-        break;
-      }
-    }
-    const int rc = ::poll(pfds.data(), pfds.size(), timeout);
-    if (rc < 0 && errno != EINTR) {
-      term.restore();
-      std::fprintf(stderr, "watch: poll: %s\n", std::strerror(errno));
-      return 1;
-    }
-    if (rc > 0 && (pfds[0].revents & POLLIN) != 0) {
-      std::uint8_t keys[64];
-      const ssize_t n = ::read(STDIN_FILENO, keys, sizeof(keys));
-      if (n > 0) {
-        for (ssize_t i = 0; i < n; ++i) {
-          const std::uint8_t k = keys[i];
-          if (k == 'q' || k == 'Q' || k == 3 || k == 4) {
-            g_quit = 1;
-            break;
-          }
-          if (k == 'p' || k == 'P') {
-            paused = !paused;
-            dirty = true;
-            continue;
-          }
-          if (k == 'c') {
-            metric = (metric + 1) % kMetricCount;
-            dirty = true;
-            continue;
-          }
-          if (k == 'C') {
-            metric = (metric + kMetricCount - 1) % kMetricCount;
-            dirty = true;
-            continue;
-          }
-          if (k == 'r' || k == 'R') {
-            reset_history(&conns);
-            dirty = true;
-            continue;
-          }
-          if (k == 'l') {
-            sel_inst = (sel_inst + 1) % static_cast<int>(conns.size());
-            sel_worker = 0;
-            dirty = true;
-            continue;
-          }
-          if (k == 'h') {
-            sel_inst = (sel_inst + static_cast<int>(conns.size()) - 1) %
-                       static_cast<int>(conns.size());
-            sel_worker = 0;
-            dirty = true;
-            continue;
-          }
-          if (k == '\t') {
-            sel_inst = (sel_inst + 1) % static_cast<int>(conns.size());
-            sel_worker = 0;
-            dirty = true;
-            continue;
-          }
-          if (k == 0x1b && i + 2 < n && keys[i + 1] == '[') {
-            const std::uint8_t code = keys[i + 2];
-            if (code == 'Z') {
-              sel_inst = (sel_inst + static_cast<int>(conns.size()) - 1) %
-                         static_cast<int>(conns.size());
-              sel_worker = 0;
-              dirty = true;
-              i += 2;
-              continue;
-            }
-            if (code == 'C') {
-              sel_inst = (sel_inst + 1) % static_cast<int>(conns.size());
-              sel_worker = 0;
-              dirty = true;
-              i += 2;
-              continue;
-            }
-            if (code == 'D') {
-              sel_inst = (sel_inst + static_cast<int>(conns.size()) - 1) %
-                         static_cast<int>(conns.size());
-              sel_worker = 0;
-              dirty = true;
-              i += 2;
-              continue;
-            }
-            if (code == 'A') {
-              if (sel_worker > 0) {
-                --sel_worker;
-              }
-              dirty = true;
-              i += 2;
-              continue;
-            }
-            if (code == 'B') {
-              ++sel_worker;
-              dirty = true;
-              i += 2;
-              continue;
-            }
-          }
-          if (k >= '1' && k <= '8') {
-            sel_worker = static_cast<std::size_t>(k - '1');
-            dirty = true;
-            continue;
-          }
-          if (k == 'j') {
-            ++sel_worker;
-            dirty = true;
-            continue;
-          }
-          if (k == 'k') {
-            if (sel_worker > 0) {
-              --sel_worker;
-            }
-            dirty = true;
-            continue;
-          }
-        }
-      }
-    }
-    for (std::size_t k = 1; k < pfds.size(); ++k) {
-      if (rc > 0 && pfds[k].revents != 0 && map[k] >= 0) {
-        pump_conn(&conns[static_cast<std::size_t>(map[k])], build, paused,
-                  chart_window_ns);
-        dirty = true;
-      }
-    }
-    if (handle_build_mismatch()) {
-      return 1;
-    }
-
-    const std::int64_t after = ga::util::steady_ns();
-    int cols = 0;
-    int rows = 0;
-    term_size(&cols, &rows);
-    if (cols != last_cols || rows != last_rows) {
-      last_cols = cols;
-      last_rows = rows;
-      dirty = true;
-    }
-    if (dirty || after >= next_draw_ns) {
-      const std::size_t inst = static_cast<std::size_t>(sel_inst);
-      if (conns[inst].have) {
-        const std::size_t workers = conns[inst].snap.slots.size();
-        if (workers > 0) {
-          sel_worker %= workers;
-        } else {
-          sel_worker = 0;
-        }
-      }
-      RenderCtx ctx;
-      ctx.conns = &conns;
-      ctx.sel_inst = static_cast<std::size_t>(sel_inst);
-      ctx.sel_worker = sel_worker;
-      ctx.metric = metric;
-      ctx.paused = paused;
-      ctx.refresh_ms = refresh_ms;
-      ctx.chart_window_ns = chart_window_ns;
-      ctx.cols = cols;
-      ctx.rows = rows;
-      ctx.now = after;
-      ctx.th = theme;
-      ctx.gl = glyphs;
-      const std::vector<std::string> lines = render_tui(ctx);
-      std::string frame = "\x1b[H";
-      for (int r = 0; r < rows; ++r) {
-        const std::string line =
-            static_cast<std::size_t>(r) < lines.size()
-                ? lines[static_cast<std::size_t>(r)]
-                : std::string(static_cast<std::size_t>(cols), ' ');
-        frame += line;
-        if (r + 1 < rows) {
-          frame += "\r\n";
-        }
-      }
-      write_all(STDOUT_FILENO, frame.data(), frame.size());
-      dirty = false;
-      next_draw_ns = after + static_cast<std::int64_t>(refresh_ms) * 1'000'000;
-    }
-  }
-  term.restore();
-  return 0;
+  return run_once(sockets, build, recent_average);
 }
 
 }  // namespace ga::watch

@@ -76,10 +76,11 @@ struct TunnelArgs {
   int stats_ms = 2000;
   // 周期面板日志间隔 (毫秒). 日志里的平均值 (rtt/丢包/up/down) 都按这个
   // 窗口统计; 连接建立/断开/rekey 等事件日志不受影响, 仍然实时输出.
-  // 实时观察用 `ga watch`.
+  // 实时观察用 ga-observer Web 面板.
   int log_ms = 10000;
-  // 本地监控 Unix socket; 空 = 不开启. 只读快照供 `ga watch` 连接, 不参与
-  // 数据面. 部署由 run.sh 按 role/profile 传入唯一路径.
+  // 本地监控 Unix socket; 空 = 不开启. 只读 JSON 快照供 ga-observer /
+  // `ga watch --once` 连接, 不参与数据面. 部署由 run.sh 按 role/profile
+  // 传入唯一路径.
   std::string watch_socket;
 
   // 无缝 rekey 的周期 (毫秒). 0 = 关闭.

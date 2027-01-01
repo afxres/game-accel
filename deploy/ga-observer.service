@@ -1,0 +1,23 @@
+[Unit]
+Description=ga observer web service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ga
+Group=ga
+# Read ga-client@*/ga-server logs from journald.
+SupplementaryGroups=systemd-journal
+WorkingDirectory=/opt/ga
+ExecStart=/opt/ga/run-observer.sh
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/ga
+
+[Install]
+WantedBy=multi-user.target

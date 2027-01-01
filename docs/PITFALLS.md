@@ -418,10 +418,8 @@ return idle_no_peer ? 0 : -1;
 **处置**: 删掉固定点数上限, 历史按时间窗追加 (`append_chart_sample`, 用 `sampled_ns` 采样
 时刻, 窗前保留一个锚点, 断档超过窗长清旧点); 所有指标/布局/字符模式共用同一个
 `--chart-window` 时间窗 (10..600 秒, 默认 300), 曲线和刻度统一按时间戳映射到点阵, 终端宽度与
-Braille/ASCII 只决定横向分辨率; 未满窗仍按时间比例右对齐, 满窗铺满. 单测在
-`tests/test_watch_render.cpp` 的 "time window maps full history across wide tiled chart" 与
-"chart window clips history and stats" 覆盖 UTF-8/ASCII 同窗, 宽屏 RTT 左缘点迹, 窗口裁剪与
-统计口径.
+Braille/ASCII 只决定横向分辨率; 未满窗仍按时间比例右对齐, 满窗铺满. (Web 化改造后旧 TUI
+及其渲染单测已移除, 曲线按最新样本时间戳裁剪窗口的原则沿用到 Web 面板与 observer 历史缓存.)
 
 ## 12. 窄/矮终端图表: 同 Braille 格只留高优先级导致顶部 thr 折线消失
 
@@ -436,15 +434,13 @@ Braille/ASCII 只决定横向分辨率; 未满窗仍按时间比例右对齐, �
 
 **处置**: `resolve` 同格内多序列按优先级顺序每个终端格轮换, 每格只保留被选中序列的 bits
 和颜色 (点迹高度相同或不同都轮换, 与 ASCII 一致): 不丢低优先级折线, 也不把不同高度的点迹
-合并成同格双行. 单测在 `tests/test_watch_render.cpp` 的 "short rtt chart keeps thr dots
-in shared cell" 与 "budgets keeps close TCP in shared braille cell" 覆盖同格双线不丢点,
-每格单行且颜色轮换.
+合并成同格双行. (旧 TUI 渲染与其单测已随 Web 化改造移除.)
 
 ## 13. 单样本 jitter 显示 0.00ms: 未知值被三套可用性口径吞掉
 
 **症状**: 链路建立后的第一个 RTT 样本回来, `ga watch` 的 DETAIL `CARRIER` 列, `--once`
 的 `jit`, 以及 `[link]` 日志都显示 `jit 0.00ms`; 实际 jitter 需要两个连续合格样本才建立,
-此前本应显示 `-`. `--ascii` 只换字形, 数值同样错.
+此前本应显示 `-`. (旧 TUI 的 `--ascii` 同样受影响; Web 化后该开关已移除.)
 
 **原因**: `RttThresholdModel::jitter_ms()` 在 `!have_jitter_` 时返回 `0.0` 而不是哨兵,
 `RateProbeStats` 与 `LinkBudgetStats` 的 `rtt_jitter_ms` 默认也是 `0.0`; `make_monitor_slot`

@@ -45,6 +45,8 @@ DEST="${1:-/opt/ga}"
 ROLE="${2:-server}"
 
 [[ -x "$ROOT/build/ga" ]] || die "build/ga 不存在, 先跑 cmake --build build"
+[[ -x "$ROOT/build/ga-observer" ]] ||
+  die "build/ga-observer 不存在, 先跑 cmake --build build"
 [[ "$ROLE" == server || "$ROLE" == client ]] || die "ROLE 必须是 server 或 client"
 if [[ "$ROLE" == client ]]; then
   [[ -n "$PROFILE" ]] ||
@@ -62,10 +64,31 @@ fi
 
 install -d -m755 "$DEST" "$DEST/bin"
 install -m755 "$ROOT/build/ga" "$DEST/bin/ga"
+install -m755 "$ROOT/build/ga-observer" "$DEST/bin/ga-observer"
 install -m644 "$SELF_DIR/lib.sh" "$DEST/lib.sh"
 install -m644 "$SELF_DIR/nftables.conf" "$DEST/nftables.conf"
 install -m755 "$SELF_DIR/run.sh" "$DEST/run.sh"
 install -m755 "$SELF_DIR/teardown.sh" "$DEST/teardown.sh"
+install -m755 "$SELF_DIR/run-observer.sh" "$DEST/run-observer.sh"
+install -m644 "$SELF_DIR/ga-observer.service" "$DEST/ga-observer.service"
+install -d -m755 "$DEST/web"
+if [[ -f "$ROOT/web/index.html" ]]; then
+  install -m644 "$ROOT/web/index.html" "$ROOT/web/app.js" "$ROOT/web/style.css" "$DEST/web/"
+else
+  echo "install: 未找到 web/ 静态前端, 仅安装 observer 后端 (稍后可补拷到 $DEST/web)" >&2
+fi
+
+if [[ -n "$PROFILE" ]]; then
+  OBS_TEMPLATE="$SELF_DIR/ga-observer.conf.example"
+else
+  OBS_TEMPLATE="$SELF_DIR/ga-observer-$ROLE.conf.example"
+fi
+if [[ ! -f "$DEST/observer.conf" ]]; then
+  install -m600 "$OBS_TEMPLATE" "$DEST/observer.conf"
+  echo "install: 已生成 $DEST/observer.conf"
+else
+  echo "install: 保留已有 $DEST/observer.conf"
+fi
 
 if [[ -n "$PROFILE" ]]; then
   P_DIR="$DEST/profiles/$PROFILE"
@@ -123,7 +146,7 @@ if [[ "$NEED_PSK" == 0 ]]; then
     fi
   fi
   if id -u ga >/dev/null 2>&1; then
-    chown ga:ga "$INST_CONF" "$PSK_PATH" 2>/dev/null || true
+    chown ga:ga "$INST_CONF" "$PSK_PATH" "$DEST/observer.conf" 2>/dev/null || true
     if [[ -n "$PROFILE" ]]; then
       chown ga:ga "$P_DIR" 2>/dev/null || true
     fi
@@ -147,6 +170,14 @@ if [[ "$NEED_PSK" == 0 ]]; then
       echo "install: 跳过 systemd 注册 (无权写 /etc/systemd/system), 要装服务时手工执行: "
       echo "install: sudo install -m644 $SELF_DIR/$UNIT /etc/systemd/system/"
     fi
+    if install -m644 "$SELF_DIR/ga-observer.service" /etc/systemd/system/ga-observer.service 2>/dev/null; then
+      systemctl daemon-reload 2>/dev/null || true
+      echo "install: 已注册 ga-observer.service"
+      echo "install: sudo systemctl enable --now ga-observer"
+    else
+      echo "install: 跳过 ga-observer.service 注册, 要装服务时手工执行: "
+      echo "install: sudo install -m644 $SELF_DIR/ga-observer.service /etc/systemd/system/"
+    fi
   fi
 else
   # 没有 psk 时装了也起不来. 注册一个必然 failed 的 unit 只会让 journal 里多一段
@@ -169,3 +200,4 @@ if [[ -n "$PROFILE" ]]; then
 else
   GA_DRY_RUN=1 "$DEST/run.sh"
 fi
+GA_DRY_RUN=1 "$DEST/run-observer.sh"

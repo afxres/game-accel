@@ -1,0 +1,16 @@
+# ga-observer 客户端 Web 服务配置. 每行 KEY=VALUE, 值里不得有空格.
+# 监听 0.0.0.0 方便局域网/宿主浏览器访问; 只读接口, 可按需加 OBSERVER_TOKEN.
+OBSERVER_LISTEN=0.0.0.0:8080
+
+# 服务端 observer 只监听回环, 客户端 observer 经各 profile 的 ga 隧道
+# (TCP=1 + SOCKS5) 访问它; 这个端口两端要一致 (服务端 OBSERVER_LISTEN 的端口).
+OBSERVER_REMOTE_PORT=4043
+
+# 曲线历史缓存时长 (秒), 默认 600, 决定页面打开时最多能回看多久.
+OBSERVER_HISTORY_S=600
+# 每个实例保留的日志行数.
+OBSERVER_LOG_LINES=2000
+# 静态前端目录; 留空由 run-observer.sh 指向安装目录下的 web/.
+# OBSERVER_WEB_ROOT=/opt/ga/web
+# 可选只读 API token; 浏览器用 ?token=<value> 访问. 留空 = 不校验.
+# OBSERVER_TOKEN=

@@ -1,30 +1,40 @@
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
-#include <span>
 #include <string>
-#include <vector>
+#include <string_view>
 
 #include "doctest.h"
 #include "monitor/monitor.h"
 #include "monitor/process_stats.h"
 
-// 快照线格式与结构校验. 长度, magic, 协议版本, worker 数任何一项错都必须拒绝.
+// JSON 快照线格式与严格版本校验.
 
 using ga::monitor::ProcessStats;
 using ga::monitor::Role;
 using ga::monitor::Snapshot;
+using ga::monitor::SnapshotHeader;
+using ga::monitor::SlotSnapshot;
 
-TEST_CASE("monitor: snapshot encode/decode roundtrip and validation") {
+TEST_CASE("monitor: JSON snapshot encode/decode roundtrip and validation") {
   Snapshot s;
   s.header.role = static_cast<std::uint32_t>(Role::kServer);
   s.header.pid = 1234;
   s.header.sample_ms = 2000;
   s.header.start_ns = 10;
   s.header.sampled_ns = 20;
+  s.header.start_wall_ms = 1'700'000'000'000LL;
+  s.header.sampled_wall_ms = 1'700'000'001'000LL;
   s.header.cpu_pct = 12.5;
   s.header.cpu_log_avg_pct = 9.5;
   s.header.rss_bytes = 128'000'000;
   s.header.rss_log_avg_bytes = 120'000'000;
+  s.header.instance = "ga-server";
+  s.header.peer = "203.0.113.10:4042";
+  s.header.socks5_bind = "0.0.0.0";
+  s.header.tcp_enabled = 1;
+  s.header.socks5_port = 1080;
+  s.header.listen_port = 4042;
   std::snprintf(s.header.build, sizeof(s.header.build), "abc123");
   s.slots.resize(2);
   s.slots[0].active = 1;
@@ -90,10 +100,11 @@ TEST_CASE("monitor: snapshot encode/decode roundtrip and validation") {
   s.slots[0].relay_max = 96;
   s.slots[1].active = 0;
 
-  const std::vector<std::uint8_t> wire = ga::monitor::encode_snapshot(s);
+  const std::string wire = ga::monitor::encode_snapshot(s);
   REQUIRE_FALSE(wire.empty());
-  CHECK(ga::monitor::peek_frame_total(wire) ==
-        static_cast<std::int32_t>(wire.size()));
+  CHECK(wire.back() == '\n');
+  CHECK(wire.find('\n') == wire.size() - 1);
+  CHECK(wire.size() <= ga::monitor::kMaxSnapshotJsonBytes);
 
   Snapshot out;
   std::string err;
@@ -108,6 +119,13 @@ TEST_CASE("monitor: snapshot encode/decode roundtrip and validation") {
   CHECK(out.header.rss_bytes == 128'000'000);
   CHECK(out.header.rss_log_avg_bytes == 120'000'000);
   CHECK(std::string(out.header.build) == "abc123");
+  CHECK(out.header.instance == "ga-server");
+  CHECK(out.header.peer == "203.0.113.10:4042");
+  CHECK(out.header.socks5_bind == "0.0.0.0");
+  CHECK(out.header.tcp_enabled == 1);
+  CHECK(out.header.socks5_port == 1080);
+  CHECK(out.header.listen_port == 4042);
+  CHECK(out.header.sampled_wall_ms == 1'700'000'001'000LL);
   REQUIRE(out.slots.size() == 2);
   CHECK(out.slots[0].active == 1);
   CHECK(out.slots[0].link_rate_bps == doctest::Approx(42'000'000.0));
@@ -172,69 +190,54 @@ TEST_CASE("monitor: snapshot encode/decode roundtrip and validation") {
   CHECK(out.slots[0].relay_max == 96);
   CHECK(out.slots[1].active == 0);
 
-  // 长度, magic, 协议版本, worker 数任何一项错都必须拒绝.
-  std::vector<std::uint8_t> bad = wire;
-  bad.pop_back();
+  std::string compact = wire;
+  compact.pop_back();
+  Snapshot out2;
+  CHECK(ga::monitor::decode_snapshot(compact, &out2, &err));
+
+  // Bad inputs must be rejected cleanly.
   err.clear();
-  CHECK_FALSE(ga::monitor::decode_snapshot(bad, &out, &err));
-  CHECK_FALSE(err.empty());
-
-  bad = wire;
-  bad[4] ^= 0xFFu;
-  err.clear();
-  CHECK_FALSE(ga::monitor::decode_snapshot(bad, &out, &err));
-
-  bad = wire;
-  std::uint32_t proto = 999;
-  std::memcpy(bad.data() + 8, &proto, sizeof(proto));
-  err.clear();
-  CHECK_FALSE(ga::monitor::decode_snapshot(bad, &out, &err));
-  CHECK(err.find("protocol") != std::string::npos);
-
-  CHECK(ga::monitor::peek_frame_total(std::span<const std::uint8_t>(
-            wire.data(), 2)) == 0);
-  CHECK(ga::monitor::peek_frame_total(std::span<const std::uint8_t>(
-            wire.data(), 4)) == static_cast<std::int32_t>(wire.size()));
-}
-
-TEST_CASE("monitor: decode validation guards and bad header fields") {
-  Snapshot s;
-  s.header.role = static_cast<std::uint32_t>(Role::kClient);
-  s.slots.resize(1);
-  s.slots[0].active = 1;
-  s.slots[0].rx_mbps = 3.5;
-  const std::vector<std::uint8_t> wire = ga::monitor::encode_snapshot(s);
-  REQUIRE(!wire.empty());
-
-  Snapshot out;
-  std::string err;
-  CHECK_FALSE(ga::monitor::decode_snapshot(wire, nullptr, &err));
+  CHECK_FALSE(ga::monitor::decode_snapshot(compact, nullptr, &err));
   CHECK(err == "decode: null output");
 
   err.clear();
-  CHECK_FALSE(ga::monitor::decode_snapshot(
-      std::span<const std::uint8_t>(wire.data(), 3), &out, &err));
-  CHECK(err.find("short frame") != std::string::npos);
+  CHECK_FALSE(ga::monitor::decode_snapshot("not json", &out, &err));
+  CHECK_FALSE(err.empty());
 
-  auto mutate_header = [&](void (*fn)(ga::monitor::SnapshotHeader*)) {
-    std::vector<std::uint8_t> bad = wire;
-    ga::monitor::SnapshotHeader hdr{};
-    std::memcpy(&hdr, bad.data() + 4, sizeof(hdr));
-    fn(&hdr);
-    std::memcpy(bad.data() + 4, &hdr, sizeof(hdr));
-    std::string e;
-    CHECK_FALSE(ga::monitor::decode_snapshot(bad, &out, &e));
-    return e;
+  auto replace_once = [](std::string in, const std::string& from,
+                         const std::string& to) {
+    const std::size_t p = in.find(from);
+    if (p != std::string::npos) {
+      in.replace(p, from.size(), to);
+    }
+    return in;
   };
-  err = mutate_header([](ga::monitor::SnapshotHeader* h) { h->role = 99; });
-  CHECK(err.find("bad role") != std::string::npos);
-  err = mutate_header([](ga::monitor::SnapshotHeader* h) { h->workers = 0; });
-  CHECK(err.find("bad worker count") != std::string::npos);
-  err = mutate_header(
-      [](ga::monitor::SnapshotHeader* h) { h->workers = ga::monitor::kMaxWorkers + 1; });
-  CHECK(err.find("bad worker count") != std::string::npos);
-  err = mutate_header([](ga::monitor::SnapshotHeader* h) { h->workers = 2; });
-  CHECK(err.find("payload size mismatch") != std::string::npos);
+  err.clear();
+  CHECK_FALSE(ga::monitor::decode_snapshot(
+      replace_once(compact, "\"proto\":17", "\"proto\":999"), &out, &err));
+  CHECK(err.find("protocol") != std::string::npos);
+  err.clear();
+  const std::string magic_key =
+      "\"magic\":" + std::to_string(ga::monitor::kMagic);
+  CHECK_FALSE(ga::monitor::decode_snapshot(
+      replace_once(compact, magic_key, "\"magic\":1"), &out, &err));
+  CHECK(err.find("magic") != std::string::npos);
+  err.clear();
+  CHECK_FALSE(ga::monitor::decode_snapshot(
+      replace_once(compact, "\"role\":\"server\"", "\"role\":\"bogus\""), &out, &err));
+  CHECK(err.find("role") != std::string::npos);
+
+  // Version check: magic / proto / build strict equality.
+  SnapshotHeader h = out.header;
+  CHECK(ga::monitor::check_snapshot_version(h, "abc123", &err));
+  CHECK_FALSE(ga::monitor::check_snapshot_version(h, "other", &err));
+  CHECK(err.find("build mismatch") != std::string::npos);
+  h.proto = ga::monitor::kProtoVersion + 1;
+  CHECK_FALSE(ga::monitor::check_snapshot_version(h, "abc123", &err));
+  CHECK(err.find("proto") != std::string::npos);
+  h = out.header;
+  h.magic = 0;
+  CHECK_FALSE(ga::monitor::check_snapshot_version(h, "abc123", &err));
 
   Snapshot empty;
   empty.slots.clear();
@@ -242,14 +245,6 @@ TEST_CASE("monitor: decode validation guards and bad header fields") {
   Snapshot too_many;
   too_many.slots.resize(ga::monitor::kMaxWorkers + 1);
   CHECK(ga::monitor::encode_snapshot(too_many).empty());
-
-  std::vector<std::uint8_t> tiny(4, 0);
-  std::uint32_t small = 1;
-  std::memcpy(tiny.data(), &small, sizeof(small));
-  CHECK(ga::monitor::peek_frame_total(tiny) == -1);
-  std::uint32_t huge = 0x7fffffffu;
-  std::memcpy(tiny.data(), &huge, sizeof(huge));
-  CHECK(ga::monitor::peek_frame_total(tiny) == -1);
 }
 
 TEST_CASE("monitor: process stats keeps instant and log-window averages") {
@@ -260,17 +255,16 @@ TEST_CASE("monitor: process stats keeps instant and log-window averages") {
   REQUIRE(ps.add_sample(0, 0, 100'000'000));
   CHECK(ps.current_rss_bytes() == 100'000'000);
   CHECK(ps.instant_cpu_pct(0) == doctest::Approx(-1.0));
-  CHECK_FALSE(ps.add_sample(20'000'000, 1, 200'000'000));  // < 50ms ignored
+  CHECK_FALSE(ps.add_sample(20'000'000, 1, 200'000'000));
 
   REQUIRE(ps.add_sample(1'000'000'000, 500'000'000, 200'000'000));
   CHECK(ps.instant_cpu_pct(1'000'000'000) == doctest::Approx(50.0));
   CHECK(ps.log_avg_cpu_pct(1'000'000'000) == doctest::Approx(50.0));
-  CHECK(ps.log_avg_rss_bytes(1'000'000'000) == 150'000'000);
+  CHECK(ps.log_avg_rss_bytes(1'000'000'000) == doctest::Approx(150'000'000));
 
   REQUIRE(ps.add_sample(2'000'000'000, 1'500'000'000, 300'000'000));
   CHECK(ps.instant_cpu_pct(2'000'000'000) == doctest::Approx(100.0));
   CHECK(ps.log_avg_cpu_pct(2'000'000'000) == doctest::Approx(75.0));
-  CHECK(ps.log_avg_rss_bytes(2'000'000'000) == 200'000'000);
+  CHECK(ps.log_avg_rss_bytes(2'000'000'000) == doctest::Approx(200'000'000));
   CHECK(ps.current_rss_bytes() == 300'000'000);
 }
-

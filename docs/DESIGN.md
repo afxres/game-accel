@@ -19,7 +19,7 @@
    `fakeTCP 载体加固`).
 2. **配置文件永不 `source`** (`AGENTS.md` 的"代码纪律"一节): 给 conf 加一行不该等于给代码执行权.
 3. **只在本地提交, 推送要用户明确同意** (`AGENTS.md` 的"提交纪律"一节).
-4. **`ga` 的外部依赖只有 OpenSSL 的 `libcrypto` 和 c-ares (`libcares`)** (3.5+, `AGENTS.md` 的"代码纪律"一节): 不要引 `libssl`, 不要引其它第三方网络/异步库.
+4. **`ga` 的外部依赖只有 OpenSSL 的 `libcrypto`, c-ares (`libcares`) 和 `nlohmann/json`** (header-only, 只做本地监控快照 JSON; `AGENTS.md` 的"代码纪律"一节): 不要引 `libssl`, 不要引其它第三方网络/异步库.
 5. **文档不写易漂移的数字** (`AGENTS.md` 的"文档纪律"一节): 引用代码用符号名, `scripts/check-docs.sh` 会拦.
 
 ## 1. 分层与边界
@@ -142,14 +142,16 @@ src/tools/udp_echo.*         `ga udp-echo` loopback 冒烟
 src/tools/keygen.*           `ga keygen` PSK 生成
 src/tools/cli.*              隧道两端的参数表: 解析、角色过滤 (client/server) 与 `--help` 同源
 src/tools/format.*           速率文本自动单位 (Kbps/Mbps), 累计流量单位 (B..PB), 日志与 watch 共用
-src/monitor/monitor.*        本地监控快照结构, GAW1 线格式与编解码 (同版本)
+src/monitor/monitor.*        本地监控快照结构, JSON (NDJSON) 线格式、编解码与严格版本校验
 src/monitor/hub.*            进程内槽位快照 hub + 只读 Unix socket 推送线程
-src/tools/watch.*            `ga watch` 客户端: 自动发现, 仪表盘 TUI (overview/focus/chart/detail) 与 --once/--recent-average
-src/tools/watch_conn.*       watch 的连接帧读写/重连/头解析 (单测用 socketpair 直接覆盖 framing 错误)
-src/tools/watch_render.*     面板渲染入口 (render_tui / render_once_lines)
-src/tools/watch_render_common.* 面板共用: 行缓冲/边框/数值格式/指标映射
-src/tools/watch_render_internal.h  watch_render_*.cpp 内部共享件
-src/tools/watch_render_overview.cpp / _focus.cpp / _chart.cpp / _detail.cpp  各面板块 (单测直接构造快照覆盖)
+src/tools/watch.*            `ga watch --once/--recent-average` 轻量纯文本快照客户端 (TUI 已移除)
+src/tools/watch_conn.*       watch 的连接行读写与发现 (单测用 socketpair 覆盖 framing 错误)
+src/observer/observer_main.cpp  ga-observer 入口与参数解析
+src/observer/observer.*      ga-observer 主循环: 实例发现、曲线缓存、HTTP/SSE、服务端远端代理
+src/observer/observer_util.* 观察者共用纯函数: HTTP 解析, URL/host 解析, 曲线点与历史窗
+src/observer/logs.*          日志源: journalctl 子进程 / 本地文件 tail + 环形缓冲
+src/observer/remote.*        经本机 SOCKS5 入口访问服务端 observer 的非阻塞 HTTP 状态机
+web/index.html, app.js, style.css  只读 Web 前端 (原生 HTML/CSS/JS, 无 npm)
 src/proxy/socks5.*           SOCKS5 控制状态机 (UDP ASSOCIATE + CONNECT 移交) + 隧道载荷信封
 src/proxy/tcp_protocol.*     TCP 流代理帧编解码与收发窗口/乱序/FIN 纯状态机
 src/proxy/tcp_stream.*       TCP 流表: SOCKS CONNECT / 静态 TCP 映射 / 出口目标桥接, 流上限/空闲回收/令牌桶
@@ -254,7 +256,7 @@ shard_max, interleave, fb_ms, target_ppm, crit_gap_ms), RESP 回显**实际生�
   `parity_gap_ns` 负数归零. 接收侧同时拒绝 `h.k > cfg.k` 或 `h.m > cfg.max_m`
   的片头, 不再只看硬上限而放过超出本会话协商几何的片 (记为 `rx_shards_malformed`).
   发送侧与接收侧每个 BlockSender/BlockReceiver 构造时被夹过配置就累加 `config_clamped`,
-  在 `[FEC]` 日志与 `ga watch` DETAIL 里显示为 `clamp` (非零黄); `shard_max_clamped`
+  在 `[FEC]` 日志与 Web 面板 DETAIL 里显示为 `clamp` (非零黄); `shard_max_clamped`
   保留为其中"片长超线缆上限"的细分计数.
 
 **代价**: 服务端不能单方面给入口流量加保护, 必须等客户端升级; 版本不一致时直接
@@ -662,7 +664,7 @@ accept/connect 后开启内核 `SO_KEEPALIVE` (空闲 60s, 间隔 10s, 3 次探�
 `--idle-ms`/`--business-idle-ms`, 两者解决不同段的静默死亡. 真实连接被内核判定死亡后,
 socket 读错误走既有的 `fd_errors` + RST 回收路径, SOCKS5 控制连接则按 EOF/读错误释放
 `kMaxConns` 名额. 开启结果计入 `keepalive_ok`/`keepalive_fail` 并随 `[tcp]` / `[socks5]`
-日志与 monitor 快照的 `ka` 字段暴露给 `ga watch` (失败非零即说明没有真正生效).
+日志与 monitor 快照的 `ka` 字段暴露给实时面板 (失败非零即说明没有真正生效).
 
 **跟 UDP 共享资源但不互相挤占**: 流帧不经 FEC/块层, 但和 UDP 共用同一条线缆与会话.
 速率估计与发送预算收在 `wire/link_budget.*` 的 `LinkBudget`: 一条路径只有一份探测速率,
@@ -682,7 +684,7 @@ UDP stream 活跃时沿用 0.70R 上限 (再留 20% R 的 critical/队列余量;
 **实际出线字节统一记账**: `SendPacer` 按实际发出的片上/记录帧字节(含外层头, tag 与 FEC 副本)
 记入 `LinkBudget` 的 critical/stream 类, TCP 转发回调按封好的记录帧实际字节记入 TCP 类;
 三类各自维护 200ms 时间常数的 EWMA (`udp_tx`/`crit_tx`/`tcp_wire` 分别展示 stream/critical/TCP
-实际出线, `udp_demand` 展示 stream 提供需求); 快照, `[link]` 日志, `ga watch --once` 与 DETAIL
+实际出线, `udp_demand` 展示 stream 提供需求); 快照, `[link]` 日志, `ga watch --once` 与 Web 面板 DETAIL
 同源.
 **低需求份额借用**: 需求与容量分开记账: stream 侧在入队时记提供的线上字节需求
 (含随后因队列满/暂停被丢弃的帧), 实际出线字节单记 EWMA; 只有 TCP 有需求且 stream
@@ -1157,30 +1159,47 @@ WireGuard 自己承认"mac2 生效前那波 INIT 照样做 ECDH". 原文: <https
 - 这套改动解决的是控制面可读性与可维护性, **不减少 `poll` 调用次数, 也不降低每包系统调用
   开销**; 若目标是后者, 应单独评估 `epoll`/批量收发, 不能归因于协程.
 
-## 8. 本地实时面板 `ga watch`
+## 8. 实时面板: monitor.sock + ga-observer Web
 
 日志面板 (`--log-ms` 默认 10 秒一行, journald) 适合事后翻看, 不适合盯着看: 没有历史曲线, 也没法把一条
-路径上的 worker/流/预算放在同一屏比较. `ga watch` 走本地只读 Unix socket, 不解析日志.
-界面布局, 键位与 `--once` / `--once --recent-average` 文本格式见 `README.md` 的"实时面板"一节; 这里只记数据链路与取舍:
+路径上的 worker/流/预算放在同一屏比较. 旧的内置 TUI 和主程序强耦合 (同一二进制, 原生结构体 +
+build id 校验), 改一点看板就要重启两端隧道. 现在拆成: 主程序只在本地 Unix socket 上提供稳定
+JSON 快照, `ga-observer` 作为独立常驻进程采集指标/日志并提供只读 HTTP Web UI.
+界面布局与 `--once` / `--once --recent-average` 文本格式见 `README.md` 的"实时面板"一节; 这里只记数据链路与取舍:
 
 - **数据源**: 每个进程持有一个 `MonitorHub`, 服务端每个 worker 一个槽位, 客户端单槽;
   在 `min(--stats-ms, --log-ms)` 采样时刻 (默认 2s) 把面板同口径的计数装成 `SlotSnapshot` 发布;
   journald 面板按独立的 `--log-ms` (默认 10s) 打印, 两者共用同一次采样. 主循环只做一次短互斥
   拷贝, 不碰 socket; 展示与日志不会出现两套口径.
-- **推送**: `WatchServer` 独立线程监听 `AF_UNIX`, 每次 epoch 变化把整份快照按长度前缀推送
-  给所有已连接 watcher; 新连接立刻收到当前帧. 消息用 `GAW1` + 协议版本 + build id 校验,
-  只支持同版本二进制 (与仓库"两端同版本"约束一致). 权限 `0660`, 只读无命令面.
+- **JSON 线格式**: `WatchServer` 独立线程监听 `AF_UNIX`, 每次 epoch 变化把整份快照编码成一行
+  JSON (NDJSON, `magic=GAW2` + `proto=17` + build id) 推给所有已连接观察者; 新连接立刻收到
+  当前帧. 快照还带实例元信息 (`instance`, `tcp_enabled`, `socks5_bind/port`, `peer`,
+  `listen_port`) 与墙钟时间戳 (`sampled_wall_ms`), 供 observer 自动发现和跨主机曲线使用.
+  编解码用 header-only 的 `nlohmann/json`, 序列化只在 WatchServer 线程做, 不进数据面主循环.
+  权限 `0660`, 只读无命令面; 版本校验仍是 proto 与 build id 精确匹配, 不做跨版本兼容.
+- **日志源**: monitor.sock 只传实时统计快照; 事件日志和周期文本日志仍走 stdout -> journald.
+  observer 按发现的实例映射 unit 名 (`ga-client@<profile>`, `ga-server`) 拉 `journalctl -o json`
+  子进程, 测试/开发可用 `--log-file <id>=<path>` 直接 tail 文件; 每个实例保留有界日志环.
+- **ga-observer**: 独立 C++ 可执行 + systemd unit, 不链接数据面. 单线程 poll 事件循环:
+  周期扫描 `/run/ga-*/monitor.sock` 自动发现所有本地实例, 维护每个 worker 的曲线环形缓存
+  (默认 600s, 可配置), 对外提供静态前端 + `/api/instances` / `snapshot` / `history` / `logs` /
+  SSE `stream`; 只读 GET, 无命令面. 客户端默认监听 `0.0.0.0:8080`, 服务端内部模式默认
+  `127.0.0.1:4043`; 可选 `--token` 校验只读 API.
+- **前端**: 原生 HTML/CSS/JS (无 npm/框架, 无外链 CDN), 静态文件安装到 `/opt/ga/web`, 直接读盘
+  所以改前端无需重启 observer. 默认等宽字体, 字体族/字号, 亮暗/跟随系统主题, 宽度响应式布局
+  都可配置并存 localStorage; 统一 UTF-8, 不再有 ASCII/Unicode 两套输出. 图表用 Canvas 绘制,
+  日志面板支持回溯/过滤/暂停/跟随.
+- **服务端日志过隧道**: 服务端 observer 只监听回环, 采集本机 `ga-server` 的 monitor.sock 与
+  `ga-server` journald 日志. 客户端 observer 对每个启用了 TCP (`--tcp`, 含 tcp-forward) 且配置了
+  SOCKS5 的 client profile, 仅在浏览器订阅远端实例时才经该 profile 的 ga 隧道发 SOCKS5 CONNECT
+  到服务端 `127.0.0.1:<remote-port>`, 按需拉取元信息/历史/快照/日志; 没有订阅时不保持隧道流,
+  避免破坏 `--business-idle-ms` 的业务空闲断连. 远端响应的 build/proto 同样做严格校验.
 - **失败边界**: 监控是旁路观测, `--watch-socket` 绑定失败时打印 `[monitor] disabled: ...`
-  后继续服务隧道, 不因为看板拖垮数据面; `ga watch --once` 连不上/版本不符明确报错并非 0 退出,
-  交互模式在界面显示 disconnected/build mismatch 并自动重连/尝试 re-exec.
-  部署单元用 `RuntimeDirectory=ga-server` / `ga-client-%i` 建 `/run/ga-*` 目录.
-- **终端与内存**: 终端用纯 `termios` + ANSI 256 色 + UTF-8 制表符/块字符/Braille 点阵 (仅 libc,
-  不引 ncurses), 全屏 alternate screen, 原始按键输入. 历史只存 watch 端内存, 不增加守护进程
-  常驻内存: 每个 worker 按时间窗保留采样 (默认 300s, `--chart-window` 可调 10..600s; 时间戳取
-  `SlotSnapshot.sampled_ns`, 窗前最多留一个前驱样本, 与上一帧间隔超过窗长时清掉旧历史), 最坏
-  `--stats-ms 100` 下 600s 约 6000 点/worker. 所有图/布局/UTF-8 与 ASCII 共用同一时间窗并按
-  时间戳映射到点阵, 终端宽度和字符模式只决定横向分辨率, 不再决定显示秒数; 未满窗按时间比例
-  右对齐, 满窗铺满, 统计也只取窗口内样本.
+  后继续服务隧道; observer 绑定失败或崩溃不影响隧道数据面. `ga watch --once` 连不上/版本不符
+  明确报错并非 0 退出; 版本不符的实例在 observer 中单独显示错误并定期重试.
+- **生命周期**: 主程序与 observer 共享同一 `GA_BUILD_ID`, 接口/二进制升级时一起替换; 只改
+  `/opt/ga/web` 静态资源只刷新浏览器即可. 前端历史缓存放在 observer 内存, 打开页面即可看到
+  浏览器未打开期间 (最多 `--history-s`) 的曲线.
 
 ## 9. 部署脚本与防火墙
 

@@ -439,14 +439,14 @@ const OptDef kOptions[] = {
     {"--fb-ms", "<ms>", "feedback period 10..1000",
      [](const TunnelArgs& a) { return std::to_string(a.fb_ms); }, apply_fb,
      OptScope::kClient},
-    {"--stats-ms", "<ms>", "sampling/watch snapshot period 100..60000",
+    {"--stats-ms", "<ms>", "sampling/monitor snapshot period 100..60000",
      [](const TunnelArgs& a) { return std::to_string(a.stats_ms); },
      apply_stats, OptScope::kBoth},
     {"--log-ms", "<ms>", "periodic log/panel interval 100..60000",
      [](const TunnelArgs& a) { return std::to_string(a.log_ms); }, apply_log,
      OptScope::kBoth},
     {"--watch-socket", "<path>",
-     "local monitor socket for ga watch (default off)",
+     "local monitor socket for ga-observer / ga watch --once (default off)",
      [](const TunnelArgs& a) {
        return a.watch_socket.empty() ? std::string("off") : a.watch_socket;
      },

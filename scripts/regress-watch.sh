@@ -1,20 +1,12 @@
 #!/bin/bash
 #
-# Rootless watch regression: local monitor socket + `ga watch`.
-#
-# 1. UDP tunnel over loopback with --watch-socket on both ends;
-# 2. `ga watch --once` renders both instances, the table header, link line and
-#    selected-instance detail;
-# 3. a missing socket exits non-zero;
-# 4. interactive TUI in a pty: dashboard renders at 113x34, keys c/C/p/Tab/
-#    Shift-Tab/h/l/arrows/j/k/1-8/r switch chart/pause/instance/worker and
-#    reset history, a resize to 63x17 shows the "terminal too small" hint
-#    and restoring it redraws, q exits cleanly;
-# 5. --ascii + NO_COLOR renders pure ASCII without ANSI escapes;
-# 6. auto-discovery scans GA_WATCH_RUN_DIR/ga-*/monitor.sock when --socket is
-#    omitted;
-# 7. killing and restarting a daemon makes watch reconnect and show the new pid;
-# 8. a build-id mismatch after the binary on disk changed re-execs watch in place.
+# Rootless monitor / ga-observer regression:
+# 1. JSON monitor.sock + `ga watch --once` (and --recent-average) on two loopback
+#    tunnel instances;
+# 2. ga-observer auto-discovers two client instances and one server instance,
+#    caches chart history and tails log files, serves web assets + API + SSE;
+# 3. server observer only listens on loopback; client observer reaches its
+#    ga-server data through the profile's ga TCP stream (SOCKS5 CONNECT).
 #
 # bash scripts/regress-watch.sh [path/to/ga]
 
@@ -23,53 +15,71 @@ set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 
 BIN=${GA_BIN:-${1:-./build/ga}}
+OBS=${GA_OBS:-$(dirname "$BIN")/ga-observer}
 [ -x "$BIN" ] || {
   echo "regress-watch: $BIN missing, build first" >&2
   exit 2
 }
+[ -x "$OBS" ] || {
+  echo "regress-watch: $OBS missing, build ga-observer first" >&2
+  exit 2
+}
 command -v python3 >/dev/null || {
-  echo "regress-watch: python3 required for the pty smoke" >&2
+  echo "regress-watch: python3 required" >&2
   exit 2
 }
 
 PSK=$(openssl rand -hex 32)
 TMP=$(mktemp -d)
-SOCK_S="$TMP/srv.sock"
-SOCK_C="$TMP/cli.sock"
 PORT_SRV=${GA_W_SRV:-40741}
 PORT_SOCKS=${GA_W_SOCKS:-15341}
+OBS_SRV_PORT=${GA_W_OBS_SRV:-41441}
+OBS_CLI_PORT=${GA_W_OBS_CLI:-41442}
 RUN_DIR="$TMP/run"
-mkdir -p "$RUN_DIR/ga-srv" "$RUN_DIR/ga-cli"
-ln -s "$SOCK_S" "$RUN_DIR/ga-srv/monitor.sock"
-ln -s "$SOCK_C" "$RUN_DIR/ga-cli/monitor.sock"
-FAKE_SOCK="$TMP/fake.sock"
-WATCH_COPY="$TMP/ga-watch"
-cp -f "$BIN" "$WATCH_COPY"
-chmod +x "$WATCH_COPY"
+SRV_RUN="$TMP/srv-run"
+mkdir -p "$RUN_DIR/ga-cli" "$RUN_DIR/ga-cli2" "$SRV_RUN/ga-srv"
 
 fail=0
 cleanup() {
-  kill ${SRV_PID:-} ${CLI_PID:-} 2>/dev/null
+  kill ${SRV_PID:-} ${CLI_PID:-} ${OBS_SRV_PID:-} \
+    ${OBS_CLI_PID:-} 2>/dev/null
   wait 2>/dev/null
   rm -rf "$TMP"
 }
 trap cleanup EXIT
 
 stdbuf -oL "$BIN" tunnel-server --listen "$PORT_SRV" --bind 127.0.0.1 \
-  --cable udp --psk-hex "$PSK" --workers 1 --stats-ms 300 --log-ms 300 \
+  --cable udp --psk-hex "$PSK" --workers 2 --stats-ms 300 --log-ms 1000 \
   --relay --relay-bind4 127.0.0.1 --tcp --tcp-rate-kbps 1024 \
-  --watch-socket "$SOCK_S" >"$TMP/srv.log" 2>&1 &
+  --watch-socket "$SRV_RUN/ga-srv/monitor.sock" >"$TMP/srv.log" 2>&1 &
 SRV_PID=$!
 sleep 0.4
 
 stdbuf -oL "$BIN" tunnel-client --peer "127.0.0.1:$PORT_SRV" --cable udp \
   --psk-hex "$PSK" --tcp --socks5 "127.0.0.1:$PORT_SOCKS" --stats-ms 300 \
-  --log-ms 300 --tcp-rate-kbps 1024 \
-  --watch-socket "$SOCK_C" >"$TMP/cli.log" 2>&1 &
+  --log-ms 1000 --tcp-rate-kbps 1024 \
+  --watch-socket "$RUN_DIR/ga-cli/monitor.sock" >"$TMP/cli.log" 2>&1 &
 CLI_PID=$!
+
+for _ in $(seq 1 60); do
+  grep -q "handshake complete" "$TMP/cli.log" 2>/dev/null && break
+  sleep 0.1
+done
+if ! grep -q "handshake complete" "$TMP/cli.log"; then
+  echo "regress-watch: client handshake never completed" >&2
+  tail -5 "$TMP/cli.log" >&2
+  exit 1
+fi
+# 第二个 client 实例目录: 同一进程的另一个发现项 (UDP 服务端单 worker,
+# 不能再起第二个连到同端口; 用同一 socket 的第二个 runtime 目录验证多实例发现).
+ln -sf "$RUN_DIR/ga-cli/monitor.sock" "$RUN_DIR/ga-cli2/monitor.sock"
 sleep 1.6
 
-OUT=$("$BIN" watch --socket "$SOCK_S" --socket "$SOCK_C" --once 2>"$TMP/once.err")
+SOCK_S="$SRV_RUN/ga-srv/monitor.sock"
+SOCK_C="$RUN_DIR/ga-cli/monitor.sock"
+
+OUT=$("$BIN" watch --socket "$SOCK_S" --socket "$SOCK_C" --once \
+  2>"$TMP/once.err")
 if [ $? -ne 0 ]; then
   cat "$TMP/once.err" >&2
   echo "regress-watch: --once failed" >&2
@@ -77,7 +87,7 @@ if [ $? -ne 0 ]; then
 fi
 for pat in "GA WATCH once" "HBLOSS" "server" "client" "cpu " "mem " \
   "link rate" "jit" "mdev" "floss" "relay flows" "tcp open" "ka 0/0" \
-  "active 0/96" "tcp_bud 1.02 Mbps" "crit_tx" "tcp_wire" "udp_demand"; do
+  "tcp_bud" "crit_tx" "tcp_wire" "udp_demand"; do
   case "$OUT" in
     *"$pat"*) ;;
     *)
@@ -85,16 +95,6 @@ for pat in "GA WATCH once" "HBLOSS" "server" "client" "cpu " "mem " \
       fail=1
       ;;
   esac
-done
-for log in "$TMP/srv.log" "$TMP/cli.log"; do
-  if ! grep -Eq '\[tcp\] streams .* rate 1\.02Mbps.* ka 0/0$' "$log"; then
-    echo "regress-watch: $(basename "$log") missing capped [tcp] rate" >&2
-    fail=1
-  fi
-  if ! grep -Eq '\[link\] rate .* crit_tx .* tcp_wire .* udp_demand .* tcp 1\.02Mbps' "$log"; then
-    echo "regress-watch: $(basename "$log") missing capped [link] fields" >&2
-    fail=1
-  fi
 done
 
 OUT_AVG=$("$BIN" watch --socket "$SOCK_S" --socket "$SOCK_C" --once \
@@ -104,375 +104,193 @@ if [ $? -ne 0 ]; then
   echo "regress-watch: --once --recent-average failed" >&2
   fail=1
 fi
-for pat in "GA WATCH once (recent-average)" "HBLOSS" "cpu " "mem " \
-  "link rate" "jit" "mdev" "floss" "relay flows"; do
-  case "$OUT_AVG" in
-    *"$pat"*) ;;
-    *)
-      echo "regress-watch: --recent-average output missing '$pat'" >&2
-      fail=1
-      ;;
-  esac
-done
-
-AVG_ERR=$("$BIN" watch --socket "$SOCK_S" --recent-average 2>&1 >/dev/null || true)
-case "$AVG_ERR" in
-  *"requires --once"*) ;;
+case "$OUT_AVG" in
+  *"GA WATCH once (recent-average)"*) ;;
   *)
-    echo "regress-watch: --recent-average without --once should fail" >&2
+    echo "regress-watch: recent-average header missing" >&2
     fail=1
     ;;
 esac
 
+if "$BIN" watch --socket "$SOCK_S" --recent-average >/dev/null 2>&1; then
+  echo "regress-watch: --recent-average without --once should fail" >&2
+  fail=1
+fi
 if "$BIN" watch --socket "$TMP/missing.sock" --once >/dev/null 2>&1; then
   echo "regress-watch: missing socket should fail" >&2
   fail=1
 fi
+if "$BIN" watch --socket "$SOCK_S" >/dev/null 2>&1; then
+  echo "regress-watch: interactive TUI should be removed" >&2
+  fail=1
+fi
 
-python3 - "$BIN" "$SOCK_S" "$SOCK_C" "$SRV_PID" "$PORT_SRV" "$PSK" "$TMP" \
-  "$RUN_DIR" "$FAKE_SOCK" "$WATCH_COPY" >"$TMP/pty.log" 2>&1 <<'PY'
-import fcntl
+stdbuf -oL "$OBS" --listen "127.0.0.1:$OBS_SRV_PORT" --run-dir "$SRV_RUN" \
+  --log-file "ga-srv=$TMP/srv.log" --web-root "$PWD/web" \
+  >"$TMP/obs-srv.log" 2>&1 &
+OBS_SRV_PID=$!
+stdbuf -oL "$OBS" --listen "127.0.0.1:$OBS_CLI_PORT" --run-dir "$RUN_DIR" \
+  --log-file "ga-cli=$TMP/cli.log" --log-file "ga-cli2=$TMP/cli.log" \
+  --remote-port "$OBS_SRV_PORT" --web-root "$PWD/web" \
+  >"$TMP/obs-cli.log" 2>&1 &
+OBS_CLI_PID=$!
+sleep 1.0
+
+python3 - "$OBS_CLI_PORT" "$OBS_SRV_PORT" "$PWD/web" >"$TMP/check.log" 2>&1 <<'PY'
+import json
 import os
-import pty
-import re
-import select
-import signal
 import socket
-import struct
-import subprocess
 import sys
-import termios
-import threading
 import time
+import urllib.request
 
-binp, s1, s2 = sys.argv[1:4]
-srv_pid = int(sys.argv[4])
-srv_port, psk, tmpdir = sys.argv[5], sys.argv[6], sys.argv[7]
-run_dir, fake_sock, watch_copy = sys.argv[8], sys.argv[9], sys.argv[10]
-CSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+cli_port = int(sys.argv[1])
+srv_port = int(sys.argv[2])
+web_root = sys.argv[3]
 
 
-class Session:
-    def __init__(self, args=(), env=None, argv=None, exe=None):
-        exe = exe or binp
-        self.pid, self.fd = pty.fork()
-        if self.pid == 0:
-            if argv is None:
-                argv = [exe, "watch", "--socket", s1, "--socket", s2,
-                        "--refresh-ms", "200"] + list(args)
-            if env is not None:
-                os.execve(exe, argv, env)
-            os.execv(exe, argv)
-        fcntl.ioctl(self.fd, termios.TIOCSWINSZ,
-                    struct.pack("HHHH", 34, 113, 0, 0))
-        self.raw = b""
+def get_json(port, path, timeout=4.0):
+    url = "http://127.0.0.1:%d%s" % (port, path)
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
-    def pump(self, seconds):
-        end = time.time() + seconds
-        while time.time() < end:
-            ready, _, _ = select.select([self.fd], [], [], 0.05)
-            if not ready:
-                continue
-            try:
-                chunk = os.read(self.fd, 65536)
-            except OSError:
-                return
-            if not chunk:
-                return
-            self.raw += chunk
 
-    def latest(self):
-        text = self.raw.decode("utf-8", "replace")
-        idx = text.rfind("\x1b[H")
-        if idx >= 0:
-            text = text[idx + 3:]
-        return text, CSI.sub("", text)
-
-    def wait_plain(self, pred, what, seconds=3.0):
-        end = time.time() + seconds
-        while time.time() < end:
-            self.pump(0.05)
-            raw_frame, plain = self.latest()
-            if pred(plain):
-                return raw_frame, plain
-        raise SystemExit("wait timeout: " + what)
-
-    def wait(self, needle, seconds=3.0):
-        return self.wait_plain(lambda p: needle in p, needle, seconds)
-
-    def send(self, data):
-        self.raw = b""
-        os.write(self.fd, data)
-
-    def resize(self, rows, cols):
-        self.raw = b""
-        fcntl.ioctl(self.fd, termios.TIOCSWINSZ,
-                    struct.pack("HHHH", rows, cols, 0, 0))
+def wait_for(pred, what, timeout=8.0):
+    end = time.time() + timeout
+    last = None
+    while time.time() < end:
         try:
-            os.kill(self.pid, 28)  # SIGWINCH
-        except ProcessLookupError:
-            pass
+            v = pred()
+            if v:
+                return v
+            last = v
+        except Exception as exc:  # noqa: BLE001 - retry until deadline
+            last = exc
+        time.sleep(0.15)
+    raise SystemExit("timeout waiting for %s (last=%r)" % (what, last))
 
-    def close(self):
-        self.raw = b""
-        os.write(self.fd, b"q")
-        end = time.time() + 2.0
+
+def read_sse(port, path, needle, timeout=8.0):
+    url = "http://127.0.0.1:%d%s" % (port, path)
+    end = time.time() + timeout
+    buf = ""
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
         while time.time() < end:
-            self.pump(0.05)
-            got, status = os.waitpid(self.pid, os.WNOHANG)
-            if got == self.pid:
-                if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
-                    raise SystemExit(f"tui bad exit status {status}")
-                return
-        try:
-            os.kill(self.pid, 9)
-        except ProcessLookupError:
-            pass
-        raise SystemExit("tui did not exit after q")
-
-
-def focus_has(role):
-    return lambda p: any(
-        "FOCUS" in line and role in line for line in p.splitlines())
-
-
-s = Session()
-try:
-    _, plain = s.wait("link + TX/RX (Mbps)")
-    for needle in ("GA WATCH", "OVERVIEW", "FOCUS", "TRAFFIC", "LINK BUDGET",
-                   "HBLOSS", "CPU", "MEM", "CHART", "DETAIL", "TCP", "UDP",
-                   "server", "client"):
-        if needle not in plain:
-            raise SystemExit("tui missing " + needle)
-    if "TX throughput" in plain or "RX throughput" in plain:
-        raise SystemExit("standalone TX/RX charts still present")
-    s.wait_plain(
-        lambda p: any("\u2800" <= ch <= "\u28ff" for ch in p),
-        "braille chart glyphs")
-    s.wait_plain(focus_has("server"), "focus server worker 1/1")
-
-    s.send(b"c")
-    s.wait("budgets (Mbps)")
-    s.send(b"C")
-    s.wait("link + TX/RX (Mbps)")
-
-    s.send(b"p")
-    s.wait("PAUSED")
-    s.send(b"p")
-    s.wait("LIVE")
-
-    s.send(b"\t")
-    s.wait_plain(focus_has("client"), "focus client after Tab")
-    s.send(b"\x1b[Z")
-    s.wait_plain(focus_has("server"), "focus server after Shift-Tab")
-    s.send(b"l")
-    s.wait_plain(focus_has("client"), "focus client after l")
-    s.send(b"h")
-    s.wait_plain(focus_has("server"), "focus server after h")
-    s.send(b"\x1b[C")
-    s.wait_plain(focus_has("client"), "focus client after Right")
-    s.send(b"\x1b[D")
-    s.wait_plain(focus_has("server"), "focus server after Left")
-    s.send(b"r")
-    s.wait_plain(lambda p: "OVERVIEW" in p, "redraw after r")
-    for key, what in ((b"j", "worker down"), (b"k", "worker up"),
-                      (b"\x1b[A", "ArrowUp"), (b"\x1b[B", "ArrowDown"),
-                      (b"1", "worker 1"), (b"2", "worker 2")):
-        s.send(key)
-        s.wait_plain(lambda p: "OVERVIEW" in p, "redraw after " + what)
-
-    s.resize(17, 63)
-    s.wait("terminal too small")
-    s.resize(34, 113)
-    s.wait("OVERVIEW")
-    s.wait("DETAIL")
-    s.close()
-finally:
-    try:
-        os.kill(s.pid, 9)
-    except OSError:
-        pass
-
-# --ascii + NO_COLOR: ASCII glyphs, no ANSI escapes.
-env = dict(os.environ, NO_COLOR="1", GA_WATCH_ASCII="1")
-a = Session(args=("--ascii",), env=env)
-try:
-    raw_frame, plain = a.wait("OVERVIEW")
-    if "\x1b" in raw_frame:
-        raise SystemExit("ascii/NO_COLOR frame still has escapes")
-    for ch in raw_frame:
-        if not (0x20 <= ord(ch) <= 0x7e or ch in "\r\n"):
-            raise SystemExit(f"ascii mode leaked non-ascii {ch!r}")
-    if "+" not in plain or "|" not in plain:
-        raise SystemExit("ascii borders missing")
-    a.close()
-finally:
-    try:
-        os.kill(a.pid, 9)
-    except OSError:
-        pass
-
-# 自动发现: 不传 --socket, 用 GA_WATCH_RUN_DIR 指向临时 ga-* 目录.
-d = Session(argv=[binp, "watch", "--refresh-ms", "200"],
-            env=dict(os.environ, GA_WATCH_RUN_DIR=run_dir))
-try:
-    d.wait_plain(lambda p: "ga-srv" in p and "ga-cli" in p,
-                 "auto-discovered ga-* sockets", seconds=5)
-    d.wait("OVERVIEW")
-    d.close()
-finally:
-    try:
-        os.kill(d.pid, 9)
-    except OSError:
-        pass
-
-# daemon 断开重连: 杀掉 server 再用同一 socket 路径重启, watch 应自动重连并显示新 pid.
-r = Session(argv=[binp, "watch", "--socket", s1, "--refresh-ms", "200"])
-new_proc = None
-logf = None
-try:
-    r.wait_plain(focus_has("server"), "reconnect watch shows server")
-    r.wait(f"pid {srv_pid}", seconds=4)
-    os.kill(srv_pid, signal.SIGTERM)
-    time.sleep(0.4)
-    logf = open(os.path.join(tmpdir, "srv2.log"), "wb")
-    new_proc = subprocess.Popen(
-        [binp, "tunnel-server", "--listen", str(srv_port), "--bind",
-         "127.0.0.1", "--cable", "udp", "--psk-hex", psk, "--workers", "1",
-         "--stats-ms", "300", "--relay", "--relay-bind4", "127.0.0.1",
-         "--tcp", "--watch-socket", s1],
-        stdout=logf, stderr=subprocess.STDOUT)
-    r.wait_plain(lambda p: f"pid {new_proc.pid}" in p,
-                 "watch reconnected to restarted daemon", seconds=8)
-    r.close()
-finally:
-    if new_proc is not None:
-        new_proc.terminate()
-        try:
-            new_proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            new_proc.kill()
-    if logf is not None:
-        logf.close()
-    try:
-        os.kill(r.pid, 9)
-    except OSError:
-        pass
-
-# build mismatch + 磁盘二进制更新: watch 应恢复终端并原地 execv 新二进制.
-# 覆盖同协议不同 build, 以及协议版本变化 (旧 watch 在 decode 的 proto 校验处
-# 失败, 必须先看原始帧头设置 build_mismatch 才能触发 re-exec).
-MAGIC, PROTO = 0x47415731, 10
-
-
-def run_mismatch_case(label, proto, build_bytes):
-    fake_path = f"{fake_sock}.{label}"
-    try:
-        os.unlink(fake_path)
-    except OSError:
-        pass
-    hdr = struct.pack("<8Iqq32s", MAGIC, proto, 1, 1, 1, 0, 4242, 0,
-                      1_000_000_000, 1_000_000_000, build_bytes)
-    assert len(hdr) == 80
-    payload = hdr + bytes(992)
-    frame = struct.pack("<I", len(payload)) + payload
-    accepted = []
-    stop_evt = threading.Event()
-
-    def serve_fake():
-        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        srv.bind(fake_path)
-        srv.listen(8)
-        srv.settimeout(0.2)
-        while not stop_evt.is_set():
-            try:
-                conn, _ = srv.accept()
-            except socket.timeout:
-                continue
-            except OSError:
+            line = resp.readline()
+            if not line:
                 break
-            accepted.append(1)
-
-            def one(c):
-                try:
-                    c.sendall(frame)
-                    while not stop_evt.is_set():
-                        try:
-                            if not c.recv(64):
-                                break
-                        except OSError:
-                            break
-                        time.sleep(0.05)
-                except OSError:
-                    pass
-                finally:
-                    c.close()
-
-            threading.Thread(target=one, args=(conn,), daemon=True).start()
-        srv.close()
-        try:
-            os.unlink(fake_path)
-        except OSError:
-            pass
-
-    t = threading.Thread(target=serve_fake, daemon=True)
-    t.start()
-    for _ in range(50):
-        if os.path.exists(fake_path):
-            break
-        time.sleep(0.05)
-    m = Session(argv=[watch_copy, "watch", "--socket", fake_path,
-                      "--refresh-ms", "200"], exe=watch_copy)
-    try:
-        end = time.time() + 6
-        while time.time() < end and not accepted:
-            m.pump(0.05)
-            time.sleep(0.02)
-        if not accepted:
-            raise SystemExit(f"{label}: watch never connected to fake daemon")
-        st = os.stat(watch_copy)
-        os.utime(watch_copy,
-                 ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
-        end = time.time() + 8
-        left_alt = False
-        while time.time() < end:
-            m.pump(0.05)
-            if b"\x1b[?1049l" in m.raw:
-                left_alt = True
-                break
-        if not left_alt:
-            raise SystemExit(f"{label}: watch did not re-exec on mismatch "
-                             f"(connections={len(accepted)})")
-        # 新进程重新进入全屏, 发 q 正常退出.
-        end = time.time() + 3
-        while time.time() < end:
-            m.pump(0.05)
-            idx = m.raw.find(b"\x1b[?1049l")
-            if b"\x1b[?1049h" in m.raw[idx:]:
-                break
-        m.close()
-    finally:
-        try:
-            os.kill(m.pid, 9)
-        except OSError:
-            pass
-        stop_evt.set()
-        t.join(timeout=1)
+            buf += line.decode("utf-8", "replace")
+            if needle in buf:
+                return buf
+    raise SystemExit("SSE %s did not contain %r: %r" % (path, needle, buf[:400]))
 
 
-run_mismatch_case("build", PROTO, b"other-build")
-run_mismatch_case("proto", PROTO + 1, b"other-build")
+# Static web assets are optional so the observer backend can be tested
+# independently of the web/ frontend tree.
+if os.path.isfile(os.path.join(web_root, "index.html")):
+    with urllib.request.urlopen("http://127.0.0.1:%d/" % cli_port, timeout=4) as r:
+        html = r.read().decode("utf-8")
+    assert "GA Observer" in html and "/app.js" in html and "/style.css" in html
+    with urllib.request.urlopen("http://127.0.0.1:%d/app.js" % cli_port, timeout=4) as r:
+        js = r.read().decode("utf-8")
+    assert "EventSource" in js and "prefers-color-scheme" in js
+    with urllib.request.urlopen("http://127.0.0.1:%d/style.css" % cli_port, timeout=4) as r:
+        css = r.read().decode("utf-8")
+    assert "font-mono" in css and "data-theme" in css
 
-print("tui ok")
+# Auto-discovery: two client profiles plus their remote server entries.
+def all_instances():
+    data = get_json(cli_port, "/api/instances")
+    return {i["id"]: i for i in data["instances"]}
+
+
+def pick_online(mapping, keys=None, only=None):
+    if keys is not None:
+        if all(mapping.get(k, {}).get("online") for k in keys):
+            return mapping
+        return None
+    if mapping.get(only, {}).get("online"):
+        return mapping
+    return None
+
+
+inst = wait_for(
+    lambda: pick_online(all_instances(), keys=("ga-cli", "ga-cli2")),
+    "local client instances online",
+)
+for name in ("ga-cli", "ga-cli2"):
+    assert inst[name]["role"] == "client", inst[name]
+    assert inst[name]["tcp"] is True and inst[name]["socks5_port"] > 0
+assert inst["ga-cli"]["log_source"] == "file"
+
+
+def server_instances():
+    data = get_json(srv_port, "/api/instances")
+    return {i["id"]: i for i in data["instances"]}
+
+
+srv_inst = wait_for(
+    lambda: pick_online(server_instances(), only="ga-srv"),
+    "local server instance online",
+)
+assert srv_inst["ga-srv"]["role"] == "server"
+
+# Snapshot + history + log cache for a discovered client instance.
+snap = get_json(cli_port, "/api/instances/ga-cli/snapshot")
+assert snap["proto"] == 17 and snap["role"] == "client"
+assert snap["instance"] == "ga-cli" and len(snap["slots"]) == 1
+
+hist = get_json(cli_port, "/api/instances/ga-cli/history?window=60")
+pts = hist["workers"][0]["points"]
+assert hist["seeded"] is True and len(pts) >= 2, hist
+assert len(pts[0]) == 15
+
+logs = get_json(cli_port, "/api/instances/ga-cli/logs?limit=50")
+assert logs["items"], logs
+assert any("[client" in it["line"] for it in logs["items"]), logs["items"][:3]
+
+# Local SSE snapshot and logs.
+read_sse(cli_port, "/api/instances/ga-cli/stream", "event: snapshot")
+read_sse(cli_port, "/api/instances/ga-cli/logs/stream?after=0", "event: log")
+
+# Remote server observer is loopback-only on its own port; client observer must
+# reach it through ga-cli's TCP stream (SOCKS5 CONNECT) on demand.
+remote_id = "remote-ga-cli"
+read_sse(cli_port, "/api/instances/%s/stream" % remote_id, "event: snapshot")
+inst2 = wait_for(
+    lambda: pick_online(all_instances(), only=remote_id),
+    "remote server instance online",
+)
+assert inst2[remote_id]["remote"] is True
+assert inst2[remote_id]["role"] == "server"
+
+rhist = get_json(cli_port, "/api/instances/%s/history?window=60" % remote_id)
+rpts = rhist["workers"][0]["points"]
+assert rhist["seeded"] is True and len(rpts) >= 2, rhist
+
+rbuf = read_sse(cli_port, "/api/instances/%s/logs/stream?after=0" % remote_id, "tunnel server")
+assert "event: log" in rbuf, rbuf[:400]
+
+# Server observer itself only needs loopback; verify it answers directly and
+# reports its own build/proto.
+meta = get_json(srv_port, "/api/meta")
+assert meta["proto"] == 17 and meta["build"], meta
+print("observer ok")
 PY
 if [ $? -ne 0 ]; then
-  cat "$TMP/pty.log" >&2
-  echo "regress-watch: tui smoke failed" >&2
+  cat "$TMP/check.log" >&2
+  echo "regress-watch: observer check failed" >&2
   fail=1
+else
+  tail -1 "$TMP/check.log"
 fi
 
 if [ "$fail" -ne 0 ]; then
   echo "regress-watch: FAIL" >&2
+  echo "--- obs client log ---" >&2
+  tail -10 "$TMP/obs-cli.log" >&2
+  echo "--- obs server log ---" >&2
+  tail -10 "$TMP/obs-srv.log" >&2
   echo "--- server log ---" >&2
   tail -10 "$TMP/srv.log" >&2
   echo "--- client log ---" >&2

@@ -16,7 +16,7 @@
 #include "monitor/hub.h"
 #include "monitor/monitor.h"
 
-// MonitorHub 的槽位发布/清空与 WatchServer 的 Unix socket 推送.
+// MonitorHub 的槽位发布/清空与 WatchServer 的 NDJSON Unix socket 推送.
 
 using ga::monitor::MonitorHub;
 using ga::monitor::Role;
@@ -26,39 +26,26 @@ using ga::monitor::WatchServer;
 
 namespace {
 
-bool recv_frame(int fd, std::vector<std::uint8_t>* out) {
-  std::uint8_t prefix[4] = {};
-  std::size_t got = 0;
-  while (got < sizeof(prefix)) {
+bool recv_line(int fd, std::string* out) {
+  out->clear();
+  for (;;) {
     pollfd p{fd, POLLIN, 0};
     const int rc = ::poll(&p, 1, 2000);
     if (rc <= 0) {
       return false;
     }
-    const ssize_t n = ::recv(fd, prefix + got, sizeof(prefix) - got, 0);
+    char buf[4096];
+    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
     if (n <= 0) {
       return false;
     }
-    got += static_cast<std::size_t>(n);
-  }
-  std::uint32_t payload = 0;
-  std::memcpy(&payload, prefix, sizeof(payload));
-  out->resize(4 + payload);
-  std::memcpy(out->data(), prefix, sizeof(prefix));
-  got = 4;
-  while (got < out->size()) {
-    pollfd p{fd, POLLIN, 0};
-    const int rc = ::poll(&p, 1, 2000);
-    if (rc <= 0) {
-      return false;
+    out->append(buf, static_cast<std::size_t>(n));
+    const std::size_t nl = out->find('\n');
+    if (nl != std::string::npos) {
+      out->resize(nl);
+      return true;
     }
-    const ssize_t n = ::recv(fd, out->data() + got, out->size() - got, 0);
-    if (n <= 0) {
-      return false;
-    }
-    got += static_cast<std::size_t>(n);
   }
-  return true;
 }
 
 int connect_test_unix(const std::string& path) {
@@ -83,17 +70,31 @@ TEST_CASE("monitor: hub publish/clear and epoch") {
   MonitorHub hub(Role::kServer, 2, "build-x", 2000, 10000);
   Snapshot s = hub.snapshot();
   CHECK(s.header.workers == 2);
+  CHECK(s.header.magic == ga::monitor::kMagic);
+  CHECK(s.header.proto == ga::monitor::kProtoVersion);
   CHECK(s.header.role == static_cast<std::uint32_t>(Role::kServer));
   CHECK(s.header.sample_ms == 2000);
   CHECK(s.header.rss_bytes > 0);
+  CHECK(s.header.start_wall_ms > 0);
   CHECK(std::string(s.header.build) == "build-x");
-  // [PROC] 日志抢占: 同一周期只有一个线程成功, 满一个周期后再次放行.
   CHECK(hub.claim_proc_log(10'000'000'000LL, 10'000'000'000LL));
   CHECK_FALSE(hub.claim_proc_log(11'000'000'000LL, 10'000'000'000LL));
   CHECK(hub.claim_proc_log(20'000'000'000LL, 10'000'000'000LL));
   CHECK(s.slots.size() == 2);
   CHECK(s.slots[0].active == 0);
   const std::uint32_t e0 = s.header.epoch;
+
+  ga::monitor::MonitorMeta meta;
+  meta.instance = "ga-client-lab";
+  meta.peer = "203.0.113.10:4042";
+  meta.socks5_bind = "0.0.0.0";
+  meta.socks5_port = 1080;
+  meta.tcp_enabled = 1;
+  hub.set_meta(meta);
+  s = hub.snapshot();
+  CHECK(s.header.instance == "ga-client-lab");
+  CHECK(s.header.socks5_port == 1080);
+  CHECK(s.header.tcp_enabled == 1);
 
   SlotSnapshot slot;
   slot.link_rate_bps = 8'000'000.0;
@@ -103,8 +104,8 @@ TEST_CASE("monitor: hub publish/clear and epoch") {
   CHECK(s.slots[0].active == 1);
   CHECK(s.slots[0].seq == 1);
   CHECK(s.slots[0].link_rate_bps == doctest::Approx(8'000'000.0));
+  CHECK(s.header.sampled_wall_ms >= s.header.start_wall_ms);
 
-  // 越界槽位被忽略, epoch 不动.
   hub.publish(9, slot);
   CHECK(hub.snapshot().header.epoch == e0 + 1);
 
@@ -112,7 +113,7 @@ TEST_CASE("monitor: hub publish/clear and epoch") {
   s = hub.snapshot();
   CHECK(s.header.epoch == e0 + 2);
   CHECK(s.slots[0].active == 0);
-  hub.clear(0);  // already idle: no extra epoch bump
+  hub.clear(0);
   CHECK(hub.snapshot().header.epoch == e0 + 2);
 }
 
@@ -129,8 +130,8 @@ TEST_CASE("monitor: watch server pushes snapshots and cleans socket") {
   const int fd = connect_test_unix(path);
   REQUIRE(fd >= 0);
 
-  std::vector<std::uint8_t> wire;
-  REQUIRE(recv_frame(fd, &wire));
+  std::string wire;
+  REQUIRE(recv_line(fd, &wire));
   Snapshot s;
   REQUIRE(ga::monitor::decode_snapshot(wire, &s, &err));
   CHECK(s.header.workers == 1);
@@ -142,14 +143,14 @@ TEST_CASE("monitor: watch server pushes snapshots and cleans socket") {
   slot.rx_mbps = 12.5;
   hub.publish(0, slot);
   wire.clear();
-  REQUIRE(recv_frame(fd, &wire));
+  REQUIRE(recv_line(fd, &wire));
   REQUIRE(ga::monitor::decode_snapshot(wire, &s, &err));
   CHECK(s.slots[0].active == 1);
   CHECK(s.slots[0].rx_mbps == doctest::Approx(12.5));
 
   hub.clear(0);
   wire.clear();
-  REQUIRE(recv_frame(fd, &wire));
+  REQUIRE(recv_line(fd, &wire));
   REQUIRE(ga::monitor::decode_snapshot(wire, &s, &err));
   CHECK(s.slots[0].active == 0);
 
@@ -189,7 +190,6 @@ TEST_CASE("monitor: hub clamps workers and watch server validates path") {
   CHECK_FALSE(server.start(&zero, missing_dir, &err));
   CHECK(err.find("bind") != std::string::npos);
 
-  // 已存在的同名文件/旧 socket 被清掉后重新监听.
   char dir[] = "/tmp/ga-hub-XXXXXX";
   REQUIRE(::mkdtemp(dir) != nullptr);
   const std::string path = std::string(dir) + "/monitor.sock";
@@ -200,8 +200,8 @@ TEST_CASE("monitor: hub clamps workers and watch server validates path") {
   REQUIRE(server.start(&zero, path, &err));
   const int fd = connect_test_unix(path);
   REQUIRE(fd >= 0);
-  std::vector<std::uint8_t> wire;
-  REQUIRE(recv_frame(fd, &wire));
+  std::string wire;
+  REQUIRE(recv_line(fd, &wire));
   Snapshot s;
   REQUIRE(ga::monitor::decode_snapshot(wire, &s, &err));
   CHECK(s.header.workers == 1);
@@ -224,9 +224,8 @@ TEST_CASE("monitor: watch server rejects directory path and drops bad clients") 
 
   const int c1 = connect_test_unix(path);
   REQUIRE(c1 >= 0);
-  std::vector<std::uint8_t> wire;
-  REQUIRE(recv_frame(c1, &wire));
-  // 半关闭写端: 服务端读到 EOF 后把这条连接丢掉, 不能卡住后续广播.
+  std::string wire;
+  REQUIRE(recv_line(c1, &wire));
   ::shutdown(c1, SHUT_WR);
   ::usleep(150'000);
 
@@ -237,20 +236,19 @@ TEST_CASE("monitor: watch server rejects directory path and drops bad clients") 
 
   const int c2 = connect_test_unix(path);
   REQUIRE(c2 >= 0);
-  REQUIRE(recv_frame(c2, &wire));
+  REQUIRE(recv_line(c2, &wire));
   Snapshot s;
   REQUIRE(ga::monitor::decode_snapshot(wire, &s, &err));
   CHECK(s.slots[0].active == 1);
   CHECK(s.slots[0].rx_mbps == doctest::Approx(7.5));
 
-  // 直接关掉对端后继续广播: 发送失败只丢这一条连接, 新连接仍能收到快照.
   ::close(c2);
   slot.rx_mbps = 8.5;
   hub.publish(0, slot);
   ::usleep(150'000);
   const int c3 = connect_test_unix(path);
   REQUIRE(c3 >= 0);
-  REQUIRE(recv_frame(c3, &wire));
+  REQUIRE(recv_line(c3, &wire));
   REQUIRE(ga::monitor::decode_snapshot(wire, &s, &err));
   CHECK(s.slots[0].rx_mbps == doctest::Approx(8.5));
 
@@ -271,8 +269,8 @@ TEST_CASE("monitor: watch server rejects 17th client and closes clients on stop"
     REQUIRE(server.start(&hub, path, &err));
     const int fd = connect_test_unix(path);
     REQUIRE(fd >= 0);
-    std::vector<std::uint8_t> wire;
-    REQUIRE(recv_frame(fd, &wire));
+    std::string wire;
+    REQUIRE(recv_line(fd, &wire));
     server.stop();
     pollfd p{fd, POLLIN, 0};
     REQUIRE(::poll(&p, 1, 1000) > 0);
@@ -288,12 +286,12 @@ TEST_CASE("monitor: watch server rejects 17th client and closes clients on stop"
     std::string err;
     REQUIRE(server.start(&hub, path2, &err));
     std::vector<int> clients;
-    std::vector<std::uint8_t> wire;
+    std::string wire;
     for (int i = 0; i < 16; ++i) {
       const int fd = connect_test_unix(path2);
       REQUIRE(fd >= 0);
       wire.clear();
-      REQUIRE(recv_frame(fd, &wire));
+      REQUIRE(recv_line(fd, &wire));
       clients.push_back(fd);
     }
     const int extra = connect_test_unix(path2);

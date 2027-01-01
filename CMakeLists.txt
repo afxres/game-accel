@@ -9,13 +9,15 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif()
 
-# 外部依赖只有两个: OpenSSL (只用 EVP 原语) 和 c-ares (异步 DNS).
-# ngtcp2 随 QUIC 一起移除了 — 重传/拥塞控制/丢包恢复本来就不该由库来决定.
+# 外部依赖: OpenSSL (只用 EVP 原语), c-ares (异步 DNS) 和 nlohmann/json
+# (header-only, 本地监控快照的 JSON 编解码). ngtcp2 随 QUIC 一起移除了 —
+# 重传/拥塞控制/丢包恢复本来就不该由库来决定.
 #
 # 链接的是 OpenSSL::Crypto 而不是 OpenSSL::SSL: 我们不需要 libssl 的任何一个
 # 符号, 包括它的证书验证栈.
 find_package(OpenSSL 3.5 REQUIRED COMPONENTS Crypto)
 find_package(c-ares CONFIG REQUIRED)
+find_package(nlohmann_json 3.2.0 REQUIRED)
 
 # 实现编成静态库, `ga` 只是它的壳. 拆库的唯一理由是单测: `ga` 的绝大多数逻辑
 # 要走真实 socket 和事件循环, 而 tests/ 需要直接构造 Session, BlockSender,
@@ -24,10 +26,14 @@ find_package(c-ares CONFIG REQUIRED)
 # configure, 不用每次手工改清单. 入口 main.cpp 只属于 ga 可执行文件, 这里排除.
 file(GLOB_RECURSE GA_CORE_SOURCES CONFIGURE_DEPENDS "src/*.cpp")
 list(REMOVE_ITEM GA_CORE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
+list(FILTER GA_CORE_SOURCES EXCLUDE REGEX "/src/observer/")
 add_library(ga_core STATIC ${GA_CORE_SOURCES})
 
 target_include_directories(ga_core PUBLIC src)
-target_link_libraries(ga_core PUBLIC OpenSSL::Crypto c-ares::cares)
+target_link_libraries(
+  ga_core
+  PUBLIC OpenSSL::Crypto c-ares::cares nlohmann_json::nlohmann_json
+)
 # 零警告是基线 (见 AGENTS.md 的"提交前检查"一节). -Werror 把"下次再说"变成构建失败 — 这个仓库的
 # 失败大多不带症状, 警告是唯一提前出现的信号.
 target_compile_options(
@@ -37,6 +43,25 @@ target_compile_options(
 
 add_executable(ga src/main.cpp)
 target_link_libraries(ga PRIVATE ga_core)
+
+# ga-observer: 独立常驻观察者/Web 服务进程. 只做本地监控读取, 日志采集与
+# 只读 HTTP, 不链接数据面库; 与 ga 共享同一份 GA_BUILD_ID 与 monitor 协议.
+# 核心逻辑拆成静态库, 供 ga-observer 与单测共用.
+file(GLOB GA_OBSERVER_CORE_SOURCES CONFIGURE_DEPENDS "src/observer/*.cpp")
+list(REMOVE_ITEM GA_OBSERVER_CORE_SOURCES
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/observer/observer_main.cpp"
+)
+add_library(ga_observer_core STATIC ${GA_OBSERVER_CORE_SOURCES})
+target_include_directories(ga_observer_core PUBLIC src)
+target_link_libraries(ga_observer_core PUBLIC nlohmann_json::nlohmann_json)
+target_compile_options(
+  ga_observer_core
+  PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror
+)
+add_executable(
+  ga-observer src/observer/observer_main.cpp src/monitor/monitor.cpp
+)
+target_link_libraries(ga-observer PRIVATE ga_observer_core)
 # 版本信息里嵌构建时的 git 修订与 ISO 构建时间. 发布容器内没有 git, 由
 # build-trixie.sh 在宿主机算出后经 GA_GIT_REV / GA_BUILD_TIME / GA_BUILD_ID 传入;
 # 本地构建直接从仓库读, 读不到就写 unknown. 监控校验用的 build id 由短 commit
@@ -89,8 +114,18 @@ target_compile_definitions(
     GA_GIT_REV="${GA_GIT_REV}" GA_BUILD_TIME="${GA_BUILD_TIME}"
     GA_BUILD_ID="${GA_BUILD_ID}"
 )
+target_compile_definitions(
+  ga-observer
+  PRIVATE
+    GA_GIT_REV="${GA_GIT_REV}" GA_BUILD_TIME="${GA_BUILD_TIME}"
+    GA_BUILD_ID="${GA_BUILD_ID}"
+)
 target_compile_options(
   ga
+  PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror
+)
+target_compile_options(
+  ga-observer
   PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror
 )
 
@@ -115,7 +150,7 @@ option(GA_BUILD_TESTS "build tests/ (vendored doctest)" ON)
 if(GA_BUILD_TESTS)
   file(GLOB GA_TEST_SOURCES CONFIGURE_DEPENDS "tests/*.cpp")
   add_executable(ga_tests ${GA_TEST_SOURCES})
-  target_link_libraries(ga_tests PRIVATE ga_core)
+  target_link_libraries(ga_tests PRIVATE ga_core ga_observer_core)
   target_include_directories(ga_tests PRIVATE tests)
   # doctest 是 vendored 的第三方单头. SYSTEM 只挡它自己的实现, tests/ 下的代码
   # 仍然吃 -Werror — 否则一个"从框架里漏出来的警告"会把我们的基线弄脏.

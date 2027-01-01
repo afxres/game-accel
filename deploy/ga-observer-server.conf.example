@@ -1,0 +1,10 @@
+# ga-observer 服务端内部端点配置. 只监听回环, 供客户端 observer 经 ga 隧道访问,
+# 不要把 OBSERVER_LISTEN 改成公网地址.
+OBSERVER_LISTEN=127.0.0.1:4043
+
+# 服务端 observer 只负责本机 ga-server 的 monitor.sock 与 journald 日志.
+OBSERVER_REMOTE_PORT=4043
+OBSERVER_HISTORY_S=600
+OBSERVER_LOG_LINES=2000
+# OBSERVER_WEB_ROOT=/opt/ga/web
+# OBSERVER_TOKEN=

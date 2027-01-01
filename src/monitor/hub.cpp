@@ -19,7 +19,7 @@
 namespace ga::monitor {
 namespace {
 
-bool send_all(int fd, const std::vector<std::uint8_t>& data) {
+bool send_all(int fd, const std::string& data) {
   std::size_t off = 0;
   while (off < data.size()) {
     const ssize_t n =
@@ -49,15 +49,30 @@ MonitorHub::MonitorHub(Role role, std::uint32_t workers, const char* build,
   header_.role = static_cast<std::uint32_t>(role);
   header_.workers = workers;
   header_.pid = static_cast<std::int32_t>(::getpid());
+  header_.magic = kMagic;
+  header_.proto = kProtoVersion;
   header_.sample_ms = sample_ms > 0 ? static_cast<std::uint32_t>(sample_ms) : 0;
   header_.start_ns = ga::util::steady_ns();
   header_.sampled_ns = header_.start_ns;
+  header_.start_wall_ms =
+      static_cast<std::int64_t>(ga::util::wall_ns() / 1'000'000ULL);
+  header_.sampled_wall_ms = header_.start_wall_ms;
   if (build != nullptr) {
     std::snprintf(header_.build, sizeof(header_.build), "%s", build);
   }
   slots_.assign(workers, SlotSnapshot{});
   proc_.configure(log_ms);
   sample_resources(header_.start_ns);
+}
+
+void MonitorHub::set_meta(const MonitorMeta& meta) {
+  std::lock_guard<std::mutex> lock(mu_);
+  header_.instance = meta.instance;
+  header_.peer = meta.peer;
+  header_.socks5_bind = meta.socks5_bind;
+  header_.tcp_enabled = meta.tcp_enabled;
+  header_.socks5_port = meta.socks5_port;
+  header_.listen_port = meta.listen_port;
 }
 
 void MonitorHub::sample_resources(std::int64_t now_ns) {
@@ -110,6 +125,8 @@ void MonitorHub::publish(std::uint32_t slot,
   }
   slots_[slot] = next;
   header_.sampled_ns = ga::util::steady_ns();
+  header_.sampled_wall_ms =
+      static_cast<std::int64_t>(ga::util::wall_ns() / 1'000'000ULL);
   ++header_.epoch;
 }
 
@@ -120,6 +137,8 @@ void MonitorHub::clear(std::uint32_t slot) {
   }
   slots_[slot] = SlotSnapshot{};
   header_.sampled_ns = ga::util::steady_ns();
+  header_.sampled_wall_ms =
+      static_cast<std::int64_t>(ga::util::wall_ns() / 1'000'000ULL);
   ++header_.epoch;
 }
 
@@ -191,7 +210,7 @@ bool WatchServer::start(MonitorHub* hub, const std::string& path,
 
 void WatchServer::run() {
   std::vector<int> clients;
-  std::vector<std::uint8_t> wire;
+  std::string wire;
   std::uint32_t sent_epoch = std::numeric_limits<std::uint32_t>::max();
   std::int64_t last_proc_sample_ns = 0;
 

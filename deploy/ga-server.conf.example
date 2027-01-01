@@ -52,7 +52,8 @@ RELAY=1
 # 路径探测速率上限 (kbps, 0 = 不设上限, 默认 200 Mbps); UDP stream 与 TCP
 # 共用同一份探测速率, 两端需同值.
 # PROBE_MAX_KBPS=200000
-# `ga watch` monitor socket; default /run/ga-server/monitor.sock; off disables.
+# ga-observer / `ga watch --once` monitor socket; default
+# /run/ga-server/monitor.sock; off disables.
 # WATCH_SOCKET=off
 
 # UDP 流表上限 (默认 96, 两端各自限制, 建议两端配同值). 超过后所有流
