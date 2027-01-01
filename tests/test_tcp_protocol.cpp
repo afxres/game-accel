@@ -626,3 +626,46 @@ TEST_CASE("tcp protocol: 接收侧重叠裁剪、FIN 与消费边界") {
   CHECK(ranges[0].start == 3);
   CHECK(ranges[0].end == 5);
 }
+
+TEST_CASE("tcp protocol: copy_head / consume_contiguous 合并相邻段") {
+  RecvState r;
+  bool accepted = false;
+  REQUIRE(r.on_data(0, bytes({1, 2, 3}), &accepted));
+  REQUIRE(accepted);
+  REQUIRE(r.on_data(3, bytes({4, 5, 6}), &accepted));
+  REQUIRE(accepted);
+  REQUIRE(r.on_data(9, bytes({10, 11}), &accepted));  // 空洞 6..9
+  std::uint8_t buf[16] = {};
+  CHECK(r.copy_head(buf, sizeof(buf)) == 6);
+  CHECK(buf[0] == 1);
+  CHECK(buf[5] == 6);
+  CHECK(r.head().size() == 3);  // 旧 head 仍只暴露首段
+  CHECK(r.copy_head(buf, 4) == 4);
+  CHECK(buf[3] == 4);
+  CHECK(r.copy_head(nullptr, 4) == 0);
+  CHECK(r.copy_head(buf, 0) == 0);
+
+  r.consume_contiguous(3);
+  CHECK(r.rcv_nxt == 3);
+  CHECK(r.copy_head(buf, sizeof(buf)) == 3);
+  CHECK(buf[0] == 4);
+  CHECK(buf[2] == 6);
+  r.consume_contiguous(2);  // 部分消费会裁掉段头并推进 key
+  CHECK(r.rcv_nxt == 5);
+  CHECK(r.copy_head(buf, sizeof(buf)) == 1);
+  CHECK(buf[0] == 6);
+  r.consume_contiguous(10);  // 遇到空洞只消费连续部分
+  CHECK(r.rcv_nxt == 6);
+  CHECK(r.head().empty());
+  r.consume_contiguous(0);
+  CHECK(r.rcv_nxt == 6);
+
+  REQUIRE(r.on_data(6, bytes({7, 8, 9}), &accepted));
+  REQUIRE(accepted);
+  CHECK(r.copy_head(buf, sizeof(buf)) == 5);  // 6..11 连成一片
+  CHECK(buf[0] == 7);
+  CHECK(buf[4] == 11);
+  r.consume_contiguous(5);
+  CHECK(r.rcv_nxt == 11);
+  CHECK(r.head().empty());
+}

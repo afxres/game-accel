@@ -1432,60 +1432,84 @@ Task<ServeResult> ServerSession::run(ControlLoop& loop) {
       rx->poll(tns);  // 释放超时的半块, 否则缺片的槽位永远占着
     }
 
-    sockaddr_storage from{};
-    // 0 超时 = 这次已经 poll 过, 只做一次非阻塞读. 它仍然**至少读一次**:
-    // fakeTCP 的 recv 会在"读不到"时顺手推进延迟 ACK, 语义与之前一致
-    // (见 cable.cpp 中那段关于 0 超时的注释).
-    const ssize_t got = cable->recv(buf, &from, 0);
-    if (got > 0) {
+    // 一轮连续排空线缆: 先非阻塞读, 把同一批入包交给上层; 流帧经
+    // TcpStreamManager 合并写本地 socket. 0 超时仍**至少读一次**: fakeTCP 的
+    // recv 会在"读不到"时顺手推进延迟 ACK, 语义与之前一致 (见 cable.cpp 中
+    // 那段关于 0 超时的注释). 超过 kTunnelDrainMaxFrames 或读空就收批.
+    bool drain_got = false;
+    bool drain_stop = false;
+    if (tcp_mgr != nullptr) {
+      tcp_mgr->begin_local_batch();
+    }
+    for (int drained = 0; drained < kTunnelDrainMaxFrames;) {
+      sockaddr_storage from{};
+      const ssize_t got = cable->recv(buf, &from, 0);
+      if (got < 0) {
+        if (errno == ECONNRESET) {
+          std::printf("[%s] peer reset the carrier, exiting\n", tag.c_str());
+          drain_stop = true;
+        }
+        break;
+      }
+      if (got == 0) {
+        break;
+      }
+      drain_got = true;
+      ++drained;
+      tns = steady_ns();
+      const std::span<const uint8_t> dg(buf.data(),
+                                        static_cast<std::size_t>(got));
+      if (dg.empty()) {
+        continue;
+      }
+
+      // 握手帧首字节现在是随机 salt, 不能再用首字节分流. 未建会话时所有入包
+      // 都交给 handshake (内部按状态 + 定长判断); 建会话后一律走数据层.
+      if (!session) {
+        on_handshake(dg, from, tns);
+        // 握手阶段后续入包交给下一轮外层循环处理.
+        break;
+      }
+
+      // 外层头把 record 与 shard 都藏进同一形状: 先解 20 字节, 再看 kind.
+      ga::crypto::OuterHeader oh;
+      std::span<const uint8_t> body;
+      ga::crypto::Session* hit = nullptr;
+      if (!sessions.unwrap(dg, &oh, &body, tns, &hit, /*count_miss=*/false)) {
+        // 解不开: 会话在跑时, 唯一可能是 rekey 握手帧 (INIT / FINISH). 它们与
+        // 垃圾帧在结构上无法区分, 只能交给握手状态机试; 不持有 PSK 的包在
+        // mac1 那一步就被静默丢弃, 不会走到曲线运算.
+        bool was_running = false;
+        if (!feed_rekey(dg, from, tns, &was_running)) {
+          // 没有 rekey 在跑时的解不开才是真的外层头错误. rekey 窗口里的重复
+          // FINISH / 迟到 INIT 是正常的, 计进去会把掩码错误做成噪声.
+          if (!was_running && tns >= rekey_grace_until) {
+            sessions.note_outer_bad();
+          }
+        }
+        // 控制/异常帧收批, 让外层先推进 rekey 定时器.
+        break;
+      }
+      session = sessions.current();
+      if (oh.kind == ga::crypto::kOuterKindShard) {
+        if (!on_shard(oh, body, dg, from, tns, hit)) {
+          drain_stop = true;
+          break;
+        }
+        continue;
+      }
+      if (!on_record(oh, body, dg, hit, from, tns)) {
+        drain_stop = true;
+        break;
+      }
+    }
+    if (tcp_mgr != nullptr) {
+      tcp_mgr->end_local_batch(tns);
+    }
+    if (drain_got) {
       skip_poll = true;
     }
-    if (got < 0) {
-      if (errno == ECONNRESET) {
-        std::printf("[%s] peer reset the carrier, exiting\n", tag.c_str());
-        break;
-      }
-      continue;
-    }
-    const std::span<const uint8_t> dg(buf.data(),
-                                      static_cast<std::size_t>(got));
-    if (dg.empty()) {
-      continue;
-    }
-
-    // 握手帧首字节现在是随机 salt, 不能再用首字节分流. 未建会话时所有入包
-    // 都交给 handshake (内部按状态 + 定长判断); 建会话后一律走数据层.
-    if (!session) {
-      on_handshake(dg, from, tns);
-      continue;
-    }
-
-    // 外层头把 record 与 shard 都藏进同一形状: 先解 20 字节, 再看 kind.
-    ga::crypto::OuterHeader oh;
-    std::span<const uint8_t> body;
-    ga::crypto::Session* hit = nullptr;
-    if (!sessions.unwrap(dg, &oh, &body, tns, &hit, /*count_miss=*/false)) {
-      // 解不开: 会话在跑时, 唯一可能是 rekey 握手帧 (INIT / FINISH). 它们与
-      // 垃圾帧在结构上无法区分, 只能交给握手状态机试; 不持有 PSK 的包在
-      // mac1 那一步就被静默丢弃, 不会走到曲线运算.
-      bool was_running = false;
-      if (!feed_rekey(dg, from, tns, &was_running)) {
-        // 没有 rekey 在跑时的解不开才是真的外层头错误. rekey 窗口里的重复
-        // FINISH / 迟到 INIT 是正常的, 计进去会把掩码错误做成噪声.
-        if (!was_running && tns >= rekey_grace_until) {
-          sessions.note_outer_bad();
-        }
-      }
-      continue;
-    }
-    session = sessions.current();
-    if (oh.kind == ga::crypto::kOuterKindShard) {
-      if (!on_shard(oh, body, dg, from, tns, hit)) {
-        break;
-      }
-      continue;
-    }
-    if (!on_record(oh, body, dg, hit, from, tns)) {
+    if (drain_stop) {
       break;
     }
   }

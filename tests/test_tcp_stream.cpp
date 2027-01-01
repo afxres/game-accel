@@ -2035,3 +2035,129 @@ TEST_CASE("TcpStreamManager: 本地缓冲满后 poll 与 FIN 路径的刷写失�
     CHECK(mgr.active_streams() == 0);
   }
 }
+
+TEST_CASE("TcpStreamManager: 本地写批处理合并相邻流帧并延迟确认") {
+  std::vector<std::vector<std::uint8_t>> sent;
+  auto sender = [&](std::span<const std::uint8_t> frame) {
+    sent.emplace_back(frame.begin(), frame.end());
+    return true;
+  };
+  TcpStreamManager mgr(TcpStreamManager::Config{}, sender);
+  mgr.link_up(0);
+  int sv[2] = {-1, -1};
+  REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv) == 0);
+  open_stream_ok(&mgr, sv, 1, 0);
+  sent.clear();
+
+  // 批内先来乱序尾段 (立即 ACK seq 0), 再补上头部段; 批末一次写出并集.
+  mgr.begin_local_batch();
+  ga::proxy::tcp::Frame tail_frame;
+  tail_frame.type = ga::proxy::tcp::kFrameData;
+  tail_frame.stream_id = 1;
+  tail_frame.seq = 10;
+  tail_frame.payload = {'k', 'l', 'm', 'n', 'o'};
+  mgr.on_frame(encode_or_fail(tail_frame), 1 * kMs);
+  ga::proxy::tcp::Frame head_frame;
+  head_frame.type = ga::proxy::tcp::kFrameData;
+  head_frame.stream_id = 1;
+  head_frame.seq = 0;
+  head_frame.payload = {'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j'};
+  mgr.on_frame(encode_or_fail(head_frame), 2 * kMs);
+  std::uint8_t got[128] = {};
+  CHECK(::recv(sv[1], got, sizeof(got), MSG_DONTWAIT) < 0);
+  const bool would_block = errno == EAGAIN || errno == EWOULDBLOCK;
+  CHECK(would_block);
+  CHECK(sent.size() == 1);  // 乱序那条的 ACK, 补洞这条仍延迟
+
+  mgr.end_local_batch(3 * kMs);
+  const ssize_t nread = ::recv(sv[1], got, sizeof(got), MSG_DONTWAIT);
+  REQUIRE(nread == 15);
+  CHECK(got[0] == 'a');
+  CHECK(got[9] == 'j');
+  CHECK(got[10] == 'k');
+  CHECK(got[14] == 'o');
+  CHECK(sent.size() == 1);  // 1 个按序帧未到 8 帧阈值, 等 5ms 定时
+  mgr.poll(7 * kMs);        // ack_due = 2ms + 5ms
+  REQUIRE(sent.size() == 2);
+  ga::proxy::tcp::Frame ack;
+  REQUIRE(ga::proxy::tcp::decode_frame(sent.back(), &ack));
+  CHECK(ack.type == ga::proxy::tcp::kFrameAck);
+  CHECK(ack.stream_id == 1);
+  CHECK(ack.seq == 15);
+
+  // 8 个按序 DATA 帧同批: 批末合并成一次本地写, 且只回一个累计 ACK.
+  sent.clear();
+  mgr.begin_local_batch();
+  std::uint64_t seq = 15;
+  for (int i = 0; i < 8; ++i) {
+    ga::proxy::tcp::Frame d;
+    d.type = ga::proxy::tcp::kFrameData;
+    d.stream_id = 1;
+    d.seq = seq;
+    d.payload.assign(10, static_cast<std::uint8_t>('x'));
+    mgr.on_frame(encode_or_fail(d), (10 + i) * kMs);
+    seq += 10;
+  }
+  mgr.end_local_batch(20 * kMs);
+  std::uint8_t batch[128] = {};
+  const ssize_t n2 = ::recv(sv[1], batch, sizeof(batch), MSG_DONTWAIT);
+  REQUIRE(n2 == 80);
+  CHECK(batch[79] == 'x');
+  REQUIRE(sent.size() == 1);
+  ga::proxy::tcp::Frame ack2;
+  REQUIRE(ga::proxy::tcp::decode_frame(sent.back(), &ack2));
+  CHECK(ack2.type == ga::proxy::tcp::kFrameAck);
+  CHECK(ack2.seq == 95);
+  ::close(sv[1]);
+}
+
+TEST_CASE("TcpStreamManager: 批内先按序后乱序在批末立即回 SACK") {
+  std::vector<std::vector<std::uint8_t>> sent;
+  auto sender = [&](std::span<const std::uint8_t> frame) {
+    sent.emplace_back(frame.begin(), frame.end());
+    return true;
+  };
+  TcpStreamManager mgr(TcpStreamManager::Config{}, sender);
+  mgr.link_up(0);
+  int sv[2] = {-1, -1};
+  REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv) == 0);
+  open_stream_ok(&mgr, sv, 1, 0);
+  sent.clear();
+
+  // 同批先暂存按序段, 再到带空洞的乱序段: 批末 flush 后空洞仍在, 立即回
+  // 累计 ACK + SACK, 不等 5ms 延迟定时.
+  mgr.begin_local_batch();
+  ga::proxy::tcp::Frame head;
+  head.type = ga::proxy::tcp::kFrameData;
+  head.stream_id = 1;
+  head.seq = 0;
+  head.payload = {'a', 'b', 'c', 'd', 'e'};
+  mgr.on_frame(encode_or_fail(head), 1 * kMs);
+  ga::proxy::tcp::Frame tail;
+  tail.type = ga::proxy::tcp::kFrameData;
+  tail.stream_id = 1;
+  tail.seq = 10;
+  tail.payload = {'x', 'y'};
+  mgr.on_frame(encode_or_fail(tail), 2 * kMs);
+  std::uint8_t got[64] = {};
+  CHECK(::recv(sv[1], got, sizeof(got), MSG_DONTWAIT) < 0);
+  CHECK(sent.empty());  // 批内不写出也不回 ACK
+
+  mgr.end_local_batch(3 * kMs);
+  const ssize_t nread = ::recv(sv[1], got, sizeof(got), MSG_DONTWAIT);
+  REQUIRE(nread == 5);
+  CHECK(got[0] == 'a');
+  CHECK(got[4] == 'e');
+  REQUIRE(sent.size() == 1);
+  ga::proxy::tcp::Frame ack;
+  REQUIRE(ga::proxy::tcp::decode_frame(sent.back(), &ack));
+  CHECK(ack.type == ga::proxy::tcp::kFrameAck);
+  CHECK(ack.stream_id == 1);
+  CHECK(ack.seq == 5);
+  REQUIRE(ack.sacks.size() == 1);
+  CHECK(ack.sacks[0].start == 10);
+  CHECK(ack.sacks[0].end == 12);
+  mgr.poll(100 * kMs);  // 已立即回过 ACK, 5ms 定时不应再补一帧
+  CHECK(sent.size() == 1);
+  ::close(sv[1]);
+}

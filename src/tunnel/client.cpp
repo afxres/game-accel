@@ -1973,7 +1973,7 @@ void TunnelClient::cleanup_and_report() {
 
 bool TunnelClient::run_session() {
   for (;;) {
-    const double now = steady_ms();
+    double now = steady_ms();
     std::int64_t tns = steady_ns();
 
     // 定时器无条件兑现 (理由与服务端同一段注释): 死线在过去 ⇒
@@ -2020,71 +2020,96 @@ bool TunnelClient::run_session() {
       break;
     }
 
-    sockaddr_storage from{};
-    // 0 超时 = 这一轮已经 poll 过,
-    // 只做一次非阻塞读 (fakeTCP 仍会在读不到时
-    // 推进延迟 ACK, 理由是 recv(0)
-    // 必须至少读一次).
-    const ssize_t got = cable->recv(buf, &from, 0);
-    if (got > 0) {
-      skip_poll = true;
+    // 一轮连续排空线缆: 先非阻塞读 (fakeTCP 仍会在读不到时推进延迟 ACK,
+    // 理由是 recv(0) 必须至少读一次), 把同一批入包交给上层; 流帧经
+    // TcpStreamManager 合并写本地 socket. 超过 kTunnelDrainMaxFrames 或
+    // 读空就收批, 回到外层的本地入口/定时器处理.
+    bool drain_got = false;
+    bool drain_reset = false;
+    if (tcp_mgr != nullptr) {
+      tcp_mgr->begin_local_batch();
     }
-    if (got < 0) {
-      if (errno == ECONNRESET && established) {
-        std::printf(
-            "peer reset the carrier -- link "
-            "down\n");
-        end = SessionEnd::kRetry;
+    for (int drained = 0; drained < kTunnelDrainMaxFrames;) {
+      sockaddr_storage from{};
+      const ssize_t got = cable->recv(buf, &from, 0);
+      if (got < 0) {
+        if (errno == ECONNRESET && established) {
+          std::printf(
+              "peer reset the carrier -- link "
+              "down\n");
+          end = SessionEnd::kRetry;
+          drain_reset = true;
+        }
         break;
       }
-      continue;
-    }
-    const std::span<const uint8_t> dg(buf.data(),
-                                      static_cast<std::size_t>(got));
-    if (dg.empty()) {
-      continue;
-    }
-
-    // 握手帧首字节现在是随机 salt,
-    // 未建会话时不能按字节分流.
-    if (!session) {
-      if (!on_handshake_packet(dg, tns)) {
-        return false;
+      if (got == 0) {
+        break;
       }
-      continue;
-    }
+      drain_got = true;
+      ++drained;
+      tns = steady_ns();
+      now = steady_ms();
+      const std::span<const uint8_t> dg(buf.data(),
+                                        static_cast<std::size_t>(got));
+      if (dg.empty()) {
+        continue;
+      }
 
-    // 外层头: record 与 shard 共用 20 字节,
-    // 先解 kind 再分流.
-    ga::crypto::OuterHeader oh;
-    std::span<const uint8_t> body;
-    ga::crypto::Session* hit = nullptr;
-    if (!sessions.unwrap(dg, &oh, &body, tns, &hit,
-                         /*count_miss=*/false)) {
-      // 解不开. 会话在跑时, 这只可能是 rekey 的
-      // RESP; 也可能就是垃圾包.
-      // 两者的区分全在握手状态机里 (mac1 +
-      // 密钥确认), 不在这里.
-      bool was_running = false;
-      if (!feed_rekey(dg, tns, now, &was_running)) {
-        // 没有 rekey 在跑:
-        // 这就是一个解不开的包, 记在当前代上.
-        // 但 staged 还在等确认,
-        // 或刚提升的宽限期里,
-        // 解不开可能只是对端重发的 RESP/FINISH.
-        if (!was_running && !sessions.has_staged() &&
-            tns >= rekey_grace_until) {
-          sessions.note_outer_bad();
+      // 握手帧首字节现在是随机 salt,
+      // 未建会话时不能按字节分流.
+      if (!session) {
+        if (!on_handshake_packet(dg, tns)) {
+          if (tcp_mgr != nullptr) {
+            tcp_mgr->end_local_batch(tns);
+          }
+          return false;
         }
+        // 握手阶段后续入包交给下一轮外层循环处理.
+        break;
       }
-      continue;
+
+      // 外层头: record 与 shard 共用 20 字节,
+      // 先解 kind 再分流.
+      ga::crypto::OuterHeader oh;
+      std::span<const uint8_t> body;
+      ga::crypto::Session* hit = nullptr;
+      if (!sessions.unwrap(dg, &oh, &body, tns, &hit,
+                           /*count_miss=*/false)) {
+        // 解不开. 会话在跑时, 这只可能是 rekey 的
+        // RESP; 也可能就是垃圾包.
+        // 两者的区分全在握手状态机里 (mac1 +
+        // 密钥确认), 不在这里.
+        bool was_running = false;
+        if (!feed_rekey(dg, tns, now, &was_running)) {
+          // 没有 rekey 在跑:
+          // 这就是一个解不开的包, 记在当前代上.
+          // 但 staged 还在等确认,
+          // 或刚提升的宽限期里,
+          // 解不开可能只是对端重发的 RESP/FINISH.
+          if (!was_running && !sessions.has_staged() &&
+              tns >= rekey_grace_until) {
+            sessions.note_outer_bad();
+          }
+        }
+        // 控制/异常帧收批, 让外层先推进 rekey 定时器.
+        break;
+      }
+      session = sessions.current();
+      if (oh.kind == ga::crypto::kOuterKindShard) {
+        on_shard(oh, body, dg, hit, tns, now);
+        continue;
+      }
+      on_record(oh, body, dg, hit, tns, now);
     }
-    session = sessions.current();
-    if (oh.kind == ga::crypto::kOuterKindShard) {
-      on_shard(oh, body, dg, hit, tns, now);
-      continue;
+    if (tcp_mgr != nullptr) {
+      tcp_mgr->end_local_batch(tns);
     }
-    on_record(oh, body, dg, hit, tns, now);
+    if (drain_got) {
+      skip_poll = true;
+    }
+    if (drain_reset) {
+      break;
+    }
   }
 
   cleanup_and_report();

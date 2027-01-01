@@ -70,7 +70,10 @@ int tcp_connect_check(int fd, int* err_out) {
 
 TcpStreamManager::TcpStreamManager(Config cfg, FrameSender sender,
                                    TargetResolver resolver)
-    : cfg_(cfg), sender_(std::move(sender)), resolver_(std::move(resolver)) {
+    : cfg_(cfg),
+      sender_(std::move(sender)),
+      resolver_(std::move(resolver)),
+      local_write_buf_(64 * 1024, 0) {
   if (cfg_.max_streams == 0) {
     cfg_.max_streams = 1;
   }
@@ -314,6 +317,7 @@ bool TcpStreamManager::send_ack(Stream* s) {
   }
   s->rx_ack_pending = 0;
   s->ack_due_ns = 0;
+  s->ack_now = false;
   return ok;
 }
 
@@ -570,6 +574,8 @@ void TcpStreamManager::link_down(std::int64_t now_ns) {
     }
   }
   streams_.clear();
+  local_batch_ = false;
+  dirty_streams_.clear();
   link_ready_ = false;
   sender_ = nullptr;
   tokens_ready_ = false;
@@ -927,13 +933,17 @@ bool TcpStreamManager::flush_to_local(Stream* s, bool* progressed) {
     return true;
   }
   for (;;) {
-    const auto head = s->recv.head();
-    if (head.empty()) {
+    // 同一批到达的连续流帧合并成一次 send: 本地回环连接上的一次写会被
+    // 内核切成一个 loopback 段并在发送上下文里立刻跑接收软中断, 逐帧写
+    // 让这部分开销按帧数放大. 最多一次写 64 KiB.
+    const std::size_t len =
+        s->recv.copy_head(local_write_buf_.data(), local_write_buf_.size());
+    if (len == 0) {
       break;
     }
-    const ssize_t n = ::send(s->fd, head.data(), head.size(), MSG_NOSIGNAL);
+    const ssize_t n = ::send(s->fd, local_write_buf_.data(), len, MSG_NOSIGNAL);
     if (n > 0) {
-      s->recv.consume(static_cast<std::size_t>(n));
+      s->recv.consume_contiguous(static_cast<std::size_t>(n));
       if (progressed != nullptr) {
         *progressed = true;
       }
@@ -948,6 +958,50 @@ bool TcpStreamManager::flush_to_local(Stream* s, bool* progressed) {
     return false;
   }
   return true;
+}
+
+void TcpStreamManager::begin_local_batch() { local_batch_ = true; }
+
+void TcpStreamManager::end_local_batch(std::int64_t now_ns) {
+  local_batch_ = false;
+  if (dirty_streams_.empty()) {
+    return;
+  }
+  // 直接遍历成员表, 批末统一 clear() 保留容量, 不在每批进出时丢 buffer.
+  for (const std::uint32_t id : dirty_streams_) {
+    auto it = streams_.find(id);
+    if (it == streams_.end()) {
+      continue;
+    }
+    Stream& s = it->second;
+    s.local_dirty = false;
+    if (s.fd < 0) {
+      continue;
+    }
+    bool progressed = false;
+    if (!flush_to_local(&s, &progressed)) {
+      ++stats_.fd_errors;
+      send_rst_and_close(&s, 0, true);
+      streams_.erase(it);
+      continue;
+    }
+    bool fin_progressed = false;
+    apply_fin_if_ready(&s, &fin_progressed);
+    // 与逐帧路径 flush 后的判据一致: 有暂存段但 rcv_nxt 处不可交付 = 本批
+    // 收到过乱序帧, 立刻回 ACK/SACK, 不等 5ms 延迟定时.
+    const bool out_of_order = !s.recv.segs.empty() && s.recv.head().empty();
+    if (s.ack_now || out_of_order || s.rx_ack_pending >= 8) {
+      send_ack(&s);
+    } else if (s.rx_ack_pending > 0 && s.ack_due_ns == 0) {
+      s.ack_due_ns = now_ns + 5 * tcp::kMs;
+    }
+    if (stream_done(s)) {
+      send_ack(&s);
+      close_fd(&s);
+      streams_.erase(it);
+    }
+  }
+  dirty_streams_.clear();
 }
 
 bool TcpStreamManager::read_and_send(Stream* s, std::int64_t now_ns) {
@@ -1108,6 +1162,26 @@ void TcpStreamManager::handle_data(const tcp::Frame& f, std::int64_t now_ns) {
   if (accepted) {
     s.last_data_ns = static_cast<std::uint64_t>(now_ns);
     stats_.rx_data_bytes += static_cast<std::uint64_t>(f.payload.size());
+  }
+  // 批处理: 同一轮从线缆读进来的流帧先留在 RecvState, 批末一次合并写本地
+  // socket. ACK 也推迟到批末, 因为 rcv_nxt 只有在数据真正写进本地 socket 后
+  // 才前移, 提前 ACK 会把旧序号发回去. 批内已有连续数据时, 后续乱序帧也会
+  // 落进这里: 批末 flush 后若仍有空洞或本批收到过重复帧, 由 end_local_batch
+  // 立刻回 ACK/SACK. 若 rcv_nxt 处本身就是空洞 (head() 为空), 走下面原路径.
+  if (local_batch_ && !s.recv.head().empty()) {
+    if (!s.local_dirty) {
+      s.local_dirty = true;
+      dirty_streams_.push_back(s.id);
+    }
+    if (accepted) {
+      ++s.rx_ack_pending;
+      if (s.ack_due_ns == 0) {
+        s.ack_due_ns = now_ns + 5 * tcp::kMs;
+      }
+    } else {
+      s.ack_now = true;
+    }
+    return;
   }
   bool progressed = false;
   if (!flush_to_local(&s, &progressed)) {

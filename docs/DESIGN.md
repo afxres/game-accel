@@ -713,7 +713,14 @@ ACK/SACK 覆盖的时间, 重传过的段按 Karn 跳过), 不拿 PING/PONG 的�
 时 `append_pollfds` / `next_deadline_ns` / `read_and_send` 都不必进 ioctl; 每流每轮最多
 读 128 KiB. 接收端延迟 ACK: 每 8 个按序 DATA 或 5ms 定时回一个, 乱序/重复/FIN 立即回. 这让单核上的 ACK 包数
 不再吞掉吞吐 (每 2 帧回 ACK 时高吞吐下 ACK 帧数可达 DATA 的一半, 实测把吞吐卡在
-~30 Mbps). 主循环在上一轮 `cable->recv` 读到包时不立刻再 `poll`, 连续从队列取下一发.
+~30 Mbps). 主循环一轮连续排空线缆至多 `kTunnelDrainMaxFrames` (32) 帧: 读到包后不
+立刻再 `poll`, 先把队列里的入包批量交给上层; 同一批经 `TcpStreamManager` 的
+`begin_local_batch`/`end_local_batch` 包住, 流帧先留在 `RecvState`, 批末
+`copy_head`/`consume_contiguous` 把连续段合并成一次最多 64 KiB 的本地 socket 写.
+ACK 也在批末按 8 帧/5ms 口径回: 批末 flush 后仍有空洞 (乱序) 或本批收到重复帧时
+立刻回 ACK/SACK (不等 5ms 定时), FIN 收到即刷写并立刻回 ACK; 同批内紧随 DATA 的 RST
+会丢弃尚未写出的暂存数据 (与 TCP RST 丢弃接收队列一致). 这消除了逐帧写
+本地 socket 时每次都在发送上下文触发 loopback 软中断与唤醒的开销, 见下方 profiling 记录.
 每个会话的 TCP 活跃流也让 `--business-idle-ms` 看到业务帧, 不会在长连接活着时把会话断掉.
 
 **失效语义**: 会话中断 / 业务空闲到点时, 所有 TCP 流收 RST 并关闭本地与
@@ -768,9 +775,18 @@ CPU 约 12%.
 - `checksum_accum` 改为 64 位累加再折叠, `read_and_send`/`Frame` 复用编解码缓冲,
   `mark_data_sent` 命中队尾走 O(1).
 同样条件修复后应用侧上下行稳定在 180-200 / 150-180 Mbps (单次峰值 199/176), 干净
-链路最终 `txsfail`/`bad` 为 0, 理想运行 retx 为 0, 有竞争时仍会有少量丢包重传.
+链路最终 `txsfail`/`bad` 为 0, 理想运行 `retx` 为 0, 有竞争时仍会有少量丢包重传.
 剩余瓶颈仍是单线程每包 raw socket/syscall 与内核网络栈, 1 Gbps 探测上限是安全顶
 而不是可达吞吐承诺.
+
+**本地写批处理 (当前)**: `perf` 采样显示 kernel 网络栈占 70-85%, 其中
+`TcpStreamManager::handle_data` 写本地应用 socket 触发的 loopback 软中断/唤醒路径
+占进程 CPU 约 24-48%. 主循环批排空 + `TcpStreamManager` 批末合并写/延迟 ACK 后,
+本机 netns fakeTCP 0 丢包 Release 构建单流双向回显: 默认 `--probe-max-kbps 200000`
+下上行/下行 179.2/179.6 Mbps (`retx` 0, `bo` 0); `--probe-max-kbps 1000000` 下稳态
+409.5/413.5 Mbps (15s 平均 364/364, `retx` 0), 单向上行 683.7 Mbps / 下行 712.3 Mbps
+(线缆 wire 923/943 Mbps, 发送/接收单核 94-99%); 改造前同条件全双工约 100/100 Mbps.
+剩余瓶颈仍是单线程 kernel 网络栈.
 
 ## 5. 服务端多客户端
 

@@ -132,6 +132,11 @@ class TcpStreamManager {
   void on_frame(std::span<const std::uint8_t> plain, std::int64_t now_ns);
 
   void poll(std::int64_t now_ns);
+  // 传入流帧批处理期间延后写本地 socket, 批末一次合并写出.
+  // 主循环把同一轮从线缆读到的多个流帧交给 on_frame 前后包住这两个调用;
+  // 不调用时行为与逐帧立即写完全一致.
+  void begin_local_batch();
+  void end_local_batch(std::int64_t now_ns);
   void append_pollfds(std::vector<pollfd>* out, std::int64_t now_ns);
   std::int64_t next_deadline_ns(std::int64_t now_ns);
   bool has_pending_open() const;
@@ -183,6 +188,9 @@ class TcpStreamManager {
     // DATA 的一半, 单核吞吐先被它吃掉.
     std::uint32_t rx_ack_pending = 0;
     std::int64_t ack_due_ns = 0;
+    // 批处理期间该流有已收未写的数据, 以及需要立即回 ACK 的标记 (重复/乱序).
+    bool local_dirty = false;
+    bool ack_now = false;
     tcp::SendState send;
     tcp::RecvState recv;
   };
@@ -235,6 +243,10 @@ class TcpStreamManager {
   AsyncTargetResolver async_resolver_;
   // 复用编码与解码缓冲, 避免每帧一次堆分配.
   std::vector<std::uint8_t> wire_buf_;
+  // 合并写本地 socket 的临时缓冲, 也跨帧复用.
+  std::vector<std::uint8_t> local_write_buf_;
+  bool local_batch_ = false;
+  std::vector<std::uint32_t> dirty_streams_;
   tcp::Frame rx_frame_;
   std::unordered_map<std::uint32_t, Stream> streams_;
   std::uint32_t next_id_ = 1;

@@ -41,6 +41,9 @@ inline constexpr std::int64_t kNoDeadline =
 // 一次最多睡多久. 有些状态不体现在 fd 和死线上 (worker 抢占标记), 250ms 的
 // 兜底让它们仍在原来直通模式的粒度内被看见.
 inline constexpr int kMaxIdleWaitMs = 250;
+// 主循环一轮最多连续从线缆排空的帧数. 批量处理线缆入包 (本地 socket 合并写)
+// 的同时给延迟和单轮 CPU 占用一个上界; 超过后下一轮先跑本地/定时器再继续排空.
+inline constexpr int kTunnelDrainMaxFrames = 32;
 
 // 握手重传的抖动. 固定间隔重发完全相同的字节, 本身就是一条不依赖载荷
 // 内容的行为指纹. 这里只改发送时刻 (150-400ms), 不改内容 — 重传必须逐字节相同.

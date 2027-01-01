@@ -470,6 +470,55 @@ void RecvState::consume(std::size_t n) {
   rcv_nxt += n;
 }
 
+std::size_t RecvState::copy_head(std::uint8_t* out, std::size_t max) const {
+  if (out == nullptr || max == 0) {
+    return 0;
+  }
+  std::size_t total = 0;
+  std::uint64_t cursor = rcv_nxt;
+  for (auto it = segs.lower_bound(rcv_nxt); it != segs.end() && total < max;
+       ++it) {
+    if (it->first != cursor) {
+      break;
+    }
+    const std::size_t room = max - total;
+    const std::size_t take = std::min(room, it->second.size());
+    if (take > 0) {
+      std::memcpy(out + total, it->second.data(), take);
+      total += take;
+      cursor += take;
+    }
+    if (take < it->second.size()) {
+      break;
+    }
+  }
+  return total;
+}
+
+void RecvState::consume_contiguous(std::size_t n) {
+  while (n > 0 && !segs.empty()) {
+    auto it = segs.begin();
+    if (it->first != rcv_nxt) {
+      break;
+    }
+    const std::size_t take = std::min(n, it->second.size());
+    if (take == 0) {
+      break;
+    }
+    if (take == it->second.size()) {
+      segs.erase(it);
+    } else {
+      std::vector<std::uint8_t> rest(
+          it->second.begin() + static_cast<std::ptrdiff_t>(take),
+          it->second.end());
+      segs.erase(it);
+      segs.emplace(rcv_nxt + take, std::move(rest));
+    }
+    rcv_nxt += take;
+    n -= take;
+  }
+}
+
 void RecvState::sack_ranges(std::size_t max,
                             std::vector<SackRange>* out) const {
   if (out == nullptr || max == 0) {

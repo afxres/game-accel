@@ -178,6 +178,11 @@ struct RecvState {
   }
   std::span<const std::uint8_t> head() const;
   void consume(std::size_t n);
+  // 从 rcv_nxt 起把连续段拷进 out (最多 max 字节, 可跨相邻段), 返回拷贝
+  // 字节数. 用于把同一批收到的多个流帧合并成一次本地 socket 写.
+  std::size_t copy_head(std::uint8_t* out, std::size_t max) const;
+  // 从 rcv_nxt 起消费 n 字节, 允许跨连续段; 遇到空洞即停止.
+  void consume_contiguous(std::size_t n);
   std::uint64_t ack() const { return rcv_nxt; }
   // 已收但尚未按序交付 (> = rcv_nxt) 的区间, 合并相邻段; 最多 max 个.
   void sack_ranges(std::size_t max, std::vector<SackRange>* out) const;
