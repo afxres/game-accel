@@ -986,6 +986,8 @@ void ServerSession::sample_stats(std::int64_t tns) {
         ms.relay_sendfail = relay->send_failed;
         ms.relay_bindfail = relay->bind_failed;
         ms.relay_expired = relay->expired;
+        ms.relay_evicted = relay->evicted;
+        ms.relay_dnsdrop = relay->dns_dropped;
       }
       ms.rx_outer_bad = sessions.rx_outer_bad();
       ms.tx_outer_pad = sessions.tx_outer_pad();

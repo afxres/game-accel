@@ -60,6 +60,7 @@ ga::monitor::SlotSnapshot make_monitor_slot(
     s.tcp_fail = ts.open_fail;
     s.tcp_timeout = ts.open_timeout;
     s.tcp_connfail = ts.connect_fail;
+    s.tcp_resfail = ts.resolve_fail;
     s.tcp_full = ts.rejected_full;
     s.tcp_idle = ts.idle_close;
     s.tcp_tx = ts.tx_data_bytes;

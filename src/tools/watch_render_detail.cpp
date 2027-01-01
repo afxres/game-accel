@@ -185,8 +185,12 @@ void add_relay_tokens(Column* col, const Styles& st,
                           cnt_style(s.relay_trunc)));
   col->push_back(kv_token(st, "expired", std::to_string(s.relay_expired),
                           s.relay_expired > 0 ? st.warn : st.value));
+  col->push_back(kv_token(st, "evict", std::to_string(s.relay_evicted),
+                          cnt_style(s.relay_evicted)));
   col->push_back(kv_token(st, "unres", std::to_string(s.relay_unresolved),
                           cnt_style(s.relay_unresolved)));
+  col->push_back(kv_token(st, "dnsdrop", std::to_string(s.relay_dnsdrop),
+                          cnt_style(s.relay_dnsdrop)));
   col->push_back(kv_token(st, "sendfail", std::to_string(s.relay_sendfail),
                           cnt_style(s.relay_sendfail)));
   col->push_back(kv_token(st, "bindfail", std::to_string(s.relay_bindfail),
@@ -201,6 +205,12 @@ void add_entry_tokens(Column* col, const Styles& st,
   col->push_back(heading_token("ENTRY", st.title));
   col->push_back(
       kv_token(st, "assoc", std::to_string(s.socks_assoc), st.value));
+  col->push_back(
+      kv_token(st, "conns", std::to_string(s.socks_conns), st.value));
+  col->push_back(kv_token(st, "reject", std::to_string(s.socks_rejected),
+                          cnt_style(s.socks_rejected)));
+  col->push_back(kv_token(st, "ctlbad", std::to_string(s.socks_ctlbad),
+                          cnt_style(s.socks_ctlbad)));
   if (s.socks_ka_ok > 0 || s.socks_ka_fail > 0) {
     col->push_back(kv_token(
         st, "ka",
@@ -221,6 +231,9 @@ void add_entry_tokens(Column* col, const Styles& st,
   col->push_back(kv_token(st, "acceptfail",
                           std::to_string(s.tcp_forward_acceptfail),
                           cnt_style(s.tcp_forward_acceptfail)));
+  col->push_back(kv_token(st, "deliverfail",
+                          std::to_string(s.relay_deliverfail),
+                          cnt_style(s.relay_deliverfail)));
 }
 
 void add_rekey_tokens(Column* col, const Styles& st,
@@ -267,6 +280,8 @@ Column make_tcp_tokens(const Styles& st, const monitor::SlotSnapshot& s,
   col.push_back(kv_token(st, "rx", fmt_bytes_short(s.tcp_rx), st.value));
   col.push_back(kv_token(st, "open", std::to_string(s.tcp_open), st.value));
   col.push_back(
+      kv_token(st, "accepted", std::to_string(s.tcp_accepted), st.value));
+  col.push_back(
       kv_token(st, "fail", std::to_string(s.tcp_fail), cnt_style(s.tcp_fail)));
   col.push_back(kv_token(st, "timeout", std::to_string(s.tcp_timeout),
                          cnt_style(s.tcp_timeout)));
@@ -276,6 +291,8 @@ Column make_tcp_tokens(const Styles& st, const monitor::SlotSnapshot& s,
   col.push_back(kv_token(st, "idle", std::to_string(s.tcp_idle), st.value));
   col.push_back(kv_token(st, "connfail", std::to_string(s.tcp_connfail),
                          cnt_style(s.tcp_connfail)));
+  col.push_back(kv_token(st, "resfail", std::to_string(s.tcp_resfail),
+                         cnt_style(s.tcp_resfail)));
   col.push_back(kv_token(st, "retx",
                          std::to_string(s.tcp_retx_frames) + "/" +
                              fmt_bytes_short(s.tcp_retx_bytes),
@@ -556,10 +573,21 @@ struct CompactPlan {
 // 从低优先级到高优先级.
 std::vector<std::size_t> compact_removal_order(std::size_t g) {
   if (g == 0) {
-    return {9, 8, 7, 6, 5, 4, 3, 2, 1};
+    // RELAY token 顺序:
+    // flows(1) up(2) down(3) bad(4) trunc(5) expired(6) evict(7) unres(8)
+    // dnsdrop(9) sendfail(10) bindfail(11).
+    // 新增 evict 排在 expired 之后 (不挤占既有紧凑档), dnsdrop 紧随 unres.
+    return {11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1};
   }
   if (g == 1) {
-    return {19, 18, 14, 10, 9, 11, 17, 16, 15, 13, 12, 8, 7, 6, 5, 4, 3, 2, 1};
+    // TCP token 顺序:
+    // active(1) win(2) tx(3) rx(4) open(5) accepted(6) fail(7) timeout(8)
+    // full(9) ack(10) idle(11) connfail(12) resfail(13) retx(14) wlim(15)
+    // rst(16) throttle(17) bad(18) txsfail(19) fderr(20) fast(21).
+    // resfail 是 connfail 的细分, 排在 connfail 之后; accepted 是入口计数,
+    // 都低于既有核心/告警字段.
+    return {21, 20, 16, 11, 10, 6, 13, 12, 19, 18, 17,
+            15, 14, 9,  8,  7,  5, 4,  3,  2,  1};
   }
   return {12, 13, 3, 9, 8, 7, 6, 5, 4, 11, 10, 2, 1};
 }

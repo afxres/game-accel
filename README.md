@@ -361,7 +361,10 @@ ga watch --chart-window 300                             # 图表时间窗 10..60
   `DETAIL` 的 `CARRIER` 列显示探测抖动 `jit` (短名,
   与 `[link]` 同源; 至少两个连续合格 RTT 样本才显示, 未知时显示 `-`), `LINK` 列显示
   `crit_tx`/`tcp_wire`/`udp_demand` 实际出线与需求, `FEC` 列显示 `clamp`; `TCP` / `ENTRY` 列
-  在 keepalive 计数非零时显示 `ka ok/fail` (失败标黄). `ga watch --once`
+  在 keepalive 计数非零时显示 `ka ok/fail` (失败标黄). `RELAY` 列包含 `evict`/`dnsdrop`,
+  `TCP` 列包含 `accepted`/`resfail` (`accepted` 是本端 adopt 的本地 TCP 连接数, `resfail` 是
+  出口解析失败且含在 `connfail` 内), `ENTRY` 列包含 `conns`/`reject`/`ctlbad`/`deliverfail`,
+  均与周期日志同源. `ga watch --once`
   是实时快照: 实例头行带 `cpu` / `mem` (CPU 约 1 秒窗口, MEM 当前 RSS), `rtt` 用瞬时值,
   `mdev` 用 16 样本 `rtt_mdev_ms`; `--once --recent-average` 改打 `--log-ms` 窗口平均值
   (`rtt` 窗口平均, `mdev` 窗口标准差, UP/DOWN 窗口平均, `cpu`/`mem` 窗口平均,
@@ -405,8 +408,8 @@ ga watch --chart-window 300                             # 图表时间窗 10..60
 - **`DETAIL`**: 周期计数日志字段的完整视图 (仅终端足够宽且高时显示). 列宽与行高都按当前
   内容动态测量并贪心分配, 不写死列宽/行数/宽度阈值: 终端高度 <= 30 时只允许 6 行紧凑档
   (4 行内容 + 上下边框, 120x30 即是), 展示核心 `RELAY` / `TCP` / `CARRIER` 字段并显示 `compact`.
-  紧凑档放不下时按组内优先级从低到高隐藏字段: `RELAY` 为 `flows > up > down > bad > trunc > expired > unres > sendfail > bindfail`;
-  `TCP` 为 `active > win > tx > rx > open > fail > timeout > full > retx > wlim > throttle > bad > txsfail > connfail > ack > idle > rst > fderr > fast`;
+  紧凑档放不下时按组内优先级从低到高隐藏字段: `RELAY` 为 `flows > up > down > bad > trunc > expired > evict > unres > dnsdrop > sendfail > bindfail`;
+  `TCP` 为 `active > win > tx > rx > open > fail > timeout > full > retx > wlim > throttle > bad > txsfail > connfail > resfail > accepted > ack > idle > rst > fderr > fast`;
   `CARRIER` 为 carrier 类型 > `FEC` > `rtt` > `hbloss` > `rx` > `dlv` > `tx` > `txfail` > `bad` > `trunc` > `jit` > `pace` > `blk`.
   被隐藏字段的小组末尾以一个空格接字面量 `...` (muted 样式, 参与动态宽高计算);
   三个小组合计隐藏超过 20% 字段时 (按当前字段总数动态计算, 严格大于 20%) 隐藏整个 `DETAIL`,

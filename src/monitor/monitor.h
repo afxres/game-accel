@@ -13,7 +13,7 @@
 namespace ga::monitor {
 
 constexpr std::uint32_t kMagic = 0x47415731u;  // "GAW1"
-constexpr std::uint32_t kProtoVersion = 15;
+constexpr std::uint32_t kProtoVersion = 16;
 constexpr std::size_t kMaxWorkers = 64;
 constexpr std::size_t kBuildMax = 32;
 
@@ -87,8 +87,16 @@ struct SlotSnapshot {
   std::uint64_t relay_sendfail = 0;
   std::uint64_t relay_bindfail = 0;
   std::uint64_t relay_expired = 0;
+  // 流表满按 LRU 淘汰的流数; DNS 等待队列满丢弃的包数 (服务端).
+  std::uint64_t relay_evicted = 0;
+  std::uint64_t relay_dnsdrop = 0;
+  // 回程写给本地入口 socket 失败次数 (客户端, SOCKS5 与静态映射共用).
+  std::uint64_t relay_deliverfail = 0;
   std::uint64_t relay_maps = 0;
   std::uint64_t socks_assoc = 0;
+  std::uint64_t socks_conns = 0;
+  std::uint64_t socks_rejected = 0;
+  std::uint64_t socks_ctlbad = 0;
   std::uint64_t socks_ka_ok = 0;
   std::uint64_t socks_ka_fail = 0;
   std::uint64_t relay_unknown = 0;
@@ -109,6 +117,8 @@ struct SlotSnapshot {
   std::uint64_t tcp_fail = 0;
   std::uint64_t tcp_timeout = 0;
   std::uint64_t tcp_connfail = 0;
+  // 出口目标域名解析失败 (含在 connfail 内).
+  std::uint64_t tcp_resfail = 0;
   std::uint64_t tcp_full = 0;
   std::uint64_t tcp_idle = 0;
   std::uint64_t tcp_tx = 0;

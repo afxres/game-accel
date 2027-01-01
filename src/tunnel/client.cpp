@@ -1462,10 +1462,20 @@ void TunnelClient::sample_stats(std::int64_t tns) {
     ms.relay_bad = relay_bad;
     ms.relay_trunc = relay_truncated;
     ms.relay_expired = flow_expired;
+    ms.relay_evicted = flow_evicted;
+    ms.relay_deliverfail = deliver_failed;
     ms.relay_maps = static_cast<std::uint64_t>(forwards.size());
     ms.socks_assoc = socks5 != nullptr
                          ? static_cast<std::uint64_t>(socks5->associations())
                          : 0;
+    ms.socks_conns = socks5 != nullptr
+                         ? static_cast<std::uint64_t>(socks5->connections())
+                         : 0;
+    ms.socks_rejected =
+        socks5 != nullptr ? static_cast<std::uint64_t>(socks5->rejected()) : 0;
+    ms.socks_ctlbad = socks5 != nullptr
+                          ? static_cast<std::uint64_t>(socks5->control_bad())
+                          : 0;
     ms.socks_ka_ok = socks5 != nullptr ? socks5->keepalive_ok() : 0;
     ms.socks_ka_fail = socks5 != nullptr ? socks5->keepalive_fail() : 0;
     ms.relay_unknown = relay_unknown;

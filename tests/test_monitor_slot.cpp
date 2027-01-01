@@ -247,6 +247,8 @@ TEST_SUITE("monitor_slot") {
         12345);
     CHECK(s.tcp_ka_ok == 1);
     CHECK(s.tcp_ka_fail == 1);
+    CHECK(s.tcp_accepted == 2);
+    CHECK(s.tcp_resfail == mgr.stats().resolve_fail);
   }
 
   TEST_CASE("make_monitor_slot maps floss scale and long RTT sigma") {

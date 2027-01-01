@@ -1468,7 +1468,15 @@ TEST_CASE("watch render: detail keeps 6 lines at 120x30 and covers log fields") 
   s.tcp_unk = 3;
   s.tcp_fast = 1;
   s.tcp_bo = 1;
+  s.tcp_accepted = 6;
+  s.tcp_resfail = 5;
   s.socks_assoc = 2;
+  s.socks_conns = 3;
+  s.socks_rejected = 1;
+  s.socks_ctlbad = 2;
+  s.relay_evicted = 6;
+  s.relay_dnsdrop = 7;
+  s.relay_deliverfail = 8;
   s.relay_maps = 2;
   s.relay_unknown = 3;
   s.rx_outer_bad = 4;
@@ -1537,9 +1545,11 @@ TEST_CASE("watch render: detail keeps 6 lines at 120x30 and covers log fields") 
        {"rx 1.2k", "dlv 12k", "gso 5", "retxB 10", "dup 2", "up 1.50M",
         "down 7.50M", "vol 3.00GB/5.00GB", "mdev 4.6ms", "closs 1.0%",
         "rloss 2.0%", "ploss 3.0%", "tcp", "tx 1.2M", "rx 4.3M", "ack 12",
-        "rst 1/2", "unk 3", "fast 1", "bo 1", "g 20.0M", "assoc 2", "maps 2",
-        "noflow 3", "outer 4", "pad 5", "tcp-fwd maps 2", "accepted 4",
-        "acceptfail 1", "started 1", "promoted 2", "fallback 3", "loss 0.50%",
+        "rst 1/2", "unk 3", "fast 1", "bo 1", "g 20.0M", "accepted 6",
+        "resfail 5", "assoc 2", "conns 3", "reject 1", "ctlbad 2", "evict 6",
+        "dnsdrop 7", "deliverfail 8", "maps 2", "noflow 3", "outer 4", "pad 5",
+        "tcp-fwd maps 2", "accepted 4", "acceptfail 1", "started 1",
+        "promoted 2", "fallback 3", "loss 0.50%",
         "amp 1.25x", "red 1/6", "crit 0/3", "dlv 9/10", "blkmiss 1.50%",
         "critdlv 5/5", "hold 4.00ms", "gap 0.40ms", "shard 70", "fb 20",
         "mchg 1+2", "rxm 1/0", "rxblk 9", "lost 1", "auth 1", "clamp 2",
@@ -1675,14 +1685,18 @@ TEST_CASE("watch render: detail alarm fields follow bold policy") {
       {"bad", "0", 252, "1", 220, false},
       {"trunc", "0", 252, "2", 220, false},
       {"expired", "0", 252, "3", 220, false},
+      {"evict", "0", 252, "36", 220, false},
       {"unres", "0", 252, "4", 220, false},
+      {"dnsdrop", "0", 252, "37", 220, false},
       {"sendfail", "0", 252, "5", 220, false},
       {"bindfail", "0", 252, "6", 220, false},
       // TCP 普通告警.
+      {"accepted", "0", 252, "42", 252, false},
       {"fail", "0", 252, "7", 220, false},
       {"timeout", "0", 252, "8", 220, false},
       {"full", "0", 252, "9", 220, false},
       {"connfail", "0", 252, "10", 220, false},
+      {"resfail", "0", 252, "38", 220, false},
       {"retx", "0/0", 252, "11/2K", 220, false},
       {"wlim", "0", 252, "12", 220, false},
       {"throttle", "0", 252, "13", 220, false},
@@ -1715,11 +1729,15 @@ TEST_CASE("watch render: detail alarm fields follow bold policy") {
       {"cong", "0ms", 252, "29ms", 220, false},
       {"drop", "0/0", 252, "30/31", 220, false},
       // ENTRY 普通告警.
+      {"conns", "0", 252, "43", 252, false},
       {"ka", "2/0", 252, "4/1", 220, false},
+      {"reject", "0", 252, "39", 220, false},
+      {"ctlbad", "0", 252, "40", 220, false},
       {"noflow", "0", 252, "32", 220, false},
       {"outer", "0", 252, "33", 220, false},
       {"pad", "0", 252, "34", 220, false},
       {"acceptfail", "0", 252, "35", 220, false},
+      {"deliverfail", "0", 252, "41", 220, false},
   };
 
   auto detail_lines = [](const std::vector<std::string>& lines) {
@@ -1778,12 +1796,20 @@ TEST_CASE("watch render: detail alarm fields follow bold policy") {
   s.relay_unresolved = 4;
   s.relay_sendfail = 5;
   s.relay_bindfail = 6;
+  s.relay_evicted = 36;
+  s.relay_dnsdrop = 37;
+  s.relay_deliverfail = 41;
+  s.socks_conns = 43;
+  s.socks_rejected = 39;
+  s.socks_ctlbad = 40;
   s.tcp_max = 96;
   s.tcp_active = 96;
+  s.tcp_accepted = 42;
   s.tcp_fail = 7;
   s.tcp_timeout = 8;
   s.tcp_full = 9;
   s.tcp_connfail = 10;
+  s.tcp_resfail = 38;
   s.tcp_retx_frames = 11;
   s.tcp_retx_bytes = 2048;
   s.tcp_wlim = 12;
@@ -1846,12 +1872,20 @@ TEST_CASE("watch render: detail alarm fields follow bold policy") {
   n.relay_unresolved = 0;
   n.relay_sendfail = 0;
   n.relay_bindfail = 0;
+  n.relay_evicted = 0;
+  n.relay_dnsdrop = 0;
+  n.relay_deliverfail = 0;
+  n.socks_conns = 0;
+  n.socks_rejected = 0;
+  n.socks_ctlbad = 0;
   n.tcp_max = 96;
   n.tcp_active = 0;
+  n.tcp_accepted = 0;
   n.tcp_fail = 0;
   n.tcp_timeout = 0;
   n.tcp_full = 0;
   n.tcp_connfail = 0;
+  n.tcp_resfail = 0;
   n.tcp_retx_frames = 0;
   n.tcp_retx_bytes = 0;
   n.tcp_wlim = 0;
@@ -2067,9 +2101,9 @@ TEST_CASE("watch render: short rtt chart keeps thr dots in shared cell") {
     cs.rtt_base_ms = 139.4;
     cs.rtt_thr_ms = 160.2;
   }
-  // 118x45 的画图高为 3 行 (12 个 Braille 点行), RTT/base 与 thr 落在同一个
+  // 118x35 的画图高为 3 行 (12 个 Braille 点行), RTT/base 与 thr 落在同一个
   // 终端格的相邻点行 (thr 优先级 2 低于 RTT 的 3); thr 的点迹仍必须保留.
-  const auto lines = render(conns, 118, 45, 0, 0, 4, false, true, true);
+  const auto lines = render(conns, 118, 35, 0, 0, 4, false, true, true);
   std::string plot;
   std::string first_row;
   bool in_rtt = false;
@@ -2785,7 +2819,10 @@ TEST_CASE("watch render: compact detail trims low priority fields with ellipsis"
   CHECK(detail_all.find("CARRIER") != std::string::npos);
   CHECK(detail_all.find("flows 3/96") != std::string::npos);
   CHECK(detail_all.find("expired 40") != std::string::npos);
-  // RELAY 先隐藏 bindfail/sendfail, 末尾一个空格后显示字面量 ...
+  // RELAY 先隐藏新增的低优先级字段, 再隐藏 bindfail/sendfail; 既有核心字段
+  // expired 保持可见. 被隐藏组末尾一个空格后显示字面量 ...
+  CHECK(detail_all.find("evict") == std::string::npos);
+  CHECK(detail_all.find("dnsdrop") == std::string::npos);
   CHECK(detail_all.find("bindfail") == std::string::npos);
   CHECK(detail_all.find("sendfail") == std::string::npos);
   CHECK(detail_all.find(" ...") != std::string::npos);
@@ -2861,8 +2898,8 @@ TEST_CASE("watch render: overview scrollbar caps at 4 and relaxes when clean") {
     five_small.push_back(make_client("cli-" + std::to_string(i + 1)));
   }
   const auto wide =
-      render(five_small, 120, 30, 1, 0, 0, false, false, true);
-  CHECK(line_widths_ok(wide, 120));
+      render(five_small, 140, 30, 1, 0, 0, false, false, true);
+  CHECK(line_widths_ok(wide, 140));
   REQUIRE(wide.size() == 30);
   CHECK(wide[1].find("1-4/5") == std::string::npos);
   CHECK(wide[10].find("FOCUS") != std::string::npos);
@@ -2880,7 +2917,7 @@ TEST_CASE("watch render: overview scrollbar caps at 4 and relaxes when clean") {
       detail_top = i;
     }
     if (wide[static_cast<std::size_t>(i)].find(
-            "120x30  redraw 300ms  data 2000ms") != std::string::npos) {
+            "140x30  redraw 300ms  data 2000ms") != std::string::npos) {
       footer = i;
     }
   }
