@@ -19,6 +19,7 @@ using ga::net::CaresResolver;
 using ga::net::DnsAnswer;
 using ga::net::kDefaultDnsServers;
 using ga::net::order_domain_candidates;
+using ga::net::PeerResolver;
 using ga::net::resolve_hosts_sync;
 using ga::net::validate_dns_servers;
 
@@ -354,4 +355,54 @@ TEST_CASE("dns resolver: timeout and in-flight cap") {
   drive_resolver(&resolver, &answers, 1000);
   REQUIRE(!answers.empty());
   CHECK_FALSE(answers.front().ok);
+}
+
+TEST_CASE("peer resolver: non-blocking steps for literals and hostnames") {
+  ga::test::MockDnsServer server;
+  REQUIRE(server.ok());
+  server.set_a("peer.test", {"203.0.113.9"});
+
+  PeerResolver literal("127.0.0.1:1234", 80, server.servers_csv());
+  CHECK(literal.start(ga::util::steady_ns()) == PeerResolver::Status::kOk);
+  CHECK(ga::net::format_addr(literal.addr()) == "127.0.0.1:1234");
+  CHECK(server.queries() == 0);
+
+  PeerResolver bad("peer.test:abc", 80, server.servers_csv());
+  CHECK(bad.start(ga::util::steady_ns()) == PeerResolver::Status::kFailed);
+
+  auto drive = [](PeerResolver* r) {
+    const std::int64_t deadline =
+        ga::util::steady_ns() + static_cast<std::int64_t>(2000) * kMs;
+    PeerResolver::Status st = r->finish();
+    while (st == PeerResolver::Status::kPending &&
+           ga::util::steady_ns() < deadline) {
+      std::vector<pollfd> fds;
+      r->append_pollfds(&fds);
+      const std::int64_t now = ga::util::steady_ns();
+      const std::int64_t d = r->next_deadline_ns(now);
+      int timeout_ms = 20;
+      if (d <= now) {
+        timeout_ms = 0;
+      } else if (d < now + 20 * kMs) {
+        timeout_ms = static_cast<int>((d - now + 999'999) / 1'000'000);
+      }
+      (void)::poll(fds.empty() ? nullptr : fds.data(), fds.size(),
+                   timeout_ms);
+      const std::int64_t after = ga::util::steady_ns();
+      r->process_poll(fds, after);
+      st = r->finish();
+    }
+    return st;
+  };
+
+  PeerResolver name("peer.test:5678", 80, server.servers_csv());
+  REQUIRE(name.start(ga::util::steady_ns()) == PeerResolver::Status::kPending);
+  CHECK(drive(&name) == PeerResolver::Status::kOk);
+  CHECK(ga::net::format_addr(name.addr()) == "203.0.113.9:5678");
+  CHECK(server.queries() > 0);
+
+  PeerResolver missing("missing.test", 80, server.servers_csv());
+  REQUIRE(missing.start(ga::util::steady_ns()) ==
+          PeerResolver::Status::kPending);
+  CHECK(drive(&missing) == PeerResolver::Status::kFailed);
 }

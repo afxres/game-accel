@@ -58,9 +58,9 @@ ssh node-b 'sudo install -m755 /tmp/ga /opt/ga/bin/ga'
 不读系统 `resolv.conf` / hosts, 也不保留系统回退; 单次超时 2s, 重试 2 次). 出口侧取
 A/AAAA 候选并按 `--relay-dns-prefer` 排序; 细节见 `docs/DESIGN.md` 的"域名在出口侧解析"一节.
 
-客户端的 `PEER` 可以写域名: `deploy/run.sh` 原样传给 `--peer`, 程序启动时解析一次, 之后
-**每次重连都重新解析** — 服务端换 IP 后不用重启客户端, 开机时 DNS 未就绪的失败由程序自己
-的退避重试吸收, 不再依赖 systemd 的 `Restart=` 拉起.
+客户端的 `PEER` 可以写域名: `deploy/run.sh` 原样传给 `--peer`, 每次建链前都由 c-ares
+异步解析 (不阻塞主线程), **每次重连都重新解析** — 服务端换 IP 后不用重启客户端, 开机时
+DNS 未就绪的失败由程序的退避重试吸收, 不再依赖 systemd 的 `Restart=` 拉起.
 
 日常开发构建与 `selftest` 基线见本文"本地开发构建"一节与 `AGENTS.md` 的"提交前检查"一节.
 

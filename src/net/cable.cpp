@@ -62,7 +62,8 @@ int syn_retry_delay_ms(int attempt) {
   uint64_t jitter = 0;
   if (!random_u64(&jitter)) {
     // 重传抖动不是安全参数: 允许退回单调时钟. ISN 的 secret 是 fail-closed
-    // 的 (RAND 失败时 open() 直接 kEnvBroken), 这里不会把可预测性带进 ISN.
+    // 的 (RAND 失败时 begin_open() 直接 kEnvBroken), 这里不会把可预测性带进
+    // ISN.
     jitter = ga::util::steady_ns_u64();
   }
   return base + static_cast<int>(jitter % 401ULL);
@@ -80,8 +81,9 @@ size_t udp_ip_overhead(const sockaddr_storage* peer) {
 
 class UdpCable final : public Cable {
  public:
-  OpenStatus open(const CableConfig& cfg, std::string* err) override {
+  OpenStatus begin_open(const CableConfig& cfg, std::string* err) override {
     cfg_ = cfg;
+    ready_ = false;
     sock_.set_buffers(cfg.rcvbuf, cfg.rcvbuf);
     if (!sock_.bind(cfg.server ? cfg.port : 0,
                     cfg.server ? cfg.bind : "0.0.0.0")) {
@@ -93,8 +95,19 @@ class UdpCable final : public Cable {
     if (!cfg.server) {
       peer_ = cfg.peer;
     }
+    ready_ = true;
     return OpenStatus::kOk;
   }
+
+  OpenStatus step_open(std::string* err) override {
+    if (!ready_) {
+      *err = "step_open before begin_open";
+      return OpenStatus::kEnvBroken;
+    }
+    return OpenStatus::kOk;
+  }
+
+  std::int64_t next_open_deadline_ns() const override { return kNoDeadlineNs; }
 
   bool send(std::span<const uint8_t> data, const sockaddr_storage& peer,
             std::string* err) override {
@@ -170,15 +183,21 @@ class UdpCable final : public Cable {
   uint64_t rx_ip_bytes_ = 0;
   uint64_t tx_failed_ = 0;
   uint64_t rx_trunc_ = 0;
+  bool ready_ = false;
 };
 
 // ── fakeTCP 线缆 ────────────────────────────────────────────────────────────
 //
-// TCP 三次握手封在 open() 里: 上层从未见过 SYN/SYN|ACK/ACK, 只见到
+// TCP 三次握手封在线缆层: 上层从未见过 SYN/SYN|ACK/ACK, 只见到
 // established 之后的 PSH|ACK payload. 这就是"换线缆不改会话状态机"的那一刀.
 //
+// 建链拆成非阻塞的三段式 (begin_open / step_open / next_open_deadline_ns):
+// 调用方把 fd 放进 poll, 有包或定时器到点就调用 step_open. 旧的同步 open()
+// 那种用 recv(100ms) 循环等 SYN|ACK 的写法已去掉, 默认 10s/15s 的握手窗口
+// 不会卡住调用线程; 建链进度完全由事件和死线推进.
+//
 // 一根线缆是**单条连接**: 一个 TcpMinState 绑一个四元组, 其它四元组的包
-// 在 open/recv 里被丢掉. 多客户端不是把状态机拆成 map(那要重写 Carrier 的
+// 在建链/recv 里被丢掉. 多客户端不是把状态机拆成 map(那要重写 Carrier 的
 // 收发语义), 而是每个 worker 各开一根线缆, 各自认领一个 SYN; BPF 在认领前
 // 只放行 SYN, 认领后钉死该对端的四元组, 所以数据包只会进属主那一个 socket —
 // userspace 仍比较一次四元组, 兜住"包在 filter 收窄之前已经入队"的握手窗口.
@@ -186,55 +205,111 @@ class UdpCable final : public Cable {
 
 class FakeTcpCable final : public Cable {
  public:
-  OpenStatus open(const CableConfig& cfg, std::string* err) override {
+  OpenStatus begin_open(const CableConfig& cfg, std::string* err) override {
     cfg_ = cfg;
+    sm_.reset();
+    open_phase_ = OpenPhase::kIdle;
 
-    ga::carrier::RawTcpConfig rc;
-    rc.max_payload = kMtuPayload;
-    rc.rcvbuf = cfg.rcvbuf;
+    raw_cfg_ = ga::carrier::RawTcpConfig{};
+    raw_cfg_.max_payload = kMtuPayload;
+    raw_cfg_.rcvbuf = cfg.rcvbuf;
     // 跨主机生产流量: 校验和不符的段 (伪造或损坏) 不能进状态机.
     // raw-* 诊断命令不打开这个开关 (回环上有 CHECKSUM_PARTIAL 占位符).
-    rc.verify_checksum = true;
+    raw_cfg_.verify_checksum = true;
     // server 只看目的端口; client 同时按对端端口过滤, 避免把同端口的其它
     // 连接误收进来. BPF 在包进 userspace 之前就滤掉, 这既是正确性也是礼貌:
     // 不过滤的 raw socket 在外部看起来就是一次端口扫描.
     if (cfg.server) {
-      rc.filter_dst_port = cfg.port;
+      raw_cfg_.filter_dst_port = cfg.port;
       // 空闲时只让 SYN 进来. 不收窄的话每个 worker 的 raw socket 都会各收
       // 一份全部数据包 (BPF 只看目的端口), 再在 userspace 按四元组丢掉,
       // CPU 与 --workers 成正比 — 实测 8 worker 服务 1 个客户端时, 复制成本
       // 比真正干活的那一份还高. 收窄到 SYN 后空闲 worker 在核心里就看不到数据.
-      rc.filter_syn_only = true;
+      raw_cfg_.filter_syn_only = true;
     } else {
       // 客户端: 回程包 eth src=对端端口, dst=本地端口. 两个方向都按
       // 四元组建前的已知值过滤; local_port=0 时沿用旧行为 (dst=对端端口).
-      rc.filter_dst_port =
+      raw_cfg_.filter_dst_port =
           cfg.local_port != 0 ? cfg.local_port : port_of(cfg.peer);
-      rc.filter_src_port = port_of(cfg.peer);
+      raw_cfg_.filter_src_port = port_of(cfg.peer);
     }
-    if (!sock_.open(rc, err)) {
+    if (!sock_.open(raw_cfg_, err)) {
       return OpenStatus::kEnvBroken;
     }
 
-    uint64_t secret = 0;
-    if (!random_u64(&secret)) {
+    secret_ = 0;
+    if (!random_u64(&secret_)) {
       *err = "RAND_bytes failed";
+      open_phase_ = OpenPhase::kFailed;
       return OpenStatus::kEnvBroken;
     }
-    ga::carrier::Endpoints ep{};
-    uint32_t initial_syn_seq = 0;
+    ack_timeout_ms_ = (cfg.server && cfg.tcp_ack_timeout_ms > 0 &&
+                       cfg.tcp_ack_timeout_ms < cfg.handshake_timeout_ms)
+                          ? cfg.tcp_ack_timeout_ms
+                          : cfg.handshake_timeout_ms;
 
     if (cfg.server) {
       // 被动端: 等 SYN, 从 SYN 里学自己的地址和对端地址. ISN 依赖四元组,
       // 四元组在 SYN 到达前不存在, 所以状态机只能这时才建.
+      open_deadline_ns_ =
+          ga::util::steady_ns() +
+          static_cast<std::int64_t>(cfg.handshake_timeout_ms) * 1'000'000LL;
+      open_phase_ = OpenPhase::kWaitSyn;
+      return OpenStatus::kInProgress;
+    }
+
+    peer_addr_ = addr_of(cfg.peer);
+    peer_port_ = port_of(cfg.peer);
+    local_addr_ = local_ipv4_for(peer_addr_);
+    if (local_addr_ == 0) {
+      *err = "cannot determine a source address for peer";
+      // 路由/源地址配置问题: 这个对端永远连不上, 重试没有意义.
+      open_phase_ = OpenPhase::kFailed;
+      return OpenStatus::kEnvBroken;
+    }
+    ep_.src_addr = local_addr_;
+    ep_.dst_addr = peer_addr_;
+    ep_.src_port = cfg.local_port != 0 ? cfg.local_port : peer_port_;
+    ep_.dst_port = peer_port_;
+    ga::carrier::TcpMinConfig tc;
+    tc.ep = ep_;
+    tc.mss = kMtuPayload;
+    tc.ack_every_bytes = 8 * kMtuPayload;
+    sm_ = std::make_unique<ga::carrier::TcpMinState>(
+        true, tc,
+        ga::carrier::generate_isn(ep_, secret_, ga::util::steady_ns_u64()),
+        ga::util::steady_ns_u64());
+    if (sm_->begin() != ga::carrier::TcpStep::kSendSyn ||
+        !send_pending_segment(sock_, *sm_, err)) {
+      open_phase_ = OpenPhase::kFailed;
+      return OpenStatus::kEnvBroken;
+    }
+    const std::int64_t now_ns = ga::util::steady_ns();
+    open_deadline_ns_ =
+        now_ns + static_cast<std::int64_t>(ack_timeout_ms_) * 1'000'000LL;
+    next_syn_ns_ =
+        now_ns + static_cast<std::int64_t>(syn_retry_delay_ms(0)) * 1'000'000LL;
+    syn_retries_ = 0;
+    open_phase_ = OpenPhase::kHandshake;
+    return OpenStatus::kInProgress;
+  }
+
+  OpenStatus step_open(std::string* err) override {
+    if (open_phase_ == OpenPhase::kReady) {
+      return OpenStatus::kOk;
+    }
+    if (open_phase_ == OpenPhase::kIdle || open_phase_ == OpenPhase::kFailed) {
+      *err = "step_open before begin_open";
+      return OpenStatus::kEnvBroken;
+    }
+    const std::int64_t now_ns = ga::util::steady_ns();
+    if (now_ns >= open_deadline_ns_) {
+      return open_timeout(err);
+    }
+
+    if (open_phase_ == OpenPhase::kWaitSyn) {
       ga::carrier::ParsedSegment syn;
-      const auto deadline =
-          Clock::now() + std::chrono::milliseconds(cfg.handshake_timeout_ms);
-      bool got_syn = false;
-      while (Clock::now() < deadline) {
-        if (!sock_.recv(&syn, 100)) {
-          continue;
-        }
+      while (sock_.recv(&syn, 0)) {
         if ((syn.flags & ga::carrier::kSyn) == 0 ||
             (syn.flags & ga::carrier::kAck) != 0) {
           continue;  // 半连接之外的包, 不回应 (回什么都会被内核 RST 盖掉)
@@ -243,115 +318,73 @@ class FakeTcpCable final : public Cable {
         // 先认领再建状态机, 保证一个客户端只落到一个 worker 上.
         const sockaddr_storage candidate =
             make_addr(syn.ep.src_addr, syn.ep.src_port);
-        if (cfg.claim_peer != nullptr && !cfg.claim_peer(candidate)) {
+        if (cfg_.claim_peer != nullptr && !cfg_.claim_peer(candidate)) {
           continue;
         }
-        got_syn = true;
+        // 认领之后立刻把 BPF 收窄到这个对端. 必须赶在开状态机与发 SYN-ACK
+        // 之前: 之后收到的 ACK, 数据, RST, SYN 重传都来自同一个四元组, 仍然
+        // 命中; 而别的客户端的数据包从这一刻起在核心里就被丢掉, 不再进本
+        // worker 的收包队列. 收窄失败是环境问题 (setsockopt), 不能带着旧 filter
+        // 继续跑 — 那会退化成"每个 worker 收全部流量", 且面板上看不出来.
+        raw_cfg_.filter_syn_only = false;
+        raw_cfg_.filter_src_addr = syn.ep.src_addr;
+        raw_cfg_.filter_src_port = syn.ep.src_port;
+        if (!sock_.set_filter(raw_cfg_, err)) {
+          open_phase_ = OpenPhase::kFailed;
+          return OpenStatus::kEnvBroken;
+        }
+        peer_addr_ = syn.ep.src_addr;
+        local_addr_ = syn.ep.dst_addr;
+        initial_syn_seq_ = syn.seq;
+        ep_.src_addr = local_addr_;
+        ep_.dst_addr = peer_addr_;
+        ep_.src_port = cfg_.port;
+        ep_.dst_port = syn.ep.src_port;
+        peer_port_ = syn.ep.src_port;
+        ga::carrier::TcpMinConfig tc;
+        tc.ep = ep_;
+        tc.mss = kMtuPayload;
+        // 每个数据片都带满 MTU, 默认 1400 字节阈值下每一帧都触发一个纯 ACK 包,
+        // 单向 1 Gbps 时一半 syscall 和内核收包路径都花在这些 ACK 上. 8 帧回
+        // 一次仍落在主流通告延迟 ACK/大接收卸载的可观察形状内.
+        tc.ack_every_bytes = 8 * kMtuPayload;
+        sm_ = std::make_unique<ga::carrier::TcpMinState>(
+            false, tc,
+            ga::carrier::generate_isn(ep_, secret_, ga::util::steady_ns_u64()),
+            ga::util::steady_ns_u64());
+        // 这一个 SYN 已经在上面被读走了. 状态机必须看到它才会发 SYN|ACK —
+        // 不喂进去的话, 被动端会一直等"下一个 SYN", 而客户端要等 300-700ms
+        // 的重传才把 TCP 握手走完 (实测冷启动 540-640ms 全花在这里).
+        const auto syn_step = sm_->on_inbound(syn, ga::util::steady_ns_u64());
+        if (syn_step != ga::carrier::TcpStep::kSendSynAck ||
+            !send_pending_segment(sock_, *sm_, err)) {
+          *err = "cannot answer the claimed SYN";
+          open_phase_ = OpenPhase::kFailed;
+          return OpenStatus::kNoPeer;
+        }
+        hs_steps_++;
+        open_deadline_ns_ =
+            ga::util::steady_ns() +
+            static_cast<std::int64_t>(ack_timeout_ms_) * 1'000'000LL;
+        open_phase_ = OpenPhase::kHandshake;
         break;
       }
-      if (!got_syn) {
-        *err =
-            "timed out waiting for SYN (peer may be absent, or its kernel "
-            "RST the SYN because no nftables RST-drop rule is installed)";
-        // 这一轮没有对端. 空闲 worker 的常态, 不是环境坏了.
-        return OpenStatus::kNoPeer;
-      }
-      // 认领之后立刻把 BPF 收窄到这个对端. 必须赶在开状态机与发 SYN-ACK
-      // 之前: 之后收到的 ACK, 数据, RST, SYN 重传都来自同一个四元组, 仍然
-      // 命中; 而别的客户端的数据包从这一刻起在核心里就被丢掉, 不再进本
-      // worker 的收包队列. 收窄失败是环境问题 (setsockopt), 不能带着旧 filter
-      // 继续跑 — 那会退化成"每个 worker 收全部流量", 且面板上看不出来.
-      rc.filter_syn_only = false;
-      rc.filter_src_addr = syn.ep.src_addr;
-      rc.filter_src_port = syn.ep.src_port;
-      if (!sock_.set_filter(rc, err)) {
-        return OpenStatus::kEnvBroken;
-      }
-      peer_addr_ = syn.ep.src_addr;
-      local_addr_ = syn.ep.dst_addr;
-      initial_syn_seq = syn.seq;
-      ep.src_addr = local_addr_;
-      ep.dst_addr = peer_addr_;
-      ep.src_port = cfg.port;
-      ep.dst_port = syn.ep.src_port;
-      peer_port_ = syn.ep.src_port;
-      ga::carrier::TcpMinConfig tc;
-      tc.ep = ep;
-      tc.mss = kMtuPayload;
-      // 每个数据片都带满 MTU, 默认 1400 字节阈值下每一帧都触发一个纯 ACK 包,
-      // 单向 1 Gbps 时一半 syscall 和内核收包路径都花在这些 ACK 上. 8 帧回
-      // 一次仍落在主流通告延迟 ACK/大接收卸载的可观察形状内.
-      tc.ack_every_bytes = 8 * kMtuPayload;
-      sm_ = std::make_unique<ga::carrier::TcpMinState>(
-          false, tc,
-          ga::carrier::generate_isn(ep, secret, ga::util::steady_ns_u64()),
-          ga::util::steady_ns_u64());
-      // 这一个 SYN 已经在上面被读走了. 状态机必须看到它才会发 SYN|ACK —
-      // 不喂进去的话, 被动端会一直等"下一个 SYN", 而客户端要等 300-700ms
-      // 的重传才把 TCP 握手走完 (实测冷启动 540-640ms 全花在这里).
-      const auto syn_step = sm_->on_inbound(syn, ga::util::steady_ns_u64());
-      if (syn_step != ga::carrier::TcpStep::kSendSynAck ||
-          !send_pending_segment(sock_, *sm_, err)) {
-        *err = "cannot answer the claimed SYN";
-        return OpenStatus::kNoPeer;
-      }
-      hs_steps_++;
-    } else {
-      peer_addr_ = addr_of(cfg.peer);
-      peer_port_ = port_of(cfg.peer);
-      local_addr_ = local_ipv4_for(peer_addr_);
-      if (local_addr_ == 0) {
-        *err = "cannot determine a source address for peer";
-        // 路由/源地址配置问题: 这个对端永远连不上, 重试没有意义.
-        return OpenStatus::kEnvBroken;
-      }
-      ep.src_addr = local_addr_;
-      ep.dst_addr = peer_addr_;
-      ep.src_port = cfg.local_port != 0 ? cfg.local_port : peer_port_;
-      ep.dst_port = peer_port_;
-      ga::carrier::TcpMinConfig tc;
-      tc.ep = ep;
-      tc.mss = kMtuPayload;
-      tc.ack_every_bytes = 8 * kMtuPayload;
-      sm_ = std::make_unique<ga::carrier::TcpMinState>(
-          true, tc,
-          ga::carrier::generate_isn(ep, secret, ga::util::steady_ns_u64()),
-          ga::util::steady_ns_u64());
-      if (sm_->begin() != ga::carrier::TcpStep::kSendSyn ||
-          !send_pending_segment(sock_, *sm_, err)) {
-        return OpenStatus::kEnvBroken;
+      if (open_phase_ == OpenPhase::kWaitSyn) {
+        return OpenStatus::kInProgress;
       }
     }
 
-    // 共同的收尾循环: 主动端等 SYN|ACK 发 ACK, 被动端等最终 ACK. 两边的
-    // 状态机都由 on_inbound 驱动, 谁发什么完全由 carrier 决定, 这里不猜.
-    const int ack_timeout_ms =
-        (cfg.server && cfg.tcp_ack_timeout_ms > 0 &&
-         cfg.tcp_ack_timeout_ms < cfg.handshake_timeout_ms)
-            ? cfg.tcp_ack_timeout_ms
-            : cfg.handshake_timeout_ms;
-    const auto deadline =
-        Clock::now() + std::chrono::milliseconds(ack_timeout_ms);
-    auto next_syn =
-        Clock::now() + std::chrono::milliseconds(syn_retry_delay_ms(0));
-    int retries = 0;
-    while (!sm_->established() && Clock::now() < deadline) {
-      if (cfg.should_abort != nullptr && cfg.should_abort()) {
+    // 主动端等 SYN|ACK 发 ACK, 被动端等最终 ACK. 两边的状态机都由
+    // on_inbound 驱动, 谁发什么完全由 carrier 决定, 这里不猜.
+    for (;;) {
+      if (cfg_.should_abort != nullptr && cfg_.should_abort()) {
         *err = "aborted during TCP handshake (preempted)";
+        open_phase_ = OpenPhase::kFailed;
         return OpenStatus::kNoPeer;
       }
       ga::carrier::ParsedSegment seg;
-      if (!sock_.recv(&seg, 100)) {
-        if (!cfg.server && !sm_->established() && Clock::now() >= next_syn &&
-            retries < 4) {
-          ++retries;
-          if (!send_pending_segment(sock_, *sm_, err)) {
-            return OpenStatus::kEnvBroken;
-          }
-          next_syn = Clock::now() +
-                     std::chrono::milliseconds(syn_retry_delay_ms(retries));
-        }
-        continue;
+      if (!sock_.recv(&seg, 0)) {
+        break;
       }
       // 认领后 BPF 已经把匹配集合钉死在本会话的四元组上, 这里再比一次是
       // 兜住收窄之前就已经入队的包 (握手窗口), 以及"同 IP 不同源端口"这种
@@ -362,12 +395,8 @@ class FakeTcpCable final : public Cable {
       // 直接入队 (覆盖率构建把这段窗口放大后实测抓到一个客户端读了另一个
       // 客户端端口的 SYN|ACK, 拿别人的 seq 回 ACK, 自己握手 5s 超时).
       if (seg.ep.src_addr != peer_addr_ || seg.ep.src_port != peer_port_ ||
-          seg.ep.dst_addr != local_addr_ || seg.ep.dst_port != ep.src_port) {
+          seg.ep.dst_addr != local_addr_ || seg.ep.dst_port != ep_.src_port) {
         continue;
-      }
-      if (cfg.should_abort != nullptr && cfg.should_abort()) {
-        *err = "aborted during TCP handshake (preempted)";
-        return OpenStatus::kNoPeer;
       }
       if ((seg.flags & ga::carrier::kRst) != 0) {
         if (!sm_->acceptable_rst(seg)) {
@@ -378,37 +407,71 @@ class FakeTcpCable final : public Cable {
         *err =
             "peer sent RST during handshake -- a real socket owns that "
             "port, or the RST-suppression rule is missing on the peer";
+        open_phase_ = OpenPhase::kFailed;
         // 对端行为, 不是本机环境坏了: 客户端退出/重启时它的内核会回 RST.
         // 回池子等下一个 SYN 即可 — 把它当致命错误会让整池退出.
         return OpenStatus::kNoPeer;
       }
-      if (cfg.server && (seg.flags & ga::carrier::kSyn) != 0 &&
-          (seg.flags & ga::carrier::kAck) == 0 && seg.seq != initial_syn_seq) {
+      if (cfg_.server && (seg.flags & ga::carrier::kSyn) != 0 &&
+          (seg.flags & ga::carrier::kAck) == 0 && seg.seq != initial_syn_seq_) {
         *err = "peer restarted TCP handshake with a new SYN";
+        open_phase_ = OpenPhase::kFailed;
         return OpenStatus::kNoPeer;
       }
       const auto step = sm_->on_inbound(seg, ga::util::steady_ns_u64());
       if (step != ga::carrier::TcpStep::kNone) {
         if (!send_pending_segment(sock_, *sm_, err)) {
+          open_phase_ = OpenPhase::kFailed;
           return OpenStatus::kEnvBroken;
         }
         hs_steps_++;
       }
+      if (sm_->established()) {
+        break;
+      }
     }
     if (!sm_->established()) {
-      *err = "TCP handshake timed out";
-      // 对端没走完握手 (掉线/被 RST/路径不通). 回池子, 别带走整池.
-      return OpenStatus::kNoPeer;
+      const std::int64_t after = ga::util::steady_ns();
+      if (after >= open_deadline_ns_) {
+        return open_timeout(err);
+      }
+      if (!cfg_.server && after >= next_syn_ns_ && syn_retries_ < 4) {
+        ++syn_retries_;
+        if (!send_pending_segment(sock_, *sm_, err)) {
+          open_phase_ = OpenPhase::kFailed;
+          return OpenStatus::kEnvBroken;
+        }
+        next_syn_ns_ = after + static_cast<std::int64_t>(
+                                   syn_retry_delay_ms(syn_retries_)) *
+                                   1'000'000LL;
+      }
+      return OpenStatus::kInProgress;
     }
     // 握手完成后再把纯 ACK 在内核滤掉. 状态机仍然照常发纯 ACK (线上形状
     // 不变), 但本端不再为每个对端 ACK 付一次 recvfrom; ack 更新改由对端的
     // 数据段/流 ACK 帧携带. 必须在握手之后, 否则被动端收不到第三次 ACK.
-    rc.filter_drop_pure_ack = true;
-    if (!sock_.set_filter(rc, err)) {
+    raw_cfg_.filter_drop_pure_ack = true;
+    if (!sock_.set_filter(raw_cfg_, err)) {
+      open_phase_ = OpenPhase::kFailed;
       return OpenStatus::kEnvBroken;
     }
     peer_ = make_addr(peer_addr_, peer_port_);
+    open_phase_ = OpenPhase::kReady;
     return OpenStatus::kOk;
+  }
+
+  std::int64_t next_open_deadline_ns() const override {
+    if (open_phase_ == OpenPhase::kWaitSyn) {
+      return open_deadline_ns_;
+    }
+    if (open_phase_ == OpenPhase::kHandshake) {
+      std::int64_t deadline = open_deadline_ns_;
+      if (!cfg_.server && syn_retries_ < 4) {
+        deadline = std::min(deadline, next_syn_ns_);
+      }
+      return deadline;
+    }
+    return kNoDeadlineNs;
   }
 
   bool send(std::span<const uint8_t> data, const sockaddr_storage& peer,
@@ -529,7 +592,7 @@ class FakeTcpCable final : public Cable {
       }
       // 已建立连接上的入向 RST 不可信: 它在记录层 AEAD 之外, 没有认证,
       // 中间盒 (NAT 超时, 防火墙 idle 清理, IDS 误判) 都能伪造. 丢掉它,
-      // 判活交给 last_rx_ns + idle 超时; 握手期的 RST 仍然致命 (见 open()).
+      // 判活交给 last_rx_ns + idle 超时; 握手期的 RST 仍然致命 (见建链状态机).
       if ((seg.flags & ga::carrier::kRst) != 0) {
         if (!rst_noted_) {
           rst_noted_ = true;
@@ -616,9 +679,33 @@ class FakeTcpCable final : public Cable {
   // 通告 MSS 1448, 发数据时带着 timestamps 也不超过 1500 字节.
   static constexpr size_t kMtuPayload = 1448;
 
+  enum class OpenPhase { kIdle, kWaitSyn, kHandshake, kReady, kFailed };
+
+  OpenStatus open_timeout(std::string* err) {
+    if (open_phase_ == OpenPhase::kWaitSyn) {
+      *err =
+          "timed out waiting for SYN (peer may be absent, or its kernel "
+          "RST the SYN because no nftables RST-drop rule is installed)";
+    } else {
+      *err = "TCP handshake timed out";
+    }
+    // 对端没走完握手 (掉线/被 RST/路径不通). 回池子, 别带走整池.
+    open_phase_ = OpenPhase::kFailed;
+    return OpenStatus::kNoPeer;
+  }
+
   ga::carrier::RawTcpSocket sock_;
   std::unique_ptr<ga::carrier::TcpMinState> sm_;
+  ga::carrier::RawTcpConfig raw_cfg_{};
   CableConfig cfg_{};
+  ga::carrier::Endpoints ep_{};
+  OpenPhase open_phase_ = OpenPhase::kIdle;
+  std::int64_t open_deadline_ns_ = 0;
+  std::int64_t next_syn_ns_ = 0;
+  int ack_timeout_ms_ = 0;
+  int syn_retries_ = 0;
+  uint32_t initial_syn_seq_ = 0;
+  uint64_t secret_ = 0;
   uint32_t local_addr_ = 0;
   uint32_t peer_addr_ = 0;
   uint16_t peer_port_ = 0;

@@ -29,14 +29,16 @@ enum class CableKind { kUdp, kFakeTcp };
 inline constexpr std::int64_t kNoDeadlineNs =
     std::numeric_limits<std::int64_t>::max();
 
-// open() 的结果分类: kNoPeer 是空闲 worker 的常态 (回池子等下一个 SYN),
-// kEnvBroken 是本地环境问题 (整池退出). 分类只能由 cable 层给; 历史教训是
+// 建链的结果分类: kNoPeer 是空闲 worker 的常态 (回池子等下一个 SYN),
+// kEnvBroken 是本地环境问题 (整池退出); kInProgress 只表示非阻塞握手还在
+// 进行中, 由调用方 poll + step_open 推进. 分类只能由 cable 层给; 历史教训是
 // 曾用错误文案字符串匹配, 一个 worker 的失败把整池带走 (见 docs/PITFALLS.md
 // 的"致命性误判"一节).
 enum class OpenStatus {
   kOk = 0,
-  kNoPeer,     // 对端行为: 没等到 SYN / 握手超时 / 握手期间被 RST — 重试即可
-  kEnvBroken,  // 本地环境: socket / bind / BPF / 权限 / 源地址选择 — 致命
+  kInProgress,  // 非阻塞建链进行中, 由调用方用 poll + step_open 推进
+  kNoPeer,      // 对端行为: 没等到 SYN / 握手超时 / 握手期间被 RST — 重试即可
+  kEnvBroken,   // 本地环境: socket / bind / BPF / 权限 / 源地址选择 — 致命
 };
 
 // 解析 "--cable udp|faketcp". 失败时 err 写清楚合法的取值.
@@ -78,8 +80,8 @@ struct CableConfig {
   // 只用于 server; client 侧为空.
   std::function<bool(const sockaddr_storage&)> claim_peer;
 
-  // 服务端在等三次握手完成期间检查是否已被新连接抢占; 返回 true 时立即退出
-  // open(), 不再向旧连接重发 SYN|ACK.
+  // 服务端在建链期间检查是否已被新连接抢占; 返回 true 时立即退出, 不再向
+  // 旧连接重发 SYN|ACK.
   std::function<bool()> should_abort;
 };
 
@@ -90,10 +92,16 @@ class Cable {
   Cable(const Cable&) = delete;
   Cable& operator=(const Cable&) = delete;
 
-  // 建底层 socket. UDP 只是 bind; fakeTCP 还要完成三次握手, 期间会阻塞
-  // 到 handshake_timeout_ms. 失败时 err 写明原因 (含缺权/被 RST 的提示),
+  // 非阻塞建链. begin_open() 建立底层 socket 并启动握手: UDP 直接回 kOk;
+  // fakeTCP 回 kInProgress, 调用方把 fd() 放进 poll, 在 fd 可读或
+  // next_open_deadline_ns() 到期时调用 step_open() 推进, 直到返回 kOk 或
+  // kNoPeer/kEnvBroken. 失败时 err 写明原因 (含缺权/被 RST 的提示),
   // 返回值给出分类: kNoPeer 只是这一轮没对端, kEnvBroken 才是致命的.
-  virtual OpenStatus open(const CableConfig& cfg, std::string* err) = 0;
+  virtual OpenStatus begin_open(const CableConfig& cfg, std::string* err) = 0;
+  virtual OpenStatus step_open(std::string* err) = 0;
+  // 建链期间的下一个定时器到期时刻 (SYN 重传 / 握手超时). 不在建链中时
+  // 返回 kNoDeadlineNs.
+  virtual std::int64_t next_open_deadline_ns() const = 0;
 
   // 发一帧. peer 在 UDP 下是实际目的地址; 在 fakeTCP 下已被握手固定,
   // 传入不同地址会被拒绝 (而不是静默发去别处).

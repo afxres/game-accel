@@ -276,7 +276,15 @@ ga::net::OpenStatus ServerSession::open_cable() {
   // 行为 (RST, 握手超时, 源地址) 因此被判成致命 — 客户端退出时内核回的 RST
   // 落进握手窗口, 8 个 worker 全退, 整个服务端消失 (见 docs/PITFALLS.md 的
   // "致命性误判"一节).
-  const auto opened = cable->open(ccfg, &err);
+  ga::net::OpenStatus opened = cable->begin_open(ccfg, &err);
+  while (opened == ga::net::OpenStatus::kInProgress) {
+    pollfd pfd{cable->fd(), POLLIN, 0};
+    const std::int64_t now = steady_ns();
+    const std::int64_t deadline =
+        earlier(cable->next_open_deadline_ns(), now + 100'000'000);
+    (void)::poll(&pfd, 1, wait_ms_until(deadline, now));
+    opened = cable->step_open(&err);
+  }
   if (opened == ga::net::OpenStatus::kEnvBroken) {
     std::fprintf(stderr, "[srv%d] cable open failed: %s\n", wid, err.c_str());
   }
@@ -1588,7 +1596,7 @@ int cmd_tunnel_server(int argc, char** argv, const char* build_rev) {
         }
         // 刚放掉对端的槽就立刻再抢同一个 SYN 没有意义; 给内核一点时间把
         // 上一会话的尾包收干净.
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        wait_timeout_ms(50);
       }
     });
   }

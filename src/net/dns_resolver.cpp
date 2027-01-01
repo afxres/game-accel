@@ -517,6 +517,122 @@ void CaresResolver::drain(std::vector<DnsAnswer>* out) {
   impl_->answers.clear();
 }
 
+PeerResolver::PeerResolver(std::string spec, uint16_t default_port,
+                           std::string servers_csv)
+    : spec_(std::move(spec)),
+      default_port_(default_port),
+      servers_csv_(std::move(servers_csv)) {
+  if (parse_addr(spec_, default_port_, &literal_)) {
+    has_literal_ = true;
+  } else {
+    std::string host = spec_;
+    uint16_t port = default_port_;
+    const auto colon = spec_.rfind(':');
+    if (colon != std::string::npos) {
+      host = spec_.substr(0, colon);
+      const char* begin = spec_.c_str() + colon + 1;
+      const char* end = spec_.c_str() + spec_.size();
+      unsigned v = 0;
+      const auto rc = std::from_chars(begin, end, v);
+      if (rc.ec != std::errc{} || rc.ptr != end || v == 0 || v > 65535) {
+        invalid_ = true;
+        return;
+      }
+      port = static_cast<uint16_t>(v);
+    }
+    if (host.empty()) {
+      invalid_ = true;
+      return;
+    }
+    if (parse_ip_literal(host, port, &literal_)) {
+      has_literal_ = true;
+      port_ = port;
+      return;
+    }
+    host_ = std::move(host);
+    port_ = port;
+  }
+  if (has_literal_) {
+    if (literal_.ss_family == AF_INET) {
+      port_ = ntohs(reinterpret_cast<const sockaddr_in*>(&literal_)->sin_port);
+    } else if (literal_.ss_family == AF_INET6) {
+      port_ =
+          ntohs(reinterpret_cast<const sockaddr_in6*>(&literal_)->sin6_port);
+    }
+  }
+}
+
+PeerResolver::Status PeerResolver::start(std::int64_t now_ns) {
+  if (started_) {
+    return resolver_ == nullptr ? (has_literal_ ? Status::kOk : Status::kFailed)
+                                : Status::kPending;
+  }
+  started_ = true;
+  if (invalid_) {
+    return Status::kFailed;
+  }
+  if (has_literal_) {
+    addr_ = literal_;
+    return Status::kOk;
+  }
+  resolver_ = std::make_unique<CaresResolver>(servers_csv_, 1);
+  if (!resolver_->valid()) {
+    return Status::kFailed;
+  }
+  if (resolver_->submit(host_, false, true, now_ns) ==
+      CaresResolver::Submit::kBusy) {
+    return Status::kFailed;
+  }
+  return Status::kPending;
+}
+
+void PeerResolver::append_pollfds(std::vector<pollfd>* out) const {
+  if (resolver_ != nullptr) {
+    resolver_->append_pollfds(out);
+  }
+}
+
+void PeerResolver::process_poll(const std::vector<pollfd>& poll_fds,
+                                std::int64_t now_ns) {
+  if (resolver_ != nullptr) {
+    resolver_->process_poll(poll_fds, now_ns);
+  }
+}
+
+PeerResolver::Status PeerResolver::finish() {
+  if (has_literal_) {
+    return Status::kOk;
+  }
+  if (resolver_ == nullptr) {
+    return Status::kFailed;
+  }
+  std::vector<DnsAnswer> answers;
+  resolver_->drain(&answers);
+  if (answers.empty()) {
+    return Status::kPending;
+  }
+  const DnsAnswer& answer = answers.front();
+  if (!answer.ok || answer.addrs.empty()) {
+    return Status::kFailed;
+  }
+  addr_ = answer.addrs.front();
+  if (addr_.ss_family == AF_INET) {
+    reinterpret_cast<sockaddr_in*>(&addr_)->sin_port = htons(port_);
+  } else if (addr_.ss_family == AF_INET6) {
+    reinterpret_cast<sockaddr_in6*>(&addr_)->sin6_port = htons(port_);
+  } else {
+    return Status::kFailed;
+  }
+  return Status::kOk;
+}
+
+std::int64_t PeerResolver::next_deadline_ns(std::int64_t now_ns) const {
+  if (resolver_ == nullptr) {
+    return std::numeric_limits<std::int64_t>::max();
+  }
+  return resolver_->next_deadline_ns(now_ns);
+}
+
 bool resolve_hosts_sync(const std::string& host, std::uint16_t port,
                         bool prefer_v6, bool ipv4_only,
                         const std::string& servers_csv,

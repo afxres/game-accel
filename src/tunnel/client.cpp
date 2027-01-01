@@ -27,7 +27,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -45,6 +44,7 @@
 #include "monitor/hub.h"
 #include "net/accept_gate.h"
 #include "net/cable.h"
+#include "net/dns_resolver.h"
 #include "net/flow_table.h"
 #include "net/forward_spec.h"
 #include "net/probe_gate.h"
@@ -97,6 +97,9 @@ class TunnelClient {
   std::uint32_t flow_for(std::uint32_t ingress, const sockaddr_storage& src,
                          std::int64_t tns);
   void wait_for_local_request();
+  bool resolve_peer_async(sockaddr_storage* out);
+  ga::net::OpenStatus open_cable_async(const ga::net::CableConfig& cfg,
+                                       std::string* out_err);
   std::uint64_t next_init_ts_ns();
 
   void init_session_state();
@@ -484,12 +487,17 @@ void TunnelClient::wait_for_local_request() {
     if (socks5 != nullptr) {
       socks5->append_pollfds(&fds);
     }
-    const int n = ::poll(fds.data(), fds.size(), -1);
+    // 不设无限超时: 等待状态也要周期性醒来检查信号/退出路径, 不能把线程
+    // 永远钉死在 poll(-1) 上.
+    const int n = ::poll(fds.data(), fds.size(), kMaxIdleWaitMs);
     if (n < 0) {
       if (errno == EINTR) {
         continue;
       }
       return;  // poll 坏到这个程度, 交给下一轮尝试去报错
+    }
+    if (n == 0) {
+      continue;
     }
     if (socks5 != nullptr) {
       socks5->poll(steady_ns());
@@ -507,6 +515,43 @@ void TunnelClient::wait_for_local_request() {
       }
     }
   }
+}
+
+bool TunnelClient::resolve_peer_async(sockaddr_storage* out) {
+  ga::net::PeerResolver resolver(
+      args.peer, args.listen_port != 0 ? args.listen_port : 4042,
+      args.dns_servers);
+  auto status = resolver.start(steady_ns());
+  while (status == ga::net::PeerResolver::Status::kPending) {
+    std::vector<pollfd> fds;
+    resolver.append_pollfds(&fds);
+    const std::int64_t now = steady_ns();
+    const int timeout_ms = wait_ms_until(resolver.next_deadline_ns(now), now);
+    (void)::poll(fds.empty() ? nullptr : fds.data(), fds.size(), timeout_ms);
+    const std::int64_t after = steady_ns();
+    resolver.process_poll(fds, after);
+    status = resolver.finish();
+  }
+  if (status != ga::net::PeerResolver::Status::kOk) {
+    return false;
+  }
+  *out = resolver.addr();
+  return true;
+}
+
+ga::net::OpenStatus TunnelClient::open_cable_async(
+    const ga::net::CableConfig& cfg, std::string* out_err) {
+  cable = ga::net::make_cable(cfg.kind);
+  ga::net::OpenStatus opened = cable->begin_open(cfg, out_err);
+  while (opened == ga::net::OpenStatus::kInProgress) {
+    std::vector<pollfd> fds;
+    poll_add(&fds, cable->fd());
+    const std::int64_t now = steady_ns();
+    const int timeout_ms = wait_ms_until(cable->next_open_deadline_ns(), now);
+    (void)::poll(fds.empty() ? nullptr : fds.data(), fds.size(), timeout_ms);
+    opened = cable->step_open(out_err);
+  }
+  return opened;
 }
 
 std::uint64_t TunnelClient::next_init_ts_ns() {
@@ -2132,7 +2177,7 @@ int TunnelClient::run(int argc, char** argv, const char* build_rev) {
       std::printf("\n");
       std::fflush(stdout);
       if (wait_ms > 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+        wait_timeout_ms(wait_ms);
       }
     }
     // 这一轮怎么结束: 探针模式原样退出;
@@ -2142,9 +2187,7 @@ int TunnelClient::run(int argc, char** argv, const char* build_rev) {
     end = SessionEnd::kProbeDone;
     on_demand = false;
 
-    if (!ga::net::resolve_peer(args.peer,
-                               args.listen_port != 0 ? args.listen_port : 4042,
-                               args.dns_servers, &dst)) {
+    if (!resolve_peer_async(&dst)) {
       std::fprintf(stderr, "cannot resolve peer: %s (DNS?)\n",
                    args.peer.c_str());
       if (!local_ingress) {
@@ -2171,11 +2214,10 @@ int TunnelClient::run(int argc, char** argv, const char* build_rev) {
             : 0;
     ccfg.peer = dst;
     ccfg.handshake_timeout_ms = args.timeout_ms;
-    cable = ga::net::make_cable(kind);
     std::printf("tunnel client: opening %s -> %s ...\n",
                 ga::net::cable_name(kind), args.peer.c_str());
     std::fflush(stdout);
-    const auto opened = cable->open(ccfg, &err);
+    const auto opened = open_cable_async(ccfg, &err);
     if (opened != ga::net::OpenStatus::kOk) {
       std::fprintf(stderr, "cable open failed: %s\n", err.c_str());
       if (opened == ga::net::OpenStatus::kEnvBroken || !local_ingress) {

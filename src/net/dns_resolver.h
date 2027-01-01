@@ -68,7 +68,40 @@ class CaresResolver {
   std::unique_ptr<Impl> impl_;
 };
 
-// 同步解析, 仅供非事件循环路径 (客户端重连的 --peer, socks-probe 工具).
+// 一次 --peer 地址解析的分步操作: 字面地址立即完成, 域名交给 CaresResolver.
+// 调用方把 append_pollfds 的 fd 放进 poll, 每轮 poll 后调用 process_poll,
+// 再调用 finish 取结果; 超时由 next_deadline_ns 给出. 全程不阻塞调用线程.
+class PeerResolver {
+ public:
+  enum class Status { kPending, kOk, kFailed };
+
+  PeerResolver(std::string spec, uint16_t default_port,
+               std::string servers_csv);
+
+  Status start(std::int64_t now_ns);
+  void append_pollfds(std::vector<pollfd>* out) const;
+  void process_poll(const std::vector<pollfd>& poll_fds, std::int64_t now_ns);
+  Status finish();
+  std::int64_t next_deadline_ns(std::int64_t now_ns) const;
+
+  const sockaddr_storage& addr() const { return addr_; }
+
+ private:
+  std::string spec_;
+  uint16_t default_port_ = 0;
+  std::string servers_csv_;
+  bool invalid_ = false;
+  bool has_literal_ = false;
+  bool started_ = false;
+  sockaddr_storage literal_{};
+  std::string host_;
+  uint16_t port_ = 0;
+  sockaddr_storage addr_{};
+  std::unique_ptr<CaresResolver> resolver_;
+};
+
+// 同步解析, 仅供非事件循环路径 (CLI 工具/单测); 数据面与客户端控制面用
+// PeerResolver 或 CaresResolver 分步驱动.
 // 内部创建临时 channel 并用 poll 驱动 c-ares 完成; 上游列表/超时语义与
 // 异步版一致.
 bool resolve_hosts_sync(const std::string& host, std::uint16_t port,

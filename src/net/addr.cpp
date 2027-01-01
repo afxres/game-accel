@@ -2,8 +2,10 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdio>
 
 namespace ga::net {
@@ -22,7 +24,8 @@ std::uint32_t local_ipv4_for(std::uint32_t dst) {
   if ((dst >> 24) == 127u) {
     return 0x7f000001u;
   }
-  const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  const int fd =
+      ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   if (fd < 0) {
     return 0;
   }
@@ -31,7 +34,19 @@ std::uint32_t local_ipv4_for(std::uint32_t dst) {
   d.sin_port = htons(9);
   d.sin_addr.s_addr = htonl(dst);
   std::uint32_t out = 0;
-  if (::connect(fd, reinterpret_cast<const sockaddr*>(&d), sizeof(d)) == 0) {
+  const int rc =
+      ::connect(fd, reinterpret_cast<const sockaddr*>(&d), sizeof(d));
+  if (rc == 0 || errno == EINPROGRESS) {
+    if (rc != 0) {
+      // 非阻塞 UDP connect 正常立即完成; 若内核仍报进行中, 只做一次
+      // 零超时 poll, 绝不在这里等待.
+      pollfd p{fd, POLLOUT, 0};
+      if (::poll(&p, 1, 0) <= 0 ||
+          (p.revents & (POLLOUT | POLLERR | POLLHUP)) == 0) {
+        ::close(fd);
+        return 0;
+      }
+    }
     sockaddr_in self{};
     socklen_t len = sizeof(self);
     if (::getsockname(fd, reinterpret_cast<sockaddr*>(&self), &len) == 0) {

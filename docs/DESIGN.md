@@ -33,7 +33,8 @@
 
 `crypto/` 只认"一块不透明的字节块", 它不知道 UDP, 不知道 fakeTCP, 不知道 FEC. 换线缆的全部实现
 就是换一个 socket 传同一块字节, 会话状态机一行都不动 — `net/cable.*` 把这件事做成了两个同形实现:
-`UdpCable` 只透传, `FakeTcpCable` 把三次握手关进 `open()`. `carrier/` 因此一行没改.
+`UdpCable` 只透传, `FakeTcpCable` 把三次握手封装在线缆层, 用非阻塞的
+`begin_open`/`step_open` 状态机推进. `carrier/` 因此一行没改.
 
 `tcp_state` 只做三件事: 三次握手 (含 MSS/Window Scale/SACK/Timestamps), seq/ack 双向推进,
 把载荷包进 PSH|ACK 段.
@@ -94,7 +95,7 @@ src/net/tcp_keepalive.*      真实 TCP 连接的内核 keepalive 参数封装
 src/net/flow_table.h         流表的淘汰策略 (LRU 与空闲超时判定; 纯策略, 可单测)
 src/net/accept_gate.*        多客户端接入闸门: 按对端认领槽位, 同源 IP 限制未认证并发, 静默槽抢占
 src/net/probe_gate.h         rekey 探针的固定窗口配额门 (50ms 窗口内最多 8 次)
-src/net/cable.*              线缆抽象: UdpCable (透传)/ FakeTcpCable (握手封装在 open 内, 收侧自行交付)
+src/net/cable.*              线缆抽象: UdpCable (透传)/ FakeTcpCable (非阻塞握手状态机, 收侧自行交付)
 src/metrics/loss_monitor.*   观测层: 四个丢包率, 游程聚集度, 倍率控制环 (不依赖网络对象)
 src/crypto/keys.*            EVP 原语封装: HKDF-SHA256, ChaCha20-Poly1305, X25519, PSK 编解码
 src/crypto/record.*          外层头 seed|masked, 帧格式, nonce 推导, 8192 位重放窗口 (先查后提交)
@@ -120,7 +121,7 @@ src/wire/block_link_internal.h  块层内部共享断言/类型
 src/wire/fec_negotiation.*   会话选项: 客户端的 FEC 请求 / 服务端的校验与夹住 / 定长编解码
 src/tunnel/probe.*           PING/PONG 探活载荷编解码与发送
 src/tunnel/exit_relay.*      出口中继流表 / DNS 缓存 / 目标解析 (一条流一个 UDP socket)
-src/net/dns_resolver.*       c-ares 异步 DNS 封装: 上游列表, 超时/重试, 同步/异步解析
+src/net/dns_resolver.*       c-ares 异步 DNS 封装: 上游列表, 超时/重试, --peer 分步解析 (同步封装只给工具/单测)
 src/tunnel/link_metrics.*    链路观测窗口: rtt / 丢包率 / 线速与对账
 src/tunnel/panels.*          [FEC]/[CABLE]/[link]/[tcp] 周期面板打印
 src/tunnel/monitor_slot.*    把运行时计数装进 SlotSnapshot (watch 数据源)
@@ -800,10 +801,13 @@ userspace 的四元组比较保留, 兜住"包在 filter 收窄之前已经入�
 只回池子重试, 且**不打错误日志**. 否则"2 客户端 + 4 worker"的服务端会在 20 秒后把两条活会话
 一起关掉; 八个 worker 每 20 秒刷一次日志还会淹掉真错误.
 
-### open () 的失败分类由 cable 层给, 不靠错误文案
-**结论**: `Cable::open()` 返回 `OpenStatus{kOk,kNoPeer,kEnvBroken}`; `serve_one_client` 返回
+### 线缆建链的错误分类由 cable 层给, 不靠错误文案
+**结论**: `Cable::begin_open()`/`step_open()` 返回
+`OpenStatus{kOk,kInProgress,kNoPeer,kEnvBroken}`; `serve_one_client` 返回
 `ServeResult{kDone,kFatal}`. 只有 `kEnvBroken` (socket/bind/BPF/权限/源地址) 让整池退出,
-`kNoPeer` (没等到 SYN / 握手超时 / 握手被 RST) 静默回池.
+`kNoPeer` (没等到 SYN / 握手超时 / 握手被 RST) 静默回池. `kInProgress` 只是非阻塞握手
+尚未完成: 调用方把 `fd()` 放进 poll, 在可读或 `next_open_deadline_ns()` 到期时调用
+`step_open()`, 不再有阻塞到 `handshake_timeout_ms` 的同步建链.
 **理由**: 失败原因只存在于 cable 层, 载荷层无从判断; 分类必须和"给人看的文案"解耦. 第一版用
 `err.find("timed out waiting for SYN")` 做控制流, 改文案或加分支时不会报错, 只会把八个 worker
 一起带走 (见 `PITFALLS.md` 的"致命性误判"一节). 枚举还让"新增失败点"变成编译期问题.
@@ -1111,6 +1115,12 @@ WireGuard 自己承认"mac2 生效前那波 INIT 照样做 ECDH". 原文: <https
    死线落到过去 — 与上一条同一个症状.
 
 任何往主循环里塞轮询的改动都要重新量这三件事: 空闲 CPU, 中继 RTT, 丢包数.
+
+控制面同样不再有阻塞式等待: fakeTCP 建链由 `begin_open`/`step_open` 分步推进, 客户端
+`--peer` 解析走 `PeerResolver` 分步驱动 c-ares (字面地址立即完成, 域名由 poll 推进),
+重连退避/worker 回池间隔用 `wait_timeout_ms` (内部 `poll(nullptr, 0, ms)`), 本地入口等待
+`wait_for_local_request` 用有界 `poll` 而非 `poll(-1)`. 数据面状态机仍保持原样, 这些改动
+只是把原先占着线程的阻塞点换成可被事件循环/死线推进的原语.
 
 ## 8. 本地实时面板 `ga watch`
 

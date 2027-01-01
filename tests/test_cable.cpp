@@ -34,7 +34,7 @@ TEST_SUITE("cable") {
     REQUIRE(ga::net::parse_addr("127.0.0.1", peer.local_port(), &cfg.peer));
     auto cable = ga::net::make_cable(ga::net::CableKind::kUdp);
     std::string err;
-    REQUIRE(cable->open(cfg, &err) == ga::net::OpenStatus::kOk);
+    REQUIRE(cable->begin_open(cfg, &err) == ga::net::OpenStatus::kOk);
 
     // 先发一帧让对端学到线缆的地址, 再回一个大包 + 一个正常包.
     const std::array<std::uint8_t, 8> hello{};
@@ -97,7 +97,7 @@ TEST_SUITE("cable") {
     bad_cfg.bind = "not-an-ip";
     bad_cfg.port = 0;
     err.clear();
-    CHECK(udp->open(bad_cfg, &err) == OpenStatus::kEnvBroken);
+    CHECK(udp->begin_open(bad_cfg, &err) == OpenStatus::kEnvBroken);
     CHECK(err.find("bind failed") != std::string::npos);
 
     CableConfig cfg;
@@ -106,7 +106,7 @@ TEST_SUITE("cable") {
     REQUIRE(ga::net::parse_addr("127.0.0.1", 9, &cfg.peer));
     auto udp2 = ga::net::make_cable(CableKind::kUdp);
     REQUIRE(udp2 != nullptr);
-    REQUIRE(udp2->open(cfg, &err) == OpenStatus::kOk);
+    REQUIRE(udp2->begin_open(cfg, &err) == OpenStatus::kOk);
     sockaddr_storage weird{};
     weird.ss_family = AF_UNSPEC;
     err.clear();
@@ -121,7 +121,7 @@ TEST_SUITE("cable") {
     cfg6.port = 0;
     auto udp6 = ga::net::make_cable(CableKind::kUdp);
     REQUIRE(udp6 != nullptr);
-    REQUIRE(udp6->open(cfg6, &err) == OpenStatus::kOk);
+    REQUIRE(udp6->begin_open(cfg6, &err) == OpenStatus::kOk);
     sockaddr_storage v6{};
     v6.ss_family = AF_INET6;
     auto* s6 = reinterpret_cast<sockaddr_in6*>(&v6);

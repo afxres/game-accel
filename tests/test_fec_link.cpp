@@ -39,8 +39,15 @@ constexpr std::int64_t kStart = 10'000 * kMs;
 // 只替换 socket. 发片记账, 反馈封装和解析仍走隧道运行时代码.
 class TestCable final : public ga::net::Cable {
  public:
-  ga::net::OpenStatus open(const ga::net::CableConfig&, std::string*) override {
+  ga::net::OpenStatus begin_open(const ga::net::CableConfig&,
+                                 std::string*) override {
     return ga::net::OpenStatus::kOk;
+  }
+  ga::net::OpenStatus step_open(std::string*) override {
+    return ga::net::OpenStatus::kOk;
+  }
+  std::int64_t next_open_deadline_ns() const override {
+    return ga::net::kNoDeadlineNs;
   }
   bool send(std::span<const std::uint8_t> data, const sockaddr_storage&,
             std::string*) override {
