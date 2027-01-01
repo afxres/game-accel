@@ -770,14 +770,19 @@ void TunnelClient::init_session_state() {
               static_cast<unsigned>(ga::crypto::kHandshakeVersion),
               args.fec ? "fec requested" : "passthrough");
   std::printf("  dns-servers: %s\n", args.dns_servers.c_str());
+  std::printf(
+      "  idle %dms  business-idle %dms  rekey %dms  flow-ttl %dms  "
+      "udp-max-flows %d  timeout %dms  probe-max %dKbps\n",
+      args.idle_ms, args.business_idle_ms, args.rekey_ms, args.flow_ttl_ms,
+      args.udp_max_flows, args.timeout_ms, args.probe_max_kbps);
+  std::printf("  feedback %dms  stats %dms  log %dms  sim-loss %.1f%%\n",
+              args.fb_ms, args.stats_ms, args.log_ms, args.sim_loss * 100.0);
   if (args.fec) {
     std::printf(
         "  fec request: k=%d max_m=%d shard_max=%d interleave=%d class=%s "
         "target=%.4g%% crit_gap=%dms\n",
         args.fec_k, args.fec_m, args.shard_max, args.interleave,
         args.relay_class.c_str(), args.fec_target_pct, args.crit_gap_ms);
-    std::printf("  feedback %dms  stats %dms  log %dms  sim-loss %.1f%%\n",
-                args.fb_ms, args.stats_ms, args.log_ms, args.sim_loss * 100.0);
   }
   std::fflush(stdout);
 }

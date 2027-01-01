@@ -224,10 +224,11 @@ fakeTCP 的 CABLE 行不打印 `trunc`; `retx`/`retxB`/`dup` 仅非零时出现.
 | `bad` / `trunc` | 信封解不开 / 回包超长被丢 | `unresolved` | 域名解析失败 (含超时与负缓存命中) |
 | `dnsdrop` | 域名解析等待队列满丢弃的包数 | `sendfail` | 出口 sendto 失败 |
 | `bindfail` | 出口 socket 建不出来 | `expired` | 空闲超时回收的流 |
-| `evict` | 流表满时按 LRU 淘汰的流数 (不含空闲 `expired` 回收) | | |
+| `evict` | 流表满时按 LRU 淘汰的流数 (不含空闲 `expired` 回收) | `outer` | 外层头解不开 |
+| `pad` | 控制帧填充字节 | | |
 
 会话结束时服务端还会打两行摘要: `[srvN] relay:` 用同一批计数 (`flows` / `up` / `down` / `bad` /
-`trunc` / `unresolved` / `dnsdrop` / `sendfail` / `bindfail` / `expired` / `evict`); `[srvN] server done:` 报 `frames out`/`in` (线缆发/收帧),
+`trunc` / `unresolved` / `dnsdrop` / `sendfail` / `bindfail` / `expired` / `evict` / `outer` / `pad`); `[srvN] server done:` 报 `frames out`/`in` (线缆发/收帧),
 `ping` (PONG/PING 次数) 与 `rtt` (最近往返, 无样本写 `n/a`).
 
 ### TCP 代理 `[tcp]`

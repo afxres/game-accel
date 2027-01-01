@@ -987,6 +987,8 @@ void ServerSession::sample_stats(std::int64_t tns) {
         ms.relay_bindfail = relay->bind_failed;
         ms.relay_expired = relay->expired;
       }
+      ms.rx_outer_bad = sessions.rx_outer_bad();
+      ms.tx_outer_pad = sessions.tx_outer_pad();
       ms.rekey_a = rekey_seen;
       ms.rekey_b = rekey_promoted;
       ms.rekey_c = rekey_failed;
@@ -1031,7 +1033,7 @@ void ServerSession::print_panels(std::int64_t tns) {
     std::printf(
         "[%s][relay] flows %zu/%u  up %llu  down %llu  "
         "bad %llu  trunc %llu  unresolved %llu  dnsdrop %llu  sendfail %llu  "
-        "bindfail %llu  expired %llu  evict %llu\n",
+        "bindfail %llu  expired %llu  evict %llu  outer %llu  pad %llu\n",
         tag.c_str(), relay->flows.size(), relay->max_flows,
         static_cast<unsigned long long>(relay->up),
         static_cast<unsigned long long>(relay->down),
@@ -1042,7 +1044,9 @@ void ServerSession::print_panels(std::int64_t tns) {
         static_cast<unsigned long long>(relay->send_failed),
         static_cast<unsigned long long>(relay->bind_failed),
         static_cast<unsigned long long>(relay->expired),
-        static_cast<unsigned long long>(relay->evicted));
+        static_cast<unsigned long long>(relay->evicted),
+        static_cast<unsigned long long>(sessions.rx_outer_bad()),
+        static_cast<unsigned long long>(sessions.tx_outer_pad()));
     std::fflush(stdout);
   }
   if (tcp_mgr != nullptr && tcp_session) {
@@ -1104,7 +1108,7 @@ void ServerSession::on_handshake(std::span<const std::uint8_t> dg,
     if (step == ga::crypto::Step::kFatal) {
       // 认证失败只销毁"进行中的握手", 不碰活着的会话.
       ++preauth_reject;
-      std::printf("handshake rejected from %s: %s\n",
+      std::printf("[%s] handshake rejected from %s: %s\n", tag.c_str(),
                   ga::net::format_addr(from).c_str(), pending->error());
       std::fflush(stdout);
       pending.reset();
@@ -1123,9 +1127,9 @@ void ServerSession::on_handshake(std::span<const std::uint8_t> dg,
       // 等合法 FINISH 重传. 每个握手对象只报一次.
       if (confirm_fails == 0 && pending->key_confirm_failures() != 0) {
         std::printf(
-            "handshake key confirmation failed from %s: %s (ignored, "
+            "[%s] handshake key confirmation failed from %s: %s (ignored, "
             "still waiting)\n",
-            ga::net::format_addr(from).c_str(), pending->error());
+            tag.c_str(), ga::net::format_addr(from).c_str(), pending->error());
         std::fflush(stdout);
       }
       return;
@@ -1186,12 +1190,14 @@ void ServerSession::on_handshake(std::span<const std::uint8_t> dg,
       last_gate_touch_ns = tns;
       gate->mark_auth(wid, tns);
       std::printf(
-          "session up with %s  %s\n", ga::net::format_addr(from).c_str(),
+          "[%s] session up with %s  %s\n", tag.c_str(),
+          ga::net::format_addr(from).c_str(),
           (fec_known && fec_session.enabled) ? "fec negotiated" : "fec off");
       if (fec_known && fec_session.enabled) {
         std::printf(
-            "  fec: class=%s k=%u max_m=%u shard_max=%zu interleave=%u "
+            "[%s] fec: class=%s k=%u max_m=%u shard_max=%zu interleave=%u "
             "fb=%ums target=%.4g%% crit_gap=%ums\n",
+            tag.c_str(),
             fec_session.cls == ga::fec::kClassStream
                 ? "stream"
                 : (fec_session.cls == ga::fec::kAdaptiveMode ? "adaptive"
@@ -1382,8 +1388,9 @@ bool ServerSession::on_record(const ga::crypto::OuterHeader& oh,
     // 混着跑不可行 (一端的片在另一端会被当成畸形记录层帧), 所以宁可
     // 拒掉并说清楚, 也不要"顺手 echo"把两边的统计口径都搅坏.
     std::printf(
-        "record-layer data on a block-mode session: peer negotiated fec "
-        "off?\n");
+        "[%s] record-layer data on a block-mode session: peer negotiated fec "
+        "off?\n",
+        tag.c_str());
     std::fflush(stdout);
     return true;
   }
@@ -1429,8 +1436,10 @@ void ServerSession::cleanup_and_report() {
     std::snprintf(srv_rtt, sizeof(srv_rtt), "n/a");
   }
   std::printf(
-      "[srv%d] server done: %llu frames out, %llu in  ping %llu/%llu  rtt %s\n",
-      wid, static_cast<unsigned long long>(cable->tx_frames()),
+      "[srv%d] server done: %s  %llu frames out, %llu in  ping %llu/%llu  "
+      "rtt %s\n",
+      wid, have_from ? format_endpoint(last_from).c_str() : "-",
+      static_cast<unsigned long long>(cable->tx_frames()),
       static_cast<unsigned long long>(cable->rx_frames()),
       static_cast<unsigned long long>(pongs_seen),
       static_cast<unsigned long long>(pings_sent), srv_rtt);
@@ -1441,7 +1450,7 @@ void ServerSession::cleanup_and_report() {
     std::printf(
         "[srv%d] relay: flows %zu  up %llu  down %llu  bad %llu  trunc %llu  "
         "unresolved %llu  dnsdrop %llu  sendfail %llu  bindfail %llu  "
-        "expired %llu  evict %llu\n",
+        "expired %llu  evict %llu  outer %llu  pad %llu\n",
         wid, relay->flows.size(), static_cast<unsigned long long>(relay->up),
         static_cast<unsigned long long>(relay->down),
         static_cast<unsigned long long>(relay->malformed),
@@ -1451,7 +1460,9 @@ void ServerSession::cleanup_and_report() {
         static_cast<unsigned long long>(relay->send_failed),
         static_cast<unsigned long long>(relay->bind_failed),
         static_cast<unsigned long long>(relay->expired),
-        static_cast<unsigned long long>(relay->evicted));
+        static_cast<unsigned long long>(relay->evicted),
+        static_cast<unsigned long long>(sessions.rx_outer_bad()),
+        static_cast<unsigned long long>(sessions.tx_outer_pad()));
   }
   if (announce_wait != nullptr && authenticated) {
     // 认证过的会话结束, 下一轮回池等新 SYN 时再说一次.
@@ -1478,11 +1489,6 @@ Task<ServeResult> ServerSession::run(ControlLoop& loop) {
     relay->dns_prefer_v6 = args.relay_dns_prefer == "v6";
     relay->dns_servers = args.dns_servers;
     relay->max_flows = static_cast<std::uint32_t>(args.udp_max_flows);
-    std::printf("  exit relay: %s / %s  dns=%s  flows<=%d  class=negotiated\n",
-                args.relay_bind4.c_str(), args.relay_bind6.c_str(),
-                args.relay_dns_prefer.c_str(), args.udp_max_flows);
-    std::printf("  dns-servers: %s\n", args.dns_servers.c_str());
-    std::fflush(stdout);
   }
   init_tcp_manager();
   init_metrics();
@@ -1733,9 +1739,11 @@ int cmd_tunnel_server(int argc, char** argv, const char* build_rev) {
       static_cast<unsigned>(ga::crypto::kHandshakeVersion));
   if (args.relay) {
     std::printf(
-        "  exit relay: %s / %s  per-flow sockets  dns=%s  class=negotiated\n",
+        "  exit relay: %s / %s  per-flow sockets  dns=%s  flows<=%d  "
+        "class=negotiated\n",
         args.relay_bind4.c_str(), args.relay_bind6.c_str(),
-        args.relay_dns_prefer.c_str());
+        args.relay_dns_prefer.c_str(), args.udp_max_flows);
+    std::printf("  dns-servers: %s\n", args.dns_servers.c_str());
   }
   if (args.tcp) {
     char rate_buf[24];
@@ -1744,6 +1752,11 @@ int cmd_tunnel_server(int argc, char** argv, const char* build_rev) {
                 args.tcp_max_streams, args.tcp_idle_ms, rate_buf,
                 args.tcp_rate_kbps > 0 ? "" : " (auto probe)");
   }
+  std::printf(
+      "  idle %dms  business-idle %dms  rekey %dms  flow-ttl %dms  "
+      "probe-max %dKbps  stats %dms  log %dms  sim-loss %.1f%%\n",
+      args.idle_ms, args.business_idle_ms, args.rekey_ms, args.flow_ttl_ms,
+      args.probe_max_kbps, args.stats_ms, args.log_ms, args.sim_loss * 100.0);
   std::fflush(stdout);
 
   for (int i = 0; i < args.workers; ++i) {
