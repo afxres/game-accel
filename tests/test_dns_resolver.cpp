@@ -355,6 +355,7 @@ TEST_CASE("dns resolver: timeout and in-flight cap") {
   drive_resolver(&resolver, &answers, 1000);
   REQUIRE(!answers.empty());
   CHECK_FALSE(answers.front().ok);
+  CHECK_FALSE(answers.front().error.empty());
 }
 
 TEST_CASE("peer resolver: non-blocking steps for literals and hostnames") {

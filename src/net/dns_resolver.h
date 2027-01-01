@@ -22,6 +22,8 @@ inline constexpr std::size_t kMaxDnsInflight = 4;
 struct DnsAnswer {
   std::string host;
   bool ok = false;
+  // 失败时的原因 (c-ares 状态文本; 成功但没有可用地址时为 no usable address).
+  std::string error;
   // 按族的偏好排序后的候选地址 (端口为 0, 调用方按信封填端口).
   std::vector<sockaddr_storage> addrs;
 };

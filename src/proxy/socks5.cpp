@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 
 #include "net/tcp_keepalive.h"
@@ -299,7 +300,7 @@ bool Socks5Server::listen(std::uint16_t port, const std::string& bind_addr,
   return true;
 }
 
-bool Socks5Server::advance(Conn* c, int* granted) {
+bool Socks5Server::advance(Conn* c, int* granted, std::int64_t now_ns) {
   for (;;) {
     if (c->state == 0) {
       // greeting: VER | NMETHODS | METHODS
@@ -307,6 +308,10 @@ bool Socks5Server::advance(Conn* c, int* granted) {
         return true;
       }
       if (c->in[0] != kSocksVersion) {
+        ++control_bad_;
+        event("bad-ver", now_ns,
+              "rejected control connection: bad version " +
+                  std::to_string(static_cast<int>(c->in[0])));
         return false;
       }
       const std::size_t nm = c->in[1];
@@ -321,6 +326,9 @@ bool Socks5Server::advance(Conn* c, int* granted) {
       }
       if (!no_auth) {
         // 我们没有别的认证方式. 回 0xFF 后关闭, 而不是"挑一个最接近的".
+        ++control_bad_;
+        event("no-method", now_ns,
+              "rejected control connection: no acceptable auth method");
         const std::uint8_t r[2] = {kSocksVersion, kMethodNoneAcceptable};
         ::send(c->fd, r, sizeof(r), MSG_NOSIGNAL);
         return false;
@@ -328,6 +336,8 @@ bool Socks5Server::advance(Conn* c, int* granted) {
       const std::uint8_t r[2] = {kSocksVersion, kMethodNoAuth};
       if (::send(c->fd, r, sizeof(r), MSG_NOSIGNAL) !=
           static_cast<ssize_t>(sizeof(r))) {
+        ++control_bad_;
+        event("send-fail", now_ns, "control reply send failed");
         return false;
       }
       c->in.erase(c->in.begin(),
@@ -342,6 +352,10 @@ bool Socks5Server::advance(Conn* c, int* granted) {
         return true;
       }
       if (c->in[0] != kSocksVersion) {
+        ++control_bad_;
+        event("bad-req-ver", now_ns,
+              "rejected request: bad version " +
+                  std::to_string(static_cast<int>(c->in[0])));
         return false;
       }
       const std::uint8_t cmd = c->in[1];
@@ -357,6 +371,10 @@ bool Socks5Server::advance(Conn* c, int* granted) {
         }
         alen = 1 + static_cast<std::size_t>(c->in[4]);
       } else {
+        ++control_bad_;
+        event("bad-atyp", now_ns,
+              "rejected request: unsupported atyp " +
+                  std::to_string(static_cast<int>(atyp)));
         reply_fail(c->fd, kRepAtypNotSupported);
         return false;
       }
@@ -365,6 +383,8 @@ bool Socks5Server::advance(Conn* c, int* granted) {
       }
       if (cmd == kCmdConnect) {
         if (!connect_handler_) {
+          ++control_bad_;
+          event("no-connect", now_ns, "rejected request: CONNECT not enabled");
           reply_fail(c->fd, kRepCmdNotSupported);
           return false;
         }
@@ -378,6 +398,10 @@ bool Socks5Server::advance(Conn* c, int* granted) {
       }
       if (cmd != kCmdUdpAssociate) {
         // BIND 对加速器没有用途; 未知命令明确拒绝而不是半吊子支持.
+        ++control_bad_;
+        event("bad-cmd", now_ns,
+              "rejected request: unsupported command " +
+                  std::to_string(static_cast<int>(cmd)));
         reply_fail(c->fd, kRepCmdNotSupported);
         return false;
       }
@@ -405,17 +429,23 @@ bool Socks5Server::advance(Conn* c, int* granted) {
       r.push_back(kRepSuccess);
       r.push_back(0x00);
       if (write_addr_port(bnd, &r) == 0) {
+        ++control_bad_;
+        event("bad-bnd", now_ns, "rejected request: BND address unsupported");
         reply_fail(c->fd, kRepAtypNotSupported);
         return false;
       }
       if (::send(c->fd, r.data(), r.size(), MSG_NOSIGNAL) !=
           static_cast<ssize_t>(r.size())) {
+        ++control_bad_;
+        event("send-fail", now_ns, "control reply send failed");
         return false;
       }
       c->in.clear();
       c->state = 2;
       ++assoc_;
       ++(*granted);
+      std::printf("[socks5] assoc up (active %d)\n", assoc_);
+      std::fflush(stdout);
       return true;
     }
 
@@ -426,10 +456,25 @@ bool Socks5Server::advance(Conn* c, int* granted) {
   }
 }
 
+void Socks5Server::event(const std::string& key, std::int64_t now_ns,
+                         const std::string& msg) {
+  const ga::util::LogLimiter::Result res = log_limit_.allow(key, now_ns);
+  if (!res.emit) {
+    return;
+  }
+  std::printf("[socks5] %s%s\n", msg.c_str(),
+              ga::util::suppressed_suffix(res.suppressed).c_str());
+  std::fflush(stdout);
+}
+
 void Socks5Server::drop(std::size_t idx) {
   Conn& c = conns_[idx];
-  if (c.state == 2 && assoc_ > 0) {
-    --assoc_;
+  if (c.state == 2) {
+    if (assoc_ > 0) {
+      --assoc_;
+    }
+    std::printf("[socks5] assoc closed (active %d)\n", assoc_);
+    std::fflush(stdout);
   }
   if (c.fd >= 0) {
     ::close(c.fd);
@@ -438,7 +483,6 @@ void Socks5Server::drop(std::size_t idx) {
 }
 
 int Socks5Server::poll(std::int64_t now_ns) {
-  (void)now_ns;
   if (listen_fd_ < 0) {
     return 0;
   }
@@ -455,6 +499,9 @@ int Socks5Server::poll(std::int64_t now_ns) {
     if (conns_.size() >= kMaxConns) {
       ::close(fd);
       ++rejected_;
+      event("limit", now_ns,
+            "rejected control connection: limit " + std::to_string(kMaxConns) +
+                " reached");
       continue;
     }
     // 控制连接也是本地真实 TCP: 对端静默消失时靠内核 keepalive 让 recv
@@ -477,11 +524,22 @@ int Socks5Server::poll(std::int64_t now_ns) {
       if (r == 2) {
         break;  // 没数据了, 留住连接等下一轮
       }
-      if (r <= 0) {
+      if (r < 0) {
+        // 只有握手阶段的读失败/缓冲超限才算控制握手被拒; 已授权关联的
+        // 读错误只是连接断开, 由 drop 输出 assoc closed.
+        if (conns_[i].state < 2) {
+          ++control_bad_;
+          event("read-fail", now_ns,
+                "control connection closed: read error or oversize");
+        }
         alive = false;
         break;
       }
-      if (!advance(&conns_[i], &granted)) {
+      if (r == 0) {
+        alive = false;
+        break;
+      }
+      if (!advance(&conns_[i], &granted, now_ns)) {
         alive = false;
         break;
       }

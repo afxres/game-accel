@@ -316,6 +316,7 @@ void ServerSession::init_tcp_manager() {
     tcfg.idle_timeout_ns =
         static_cast<std::int64_t>(args.tcp_idle_ms) * 1'000'000;
     tcfg.link_budget = link_budget;
+    tcfg.log_tag = tag;
     tcp_mgr = std::make_unique<ga::proxy::TcpStreamManager>(
         tcfg, ga::proxy::TcpStreamManager::FrameSender{});
     tcp_mgr->set_async_resolver([this](std::span<const std::uint8_t> target,
@@ -944,7 +945,7 @@ void ServerSession::print_panels(std::int64_t tns) {
     std::printf(
         "[%s][relay] flows %zu/%u  up %llu  down %llu  "
         "bad %llu  trunc %llu  unresolved %llu  dnsdrop %llu  sendfail %llu  "
-        "bindfail %llu  expired %llu\n",
+        "bindfail %llu  expired %llu  evict %llu\n",
         tag.c_str(), relay->flows.size(), relay->max_flows,
         static_cast<unsigned long long>(relay->up),
         static_cast<unsigned long long>(relay->down),
@@ -954,7 +955,8 @@ void ServerSession::print_panels(std::int64_t tns) {
         static_cast<unsigned long long>(relay->dns_dropped),
         static_cast<unsigned long long>(relay->send_failed),
         static_cast<unsigned long long>(relay->bind_failed),
-        static_cast<unsigned long long>(relay->expired));
+        static_cast<unsigned long long>(relay->expired),
+        static_cast<unsigned long long>(relay->evicted));
     std::fflush(stdout);
   }
   if (tcp_mgr != nullptr && tcp_session) {
@@ -1334,14 +1336,15 @@ void ServerSession::cleanup_and_report() {
     // 在游戏里都是"卡住不动".
     std::printf(
         "[srv%d] relay: flows %zu  up %llu  down %llu  bad %llu  trunc %llu  "
-        "unresolved %llu  dnsdrop %llu  sendfail %llu\n",
+        "unresolved %llu  dnsdrop %llu  sendfail %llu  evict %llu\n",
         wid, relay->flows.size(), static_cast<unsigned long long>(relay->up),
         static_cast<unsigned long long>(relay->down),
         static_cast<unsigned long long>(relay->malformed),
         static_cast<unsigned long long>(relay->truncated),
         static_cast<unsigned long long>(relay->unresolved),
         static_cast<unsigned long long>(relay->dns_dropped),
-        static_cast<unsigned long long>(relay->send_failed));
+        static_cast<unsigned long long>(relay->send_failed),
+        static_cast<unsigned long long>(relay->evicted));
   }
   if (announce_wait != nullptr && authenticated) {
     // 认证过的会话结束, 下一轮回池等新 SYN 时再说一次.
@@ -1362,6 +1365,7 @@ Task<ServeResult> ServerSession::run(ControlLoop& loop) {
   // 而服务端只看得到信封. 会话建立前先按默认值, 拿到协商结果再覆盖.
   if (args.relay) {
     relay = std::make_unique<ExitRelay>();
+    relay->log_tag = tag;
     relay->bind_addr4 = args.relay_bind4;
     relay->bind_addr6 = args.relay_bind6;
     relay->dns_prefer_v6 = args.relay_dns_prefer == "v6";

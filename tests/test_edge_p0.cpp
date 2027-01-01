@@ -21,6 +21,7 @@
 #include "net/udp_socket.h"
 #include "proxy/socks5.h"
 #include "tunnel/exit_relay.h"
+#include "util/log_limit.h"
 #include "wire/feedback.h"
 #include "wire/link_budget.h"
 #include "wire/record_pacer.h"
@@ -241,6 +242,39 @@ TEST_CASE("exit relay edge: null/bad envelope and rebuild bind failure") {
   s6->sin6_port = htons(5000);
   CHECK(ga::tunnel::relay_flow(&relay, 7, &v6, 2) == nullptr);
   CHECK(relay.bind_failed == 1);
+}
+
+TEST_CASE("log limiter: same key once per window, suppressed carried forward") {
+  ga::util::LogLimiter limiter(1000);
+  auto first = limiter.allow("dns:a.test", 100);
+  CHECK(first.emit);
+  CHECK(first.suppressed == 0);
+  CHECK_FALSE(limiter.allow("dns:a.test", 200).emit);
+  CHECK_FALSE(limiter.allow("dns:a.test", 1099).emit);
+  auto next = limiter.allow("dns:a.test", 1100);
+  CHECK(next.emit);
+  CHECK(next.suppressed == 2);
+  CHECK(limiter.allow("dns:b.test", 1100).emit);
+  // 时钟回到窗口起点之前按新窗口处理, 不能把限频卡死.
+  CHECK(limiter.allow("dns:a.test", 500).emit);
+  CHECK(ga::util::log_field(std::string("a\nb\0c", 5)) == "a?b?c");
+  CHECK(ga::util::log_field("12345", 3) == "123...");
+}
+
+TEST_CASE("log limiter: full table evicts oldest key and still emits new key") {
+  ga::util::LogLimiter limiter(1000);
+  for (std::size_t i = 0; i < ga::util::LogLimiter::kMaxKeys; ++i) {
+    REQUIRE(
+        limiter.allow("k" + std::to_string(i), static_cast<std::int64_t>(i))
+            .emit);
+  }
+  // 全部 key 仍在窗口内: 新 key 不能静默丢弃, 淘汰窗口起点最早的 k0 放行.
+  const auto fresh = limiter.allow("fresh", 300);
+  CHECK(fresh.emit);
+  CHECK(fresh.suppressed == 0);
+  // k1 仍在表内 (窗口内被压掉); k0 已被淘汰, 重新出现按新 key 放行.
+  CHECK_FALSE(limiter.allow("k1", 300).emit);
+  CHECK(limiter.allow("k0", 300).emit);
 }
 
 TEST_CASE("monitor edge: ProcessStats caps at 4096 and clamps stale windows") {

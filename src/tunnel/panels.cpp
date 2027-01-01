@@ -296,7 +296,8 @@ void print_tcp_panel(const char* who,
   ga::fmt::bitrate(global_kbps / 1000.0, global_buf, sizeof(global_buf));
   std::printf(
       "[%s][tcp] streams %zu/%d  tx %llu  rx %llu  open %llu  fail %llu  "
-      "timeout %llu  connfail %llu  full %llu  idle %llu  retx %llu/%llu  "
+      "timeout %llu  connfail %llu  resfail %llu  full %llu  idle %llu  "
+      "retx %llu/%llu  "
       "ack %llu  rst %llu/%llu  unk %llu  bad %llu  txsfail %llu  fderr %llu  "
       "thr %llu  rate %s  bo %llu  g %s  win %zu  fast %llu  "
       "wlim %llu  ka %llu/%llu\n",
@@ -307,6 +308,7 @@ void print_tcp_panel(const char* who,
       static_cast<unsigned long long>(s.open_fail),
       static_cast<unsigned long long>(s.open_timeout),
       static_cast<unsigned long long>(s.connect_fail),
+      static_cast<unsigned long long>(s.resolve_fail),
       static_cast<unsigned long long>(s.rejected_full),
       static_cast<unsigned long long>(s.idle_close),
       static_cast<unsigned long long>(s.retx_frames),

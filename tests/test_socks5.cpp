@@ -144,6 +144,34 @@ TEST_CASE("socks5: UDP ASSOCIATE 成功, BND 是 relay 端点") {
   CHECK(srv.associations() == 0);
 }
 
+TEST_CASE("socks5: 已授权关联的读错误不计入 ctlbad") {
+  Socks5Server srv;
+  std::string err;
+  REQUIRE(srv.listen(0, "127.0.0.1", &err));
+  srv.set_relay_endpoint(loopback_addr(40000));
+
+  const int c = connect_loopback(srv.port());
+  REQUIRE(c >= 0);
+  REQUIRE(greet(&srv, c));
+  const std::uint8_t req[10] = {ga::proxy::kSocksVersion,
+                                ga::proxy::kCmdUdpAssociate, 0x00,
+                                ga::proxy::kAtypIpv4, 0, 0, 0, 0, 0, 0};
+  REQUIRE(::send(c, req, sizeof(req), MSG_NOSIGNAL) ==
+          static_cast<ssize_t>(sizeof(req)));
+  std::vector<std::uint8_t> rep;
+  REQUIRE(pump_until_reply(&srv, c, &rep, 10));
+  REQUIRE(srv.associations() == 1);
+
+  // SO_LINGER 0 让 close 发 RST: 服务端 recv 报错. 关联已授权, 这只是
+  // 连接断开, 不是控制握手被拒, ctlbad 必须保持为 0.
+  linger lg{1, 0};
+  REQUIRE(::setsockopt(c, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg)) == 0);
+  ::close(c);
+  pump_only(&srv, 50);
+  CHECK(srv.associations() == 0);
+  CHECK(srv.control_bad() == 0);
+}
+
 TEST_CASE("socks5: CONNECT 被明确拒绝(rep=0x07)") {
   Socks5Server srv;
   std::string err;
@@ -263,6 +291,7 @@ TEST_CASE("socks5: 版本号不对就直接断开, 不回任何字节") {
 
   CHECK(pump_eof(&srv, c));
   CHECK(srv.associations() == 0);
+  CHECK(srv.control_bad() == 1);
   ::close(c);
 }
 

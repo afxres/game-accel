@@ -89,6 +89,7 @@ src/util/bytes.h             大端编解码原语 (put/get u16/u32/u64), 握手
 src/util/clock.h             单调/墙钟时间换算 (纳秒与毫秒), 主循环/线缆/监控共用
 src/util/task.h              最小无栈协程 Task<T>/Task<void> (只给控制面, 不进每包热路径)
 src/util/control_loop.*      控制面单线程事件循环: poll 驱动的 fd/定时等待与取消令牌
+src/util/log_limit.h         事件日志限频去重 (同类失败每窗口首条 + suppressed 汇总) 与字段转义
 src/net/addr.*               IPv4 文本格式化, 路由源地址查询, 回环判定 (IPv4/IPv6)
 src/net/udp_socket.*         非阻塞 UDP 封装 (喂字节/吐字节, 不带协议状态)
 src/net/tcp_listener.*       非阻塞 TCP 监听/accept 封装 (只持 fd, 供 --tcp-forward 用)

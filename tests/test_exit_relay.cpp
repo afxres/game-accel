@@ -445,6 +445,7 @@ TEST_CASE("exit relay: relay_flow 准入、全表 LRU 与上限可配") {
   CHECK(full.flows.contains(1));
   CHECK(full.flows.contains(3));
   CHECK_FALSE(full.flows.contains(2));
+  CHECK(full.evicted == 1);
 }
 
 TEST_CASE("exit relay: 回环目标只绑 127.0.0.1, 目标切换时重绑") {

@@ -9,10 +9,13 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 #include "proxy/tcp_protocol.h"
+#include "util/log_limit.h"
 #include "wire/link_budget.h"
 
 namespace ga::proxy {
@@ -56,6 +59,8 @@ class TcpStreamManager {
     std::size_t max_token_burst_bytes = 256 * 1024;
     // 每流每次 poll 最多读出的字节数; 避免一条大流把一轮事件循环钉死.
     std::size_t max_read_bytes_per_poll = 128 * 1024;
+    // 事件日志前缀: 客户端 "client", 服务端 worker "srvN"; 空时直接用 [tcp].
+    std::string log_tag;
   };
 
   struct Stats {
@@ -64,6 +69,8 @@ class TcpStreamManager {
     std::uint64_t open_fail = 0;
     std::uint64_t open_timeout = 0;
     std::uint64_t connect_fail = 0;
+    // 出口目标域名解析失败 (含在 connect_fail 内).
+    std::uint64_t resolve_fail = 0;
     std::uint64_t rejected_full = 0;  // 表满且清扫超时流后仍无候选
     std::uint64_t idle_close = 0;  // 无数据超时回收 (定时扫描及表满准入前清扫)
     std::uint64_t link_down_closed = 0;
@@ -216,7 +223,7 @@ class TcpStreamManager {
   void enter_open_ok(Stream* s, std::int64_t now_ns);
   bool handle_open(const tcp::Frame& f, std::int64_t now_ns);
   void handle_open_ok(const tcp::Frame& f, std::int64_t now_ns);
-  void handle_open_err(const tcp::Frame& f);
+  void handle_open_err(const tcp::Frame& f, std::int64_t now_ns);
   void handle_data(const tcp::Frame& f, std::int64_t now_ns);
   void handle_ack(const tcp::Frame& f, std::int64_t now_ns);
   void handle_fin(const tcp::Frame& f, std::int64_t now_ns);
@@ -233,6 +240,17 @@ class TcpStreamManager {
   void refresh_rate_windows(std::int64_t now_ns);
   void enqueue_retransmit(Stream* s, std::size_t max_count = 0);
   void drain_retx(std::int64_t now_ns);
+  // 限频判定通过后才调用 make_msg 构造日志正文, 避免被压掉的事件白做
+  // 字符串拼接/地址格式化.
+  template <typename MsgFn>
+  void event(const std::string& key, std::int64_t now_ns, MsgFn&& make_msg) {
+    const ga::util::LogLimiter::Result res = log_limit_.allow(key, now_ns);
+    if (!res.emit) {
+      return;
+    }
+    emit_event(make_msg(), res.suppressed);
+  }
+  void emit_event(std::string_view msg, std::uint64_t suppressed);
   bool stream_has_pending_input(const Stream& s) const;
   std::size_t pending_input_bytes(const Stream& s) const;
   bool can_read_local(const Stream& s) const;
@@ -252,6 +270,7 @@ class TcpStreamManager {
   std::uint32_t next_id_ = 1;
   bool link_ready_ = false;
   Stats stats_;
+  ga::util::LogLimiter log_limit_;
 
   std::shared_ptr<ga::wire::LinkBudget> budget_;
   bool owns_budget_ = false;

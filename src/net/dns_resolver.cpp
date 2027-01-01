@@ -321,7 +321,14 @@ struct CaresResolver::Impl {
       }
       order_domain_candidates(&candidates, q->prefer_v6);
       answer.ok = !candidates.empty();
+      if (!answer.ok) {
+        answer.error = "no usable address";
+      }
       answer.addrs = std::move(candidates);
+    } else if (status == ARES_SUCCESS) {
+      answer.error = "no usable address";
+    } else {
+      answer.error = ares_strerror(status);
     }
     if (result != nullptr) {
       ares_freeaddrinfo(result);

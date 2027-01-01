@@ -517,7 +517,8 @@ expect_fderr = sys.argv[7] == "1"
 
 pat = re.compile(r"\[tcp\] streams (\d+)/(\d+)\s+tx (\d+)\s+rx (\d+)\s+"
                  r"open (\d+)\s+fail (\d+)\s+timeout (\d+)\s+connfail (\d+)\s+"
-                 r"full (\d+)\s+idle (\d+)\s+retx (\d+)/(\d+)\s+ack (\d+)\s+"
+                 r"resfail (\d+)\s+full (\d+)\s+idle (\d+)\s+retx (\d+)/(\d+)\s+"
+                 r"ack (\d+)\s+"
                  r"rst (\d+)/(\d+)\s+unk (\d+)\s+bad (\d+)\s+txsfail (\d+)\s+"
                  r"fderr (\d+)\s+thr (\d+)\s+rate ([0-9.]+[KkMm]bps)\s+bo (\d+)\s+"
                  r"g ([0-9.]+[KkMm]bps)\s+win (\d+)\s+fast (\d+)\s+wlim (\d+)\s+"
@@ -534,8 +535,8 @@ def parse_panel(line):
     groups = iter(m.groups())
     p = {}
     for k in ("streams", "max", "tx", "rx", "open", "fail", "timeout",
-              "connfail", "full", "idle", "retx_f", "retx_b", "ack", "rst_s",
-              "rst_r", "unk", "bad", "txsfail", "fderr", "thr"):
+              "connfail", "resfail", "full", "idle", "retx_f", "retx_b", "ack",
+              "rst_s", "rst_r", "unk", "bad", "txsfail", "fderr", "thr"):
         p[k] = int(next(groups))
     p["rate"] = kbps(next(groups))
     p["bo"] = int(next(groups))

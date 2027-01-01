@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -19,6 +20,38 @@
 #include "proxy/tcp_stream_internal.h"
 
 namespace ga::proxy {
+
+namespace {
+
+std::string target_label(std::span<const std::uint8_t> target) {
+  Envelope env;
+  if (!parse_envelope(target, &env)) {
+    return "<invalid-target>";
+  }
+  if (env.atyp == kAtypDomain) {
+    return ga::util::log_field(domain_of(env.addr)) + ":" +
+           std::to_string(env.port);
+  }
+  sockaddr_storage ss{};
+  if (!envelope_addr_to_sockaddr(env.atyp, env.addr, env.port, &ss)) {
+    return "<invalid-target>";
+  }
+  char ip[INET6_ADDRSTRLEN] = {};
+  if (env.atyp == kAtypIpv4) {
+    const auto* v4 = reinterpret_cast<const sockaddr_in*>(&ss);
+    if (::inet_ntop(AF_INET, &v4->sin_addr, ip, sizeof(ip)) != nullptr) {
+      return std::string(ip) + ":" + std::to_string(env.port);
+    }
+  } else {
+    const auto* v6 = reinterpret_cast<const sockaddr_in6*>(&ss);
+    if (::inet_ntop(AF_INET6, &v6->sin6_addr, ip, sizeof(ip)) != nullptr) {
+      return "[" + std::string(ip) + "]:" + std::to_string(env.port);
+    }
+  }
+  return "<invalid-target>";
+}
+
+}  // namespace
 
 std::uint8_t map_connect_errno(int err, bool timeout) {
   if (timeout) {
@@ -350,6 +383,10 @@ void TcpStreamManager::sweep_idle(std::int64_t now_ns) {
     Stream& s = it->second;
     if (s.state == State::kOpen &&
         tcp::idle_expired(now_ns, s.last_data_ns, cfg_.idle_timeout_ns)) {
+      const std::string target = target_label(s.target);
+      event("idle:" + target, now_ns, [&] {
+        return "stream " + std::to_string(s.id) + " idle closed: " + target;
+      });
       send_rst_and_close(&s, 0, true);
       ++stats_.idle_close;
       it = streams_.erase(it);
@@ -357,6 +394,19 @@ void TcpStreamManager::sweep_idle(std::int64_t now_ns) {
       ++it;
     }
   }
+}
+
+void TcpStreamManager::emit_event(std::string_view msg,
+                                  std::uint64_t suppressed) {
+  if (cfg_.log_tag.empty()) {
+    std::printf("[tcp] %.*s%s\n", static_cast<int>(msg.size()), msg.data(),
+                ga::util::suppressed_suffix(suppressed).c_str());
+  } else {
+    std::printf("[%s][tcp] %.*s%s\n", cfg_.log_tag.c_str(),
+                static_cast<int>(msg.size()), msg.data(),
+                ga::util::suppressed_suffix(suppressed).c_str());
+  }
+  std::fflush(stdout);
 }
 
 bool TcpStreamManager::ensure_capacity(std::int64_t now_ns) {
@@ -590,7 +640,7 @@ void TcpStreamManager::link_down(std::int64_t now_ns) {
 }
 
 void TcpStreamManager::fail_client_open(Stream* s, std::uint8_t rep,
-                                        std::int64_t /*now_ns*/, bool timeout) {
+                                        std::int64_t now_ns, bool timeout) {
   if (s->fd >= 0 && s->socks5_reply) {
     send_socks5_reply(s->fd, rep);
   }
@@ -598,6 +648,18 @@ void TcpStreamManager::fail_client_open(Stream* s, std::uint8_t rep,
   ++stats_.open_fail;
   if (timeout) {
     ++stats_.open_timeout;
+    const std::string target = target_label(s->target);
+    event("open-timeout:" + target, now_ns, [&] {
+      return "stream " + std::to_string(s->id) + " open timeout: " + target;
+    });
+  } else {
+    char rep_buf[16];
+    std::snprintf(rep_buf, sizeof(rep_buf), "0x%02x", rep);
+    const std::string target = target_label(s->target);
+    event("open-fail:" + target + ":" + rep_buf, now_ns, [&] {
+      return "stream " + std::to_string(s->id) + " open failed: " + target +
+             " rep=" + rep_buf;
+    });
   }
 }
 
@@ -608,10 +670,18 @@ void TcpStreamManager::fail_server_connect(Stream* s, int err,
   s->err_rep = map_connect_errno(err, timeout);
   s->open_deadline_ns = now_ns + tcp::kTombstoneNs;
   ++stats_.open_fail;
+  const std::string target = target_label(s->target);
   if (timeout) {
     ++stats_.open_timeout;
+    event("connect-timeout:" + target, now_ns, [&] {
+      return "stream " + std::to_string(s->id) + " connect timeout: " + target;
+    });
   } else {
     ++stats_.connect_fail;
+    event("connect-fail:" + target + ":" + std::to_string(err), now_ns, [&] {
+      return "stream " + std::to_string(s->id) + " connect failed: " + target +
+             " errno=" + std::to_string(err) + " " + std::strerror(err);
+    });
   }
   tcp::Frame f;
   f.type = tcp::kFrameOpenErr;
@@ -627,6 +697,11 @@ void TcpStreamManager::fail_server_resolve(Stream* s, std::int64_t now_ns) {
   s->open_deadline_ns = now_ns + tcp::kTombstoneNs;
   ++stats_.open_fail;
   ++stats_.connect_fail;
+  ++stats_.resolve_fail;
+  const std::string target = target_label(s->target);
+  event("resolve-fail:" + target, now_ns, [&] {
+    return "stream " + std::to_string(s->id) + " resolve failed: " + target;
+  });
   tcp::Frame f;
   f.type = tcp::kFrameOpenErr;
   f.stream_id = s->id;
@@ -716,6 +791,10 @@ void TcpStreamManager::adopt_local(int fd, std::span<const std::uint8_t> target,
   }
   if (!ensure_capacity(now_ns)) {
     ++stats_.rejected_full;
+    event("full", now_ns, [&] {
+      return "rejected stream (" + target_label(target) +
+             "): table full (max " + std::to_string(cfg_.max_streams) + ")";
+    });
     if (socks5_reply) {
       send_socks5_reply(fd, kRepGeneralFailure);
     }
@@ -800,6 +879,11 @@ bool TcpStreamManager::handle_open(const tcp::Frame& f, std::int64_t now_ns) {
   }
   if (!ensure_capacity(now_ns)) {
     ++stats_.rejected_full;
+    event("full", now_ns, [&] {
+      return "stream " + std::to_string(f.stream_id) + " rejected (" +
+             target_label(f.target) + "): table full (max " +
+             std::to_string(cfg_.max_streams) + ")";
+    });
     tcp::Frame err;
     err.type = tcp::kFrameOpenErr;
     err.stream_id = f.stream_id;
@@ -891,7 +975,8 @@ void TcpStreamManager::handle_open_ok(const tcp::Frame& f,
   send_ack(&s);
 }
 
-void TcpStreamManager::handle_open_err(const tcp::Frame& f) {
+void TcpStreamManager::handle_open_err(const tcp::Frame& f,
+                                       std::int64_t now_ns) {
   auto it = streams_.find(f.stream_id);
   if (it == streams_.end()) {
     ++stats_.unknown_stream;
@@ -907,7 +992,7 @@ void TcpStreamManager::handle_open_err(const tcp::Frame& f) {
           ? f.rep
           : kRepGeneralFailure;
   const std::uint32_t id = s.id;
-  fail_client_open(&s, rep, 0, false);
+  fail_client_open(&s, rep, now_ns, false);
   streams_.erase(id);
 }
 
@@ -1290,8 +1375,7 @@ void TcpStreamManager::handle_fin(const tcp::Frame& f,
   }
 }
 
-void TcpStreamManager::handle_rst(const tcp::Frame& f,
-                                  std::int64_t /*now_ns*/) {
+void TcpStreamManager::handle_rst(const tcp::Frame& f, std::int64_t now_ns) {
   auto it = streams_.find(f.stream_id);
   if (it == streams_.end()) {
     ++stats_.unknown_stream;
@@ -1303,6 +1387,10 @@ void TcpStreamManager::handle_rst(const tcp::Frame& f,
       send_socks5_reply(s.fd, kRepGeneralFailure);
     }
     ++stats_.open_fail;
+    const std::string target = target_label(s.target);
+    event("rst-open:" + target, now_ns, [&] {
+      return "stream " + std::to_string(s.id) + " reset during open: " + target;
+    });
   }
   ++stats_.reset_recv;
   close_fd(&s);
@@ -1324,7 +1412,7 @@ void TcpStreamManager::on_frame(std::span<const std::uint8_t> plain,
       handle_open_ok(f, now_ns);
       break;
     case tcp::kFrameOpenErr:
-      handle_open_err(f);
+      handle_open_err(f, now_ns);
       break;
     case tcp::kFrameData:
       handle_data(f, now_ns);
@@ -1413,6 +1501,11 @@ void TcpStreamManager::poll(std::int64_t now_ns) {
     if (cfg_.server && !s.open_confirmed) {
       if (now_ns >= s.open_deadline_ns) {
         ++stats_.open_timeout;
+        const std::string target = target_label(s.target);
+        event("open-confirm:" + target, now_ns, [&] {
+          return "stream " + std::to_string(s.id) +
+                 " open confirm timeout: " + target;
+        });
         send_rst_and_close(&s, 0, true);
         it = streams_.erase(it);
         continue;

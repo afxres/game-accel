@@ -12,6 +12,7 @@
 
 #include "net/dns_resolver.h"
 #include "net/udp_socket.h"
+#include "util/log_limit.h"
 
 namespace ga::proxy {
 struct Envelope;
@@ -62,6 +63,10 @@ struct ExitRelay {
   std::uint64_t send_failed = 0;
   std::uint64_t bind_failed = 0;  // 出口 socket 建不出来
   std::uint64_t expired = 0;      // 空闲超过 --flow-ttl-ms 被回收的流
+  std::uint64_t evicted = 0;      // 表满时按 LRU 淘汰的流
+  // 事件日志前缀 (服务端设成 srvN) 与失败/淘汰日志的限频状态.
+  std::string log_tag = "relay";
+  ga::util::LogLimiter log_limit;
 
   struct Dns {
     sockaddr_storage addr{};

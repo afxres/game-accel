@@ -1383,6 +1383,7 @@ TEST_CASE("TcpStreamManager: 服务端目标解析回调成功与失败") {
   CHECK(calls2 == 1);
   CHECK(m2.stats().open_fail == 1);
   CHECK(m2.stats().connect_fail == 1);
+  CHECK(m2.stats().resolve_fail == 1);
   ga::proxy::tcp::Frame err;
   REQUIRE(ga::proxy::tcp::decode_frame(sent2.back(), &err));
   CHECK(err.type == ga::proxy::tcp::kFrameOpenErr);

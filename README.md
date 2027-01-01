@@ -89,6 +89,9 @@ Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-
 没有样本写 `-`; `floss` 是按 PING/PONG 报告滑窗算的最近样本, 不走日志窗口.
 周期面板默认每 `--log-ms` (10s) 打一行, 采样与 watch 快照按 `min(--stats-ms, --log-ms)` (默认 2s) 刷新;
 连接建立/断开, rekey, 抢占, 空闲退出等事件日志不聚合, 仍然实时输出.
+失败类事件日志 (`dns` / `tcp` 流打开失败 / SOCKS5 控制拒绝 / UDP 流表 LRU 淘汰) 按原因或目标
+10 秒限频: 同一原因/目标每窗口只打首条, 窗口内被压掉的次数在下一窗口的首条末尾以
+`(+N suppressed)` 带回; 被压掉的同类事件仍计入周期行对应计数.
 
 `closs` / `rloss` / `ploss` 都来自块层; 直通链路或反馈历史不完整的窗口写 `-`.
 `hbloss` 不吃块层: PING 带序号, 按 PONG 回收率对账, 两种模式
@@ -203,6 +206,7 @@ fakeTCP 的 CABLE 行不打印 `trunc`; `retx`/`retxB`/`dup` 仅非零时出现.
 | `pad` | 控制帧填充字节 | | |
 | `expired` | 空闲超时回收的流 | `accepted` | 静态 TCP 映射 accept 到的本地连接数 |
 | `acceptfail` | accept 真错误次数 | `ka` | SOCKS5 控制连接内核 keepalive 开启成功/失败次数 |
+| `ctlbad` | SOCKS5 控制握手被拒或应答写失败的次数 (超连接上限仍只计 `reject`) | `evict` | 流表满时按 LRU 淘汰的流数 (不含空闲 `expired` 回收) |
 
 `bad` / `trunc` 在入口行也出现, `dlv` 在块层行出现但口径不同 (`[CABLE]` 是交付帧数, `[FEC]` 是交付块数/已结算块数). `[tcp-forward]` 只报
 监听入口 (`maps` / `accepted` / `acceptfail`), 每条连接的 open/fail/full/idle 与流量都记在同一条
@@ -217,9 +221,10 @@ fakeTCP 的 CABLE 行不打印 `trunc`; `retx`/`retxB`/`dup` 仅非零时出现.
 | `bad` / `trunc` | 信封解不开 / 回包超长被丢 | `unresolved` | 域名解析失败 (含超时与负缓存命中) |
 | `dnsdrop` | 域名解析等待队列满丢弃的包数 | `sendfail` | 出口 sendto 失败 |
 | `bindfail` | 出口 socket 建不出来 | `expired` | 空闲超时回收的流 |
+| `evict` | 流表满时按 LRU 淘汰的流数 (不含空闲 `expired` 回收) | | |
 
 会话结束时服务端还会打两行摘要: `[srvN] relay:` 用同一批计数 (`flows` / `up` / `down` / `bad` /
-`trunc` / `unresolved` / `dnsdrop` / `sendfail`); `[srvN] server done:` 报 `frames out`/`in` (线缆发/收帧),
+`trunc` / `unresolved` / `dnsdrop` / `sendfail` / `evict`); `[srvN] server done:` 报 `frames out`/`in` (线缆发/收帧),
 `ping` (PONG/PING 次数) 与 `rtt` (最近往返, 无样本写 `n/a`).
 
 ### TCP 代理 `[tcp]`
@@ -229,15 +234,15 @@ fakeTCP 的 CABLE 行不打印 `trunc`; `retx`/`retxB`/`dup` 仅非零时出现.
 | `streams` | 活跃流/上限 (`active/max`) | `tx` / `rx` | 发出/收到的流帧载荷字节 |
 | `open` | 打开成功次数 | `fail` | 打开失败总数 (含目标拒绝) |
 | `timeout` | 连接/确认/打开超时 | `connfail` | 出口 connect/DNS 失败 |
-| `full` | 表满且无空闲候选被拒的新流 | `idle` | 无数据超时回收的流 |
-| `retx` | 重传帧/字节 | `ack` | 发出的累计 ACK 数 |
-| `rst` | 发出/收到的 RST 数 | `unk` | 未知流帧 (已结束/旧 ID) |
-| `bad` | 畸形/非法状态流帧 | `txsfail` | 发送回调失败 |
-| `fderr` | 本地/出口 socket 读写失败 | `thr` | 有可读数据但令牌不足的等待次数 |
-| `rate` | 当前生效的 TCP 速率预算 (自动 Kbps/Mbps, 含共享分配, 丢包折扣与 `--tcp-rate-kbps` 硬上限) | `bo` | 探测环乘性退让次数 |
-| `g` | 全局探测速率 (自动 Kbps/Mbps, 与 `[link]` 的 `rate` 同源) | `win` | 当前有积压流的每流发送窗口 (字节) |
-| `fast` | 快速重传次数 | `wlim` | 窗口满/排队导致的限流次数 |
-| `ka` | 真实 TCP 连接的 keepalive 开启成功/失败次数 | | |
+| `resfail` | 出口目标域名解析失败 (含在 `connfail` 内) | `full` | 表满且无空闲候选被拒的新流 |
+| `idle` | 无数据超时回收的流 | `retx` | 重传帧/字节 |
+| `ack` | 发出的累计 ACK 数 | `rst` | 发出/收到的 RST 数 |
+| `unk` | 未知流帧 (已结束/旧 ID) | `bad` | 畸形/非法状态流帧 |
+| `txsfail` | 发送回调失败 | `fderr` | 本地/出口 socket 读写失败 |
+| `thr` | 有可读数据但令牌不足的等待次数 | `rate` | 当前生效的 TCP 速率预算 (自动 Kbps/Mbps, 含共享分配, 丢包折扣与 `--tcp-rate-kbps` 硬上限) |
+| `bo` | 探测环乘性退让次数 | `g` | 全局探测速率 (自动 Kbps/Mbps, 与 `[link]` 的 `rate` 同源) |
+| `win` | 当前有积压流的每流发送窗口 (字节) | `fast` | 快速重传次数 |
+| `wlim` | 窗口满/排队导致的限流次数 | `ka` | 真实 TCP 连接的 keepalive 开启成功/失败次数 |
 
 `idle` 只算"连续没有业务数据"的流: 显式关闭, ACK, 控制帧不刷新计时; 超过
 `--tcp-idle-ms` 后发 RST 并释放两端 fd. 超时流由定时扫描回收 (表满准入前也会先清扫一遍);

@@ -62,6 +62,7 @@
 #include "tunnel/runtime.h"
 #include "util/clock.h"
 #include "util/control_loop.h"
+#include "util/log_limit.h"
 #include "util/task.h"
 #include "wire/block_link.h"
 #include "wire/fec_negotiation.h"
@@ -190,6 +191,8 @@ class TunnelClient {
   std::uint64_t fwd_down = 0;
   std::uint64_t fwd_truncated = 0;
   std::uint64_t flow_expired = 0;
+  std::uint64_t flow_evicted = 0;
+  ga::util::LogLimiter log_limit_;
   std::vector<uint8_t> flow_env;
   std::vector<uint8_t> game_out;
   std::array<uint8_t, kMaxDatagram> relay_buf{};
@@ -320,6 +323,7 @@ int TunnelClient::setup_ingress() {
     tcfg.idle_timeout_ns =
         static_cast<std::int64_t>(args.tcp_idle_ms) * 1'000'000;
     tcfg.link_budget = link_budget;
+    tcfg.log_tag = "client";
     tcp_mgr = std::make_unique<ga::proxy::TcpStreamManager>(
         tcfg, ga::proxy::TcpStreamManager::FrameSender{});
   }
@@ -445,6 +449,16 @@ std::uint32_t TunnelClient::flow_for(std::uint32_t ingress,
         [](const auto& entry) { return entry.second.last_ns; });
     game_src_to_id.erase(flow_key(victim->second.ingress, victim->second.src));
     game_flows.erase(victim);
+    ++flow_evicted;
+    const ga::util::LogLimiter::Result res = log_limit_.allow("udp-evict", tns);
+    if (res.emit) {
+      std::printf(
+          "[client] udp flow table full (max %d), evicting least recently "
+          "used flow%s\n",
+          args.udp_max_flows,
+          ga::util::suppressed_suffix(res.suppressed).c_str());
+      std::fflush(stdout);
+    }
   }
   // 0 保留给"没有流"; 其余 32 位都是普通流 ID. 长时间高频换源把计数推过
   // 2^32 时回绕, 跳过 0 和仍在表里的 ID.
@@ -1422,13 +1436,14 @@ void TunnelClient::print_panels(std::int64_t tns) {
     // 关联数是"有几个应用真的在通过我上网"的证据. 它掉到 0 而上下行还在涨,
     // 说明有程序在用旧的关联 — SOCKS5 客户端不一定会重连.
     std::printf(
-        "[socks5] assoc %d  conns %zu  reject %llu  ka %llu/%llu  "
+        "[socks5] assoc %d  conns %zu  reject %llu  ctlbad %llu  ka %llu/%llu  "
         "flows %zu  up %llu "
         " down %llu  bad %llu  "
         "trunc %llu  noflow %llu  outer %llu  "
-        "pad %llu  expired %llu\n",
+        "pad %llu  expired %llu  evict %llu\n",
         socks5->associations(), socks5->connections(),
         static_cast<unsigned long long>(socks5->rejected()),
+        static_cast<unsigned long long>(socks5->control_bad()),
         static_cast<unsigned long long>(socks5->keepalive_ok()),
         static_cast<unsigned long long>(socks5->keepalive_fail()),
         game_flows.size(), static_cast<unsigned long long>(relay_up),
@@ -1438,7 +1453,8 @@ void TunnelClient::print_panels(std::int64_t tns) {
         static_cast<unsigned long long>(relay_unknown),
         static_cast<unsigned long long>(sessions.rx_outer_bad()),
         static_cast<unsigned long long>(sessions.tx_outer_pad()),
-        static_cast<unsigned long long>(flow_expired));
+        static_cast<unsigned long long>(flow_expired),
+        static_cast<unsigned long long>(flow_evicted));
     std::fflush(stdout);
   }
   if (!forwards.empty()) {
@@ -1448,14 +1464,15 @@ void TunnelClient::print_panels(std::int64_t tns) {
         "[forward] maps %zu  flows %zu  up "
         "%llu  down %llu  trunc %llu  "
         "bad %llu  noflow %llu  "
-        "expired %llu\n",
+        "expired %llu  evict %llu\n",
         forwards.size(), game_flows.size(),
         static_cast<unsigned long long>(fwd_up),
         static_cast<unsigned long long>(fwd_down),
         static_cast<unsigned long long>(fwd_truncated),
         static_cast<unsigned long long>(relay_bad),
         static_cast<unsigned long long>(relay_unknown),
-        static_cast<unsigned long long>(flow_expired));
+        static_cast<unsigned long long>(flow_expired),
+        static_cast<unsigned long long>(flow_evicted));
     std::fflush(stdout);
   }
   if (tcp_mgr != nullptr) {
@@ -1914,28 +1931,30 @@ void TunnelClient::cleanup_and_report() {
           "socks5: flows %zu  up %llu  down "
           "%llu  bad %llu  trunc %llu  "
           "noflow %llu  assoc %llu  expired "
-          "%llu\n",
+          "%llu  evict %llu\n",
           game_flows.size(), static_cast<unsigned long long>(relay_up),
           static_cast<unsigned long long>(relay_down),
           static_cast<unsigned long long>(relay_bad),
           static_cast<unsigned long long>(relay_truncated),
           static_cast<unsigned long long>(relay_unknown),
           static_cast<unsigned long long>(socks5->accepted()),
-          static_cast<unsigned long long>(flow_expired));
+          static_cast<unsigned long long>(flow_expired),
+          static_cast<unsigned long long>(flow_evicted));
     }
     if (!forwards.empty()) {
       std::printf(
           "forward: maps %zu  flows %zu  up "
           "%llu  down %llu  trunc %llu  "
           "bad %llu  noflow %llu  "
-          "expired %llu\n",
+          "expired %llu  evict %llu\n",
           forwards.size(), game_flows.size(),
           static_cast<unsigned long long>(fwd_up),
           static_cast<unsigned long long>(fwd_down),
           static_cast<unsigned long long>(fwd_truncated),
           static_cast<unsigned long long>(relay_bad),
           static_cast<unsigned long long>(relay_unknown),
-          static_cast<unsigned long long>(flow_expired));
+          static_cast<unsigned long long>(flow_expired),
+          static_cast<unsigned long long>(flow_evicted));
     }
     if (!tcp_forwards.empty()) {
       std::printf(

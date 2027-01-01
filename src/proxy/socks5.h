@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+#include "util/log_limit.h"
+
 // SOCKS5(RFC 1928) 的控制面: UDP ASSOCIATE 与 (可选的) TCP CONNECT.
 //
 // UDP 数据走现有信封; CONNECT 由接管回调交给独立的可靠流模块, 控制连接本身
@@ -177,6 +179,8 @@ class Socks5Server {
   // 控制连接是真实 TCP: 内核 keepalive 开启成功/失败次数.
   std::uint64_t keepalive_ok() const { return keepalive_ok_; }
   std::uint64_t keepalive_fail() const { return keepalive_fail_; }
+  // 控制握手被拒/应答写失败次数 (超连接上限仍只计 rejected).
+  std::uint64_t control_bad() const { return control_bad_; }
 
  private:
   struct Conn {
@@ -186,8 +190,10 @@ class Socks5Server {
   };
 
   // 返回 false 表示这条连接该关了 (协议错, EOF, 写失败).
-  bool advance(Conn* c, int* granted);
+  bool advance(Conn* c, int* granted, std::int64_t now_ns);
   void drop(std::size_t idx);
+  void event(const std::string& key, std::int64_t now_ns,
+             const std::string& msg);
 
   int listen_fd_ = -1;
   std::uint16_t port_ = 0;
@@ -197,8 +203,10 @@ class Socks5Server {
   int assoc_ = 0;
   std::uint64_t accepted_ = 0;
   std::uint64_t rejected_ = 0;
+  std::uint64_t control_bad_ = 0;
   std::uint64_t keepalive_ok_ = 0;
   std::uint64_t keepalive_fail_ = 0;
+  ga::util::LogLimiter log_limit_;
 };
 
 }  // namespace ga::proxy

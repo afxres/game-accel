@@ -4,6 +4,7 @@
 #include <sys/socket.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -56,6 +57,17 @@ void set_target_port(sockaddr_storage* ss, std::uint16_t port) {
   }
 }
 
+void relay_log(ExitRelay* r, const std::string& key, std::int64_t now_ns,
+               const std::string& msg) {
+  const ga::util::LogLimiter::Result res = r->log_limit.allow(key, now_ns);
+  if (!res.emit) {
+    return;
+  }
+  std::printf("[%s] %s%s\n", r->log_tag.empty() ? "relay" : r->log_tag.c_str(),
+              msg.c_str(), ga::util::suppressed_suffix(res.suppressed).c_str());
+  std::fflush(stdout);
+}
+
 // target 是当前包的投递目标, 用来决定出口 socket 的绑定地址与地址族:
 // 回环目标必须只绑回环 (IPv4 127.0.0.1 / IPv6 ::1), 其余绑 --relay-bind4 /
 // --relay-bind6. 同一流后续包如果在回环/非回环或 IPv4/IPv6 之间切换
@@ -100,6 +112,10 @@ ExitRelay::Flow* relay_flow(ExitRelay* r, std::uint32_t id,
         [](const auto& entry) { return entry.second->last_ns; });
     if (victim != r->flows.end()) {
       r->flows.erase(victim);
+      ++r->evicted;
+      relay_log(r, "udp-evict", now_ns,
+                "udp flow table full (max " + std::to_string(r->max_flows) +
+                    "), evicting least recently used flow");
     }
   }
   auto f = std::make_unique<ExitRelay::Flow>();
@@ -209,6 +225,9 @@ void poll_dns(ExitRelay* r, std::int64_t now_ns) {
       dns_cache_store(r, res.host, addr, now_ns);
     } else {
       dns_cache_store_failure(r, res.host, now_ns);
+      relay_log(r, "dns:" + res.host, now_ns,
+                "dns " + ga::util::log_field(res.host) + " failed: " +
+                    (res.error.empty() ? "unknown error" : res.error));
     }
   }
 }
@@ -274,12 +293,17 @@ RelayTargetStatus relay_target_async(ExitRelay* r, const ga::proxy::Envelope& e,
   if (host.find('\0') != std::string::npos) {
     ++r->unresolved;
     dns_cache_store_failure(r, host, tns);
+    relay_log(r, "dns-badhost", tns, "dns invalid hostname (embedded NUL)");
     return RelayTargetStatus::kError;
   }
   ga::net::CaresResolver* dns = ensure_dns_resolver(r);
   if (!dns->valid()) {
     ++r->unresolved;
     dns_cache_store_failure(r, host, tns);
+    relay_log(r, "dns-resolver", tns,
+              "dns resolver unavailable: " +
+                  (dns->error().empty() ? std::string("unknown error")
+                                        : ga::util::log_field(dns->error())));
     return RelayTargetStatus::kError;
   }
   (void)dns->submit(host, r->dns_prefer_v6, false, tns);
