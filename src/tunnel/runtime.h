@@ -85,8 +85,6 @@ void poll_add(std::vector<pollfd>* fds, int fd);
 int wait_ms_until(std::int64_t deadline_ns, std::int64_t now);
 std::int64_t earlier(std::int64_t a, std::int64_t b);
 std::int64_t ms_to_deadline(double delta_ms, std::int64_t now);
-// 无 fd 的定时等待: 统一走 poll() 而非线程 sleep, EINTR 时按剩余时间续等.
-void wait_timeout_ms(int ms);
 void wait_events(std::vector<pollfd>* fds, std::int64_t deadline_ns,
                  std::int64_t now);
 

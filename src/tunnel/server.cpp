@@ -61,6 +61,8 @@
 #include "tunnel/probe.h"
 #include "tunnel/runtime.h"
 #include "util/clock.h"
+#include "util/control_loop.h"
+#include "util/task.h"
 #include "wire/block_link.h"
 #include "wire/fec_negotiation.h"
 #include "wire/feedback.h"
@@ -73,7 +75,9 @@ using ga::cli::parse_tunnel_args;
 using ga::cli::TunnelArgs;
 using ga::cli::validate_tunnel_args;
 using ga::net::kMaxDatagram;
+using ga::util::ControlLoop;
 using ga::util::steady_ns;
+using ga::util::Task;
 
 namespace {
 
@@ -116,10 +120,10 @@ class ServerSession {
         tag("srv" + std::to_string(in_wid)),
         sim(in_args.sim_loss) {}
 
-  ServeResult run();
+  Task<ServeResult> run(ControlLoop& loop);
 
  private:
-  ga::net::OpenStatus open_cable();
+  Task<ga::net::OpenStatus> open_cable(ControlLoop& loop);
   void init_tcp_manager();
   void init_metrics();
   bool feed_rekey(std::span<const std::uint8_t> in,
@@ -241,11 +245,11 @@ class ServerSession {
   bool skip_poll = false;
 };
 
-ga::net::OpenStatus ServerSession::open_cable() {
+Task<ga::net::OpenStatus> ServerSession::open_cable(ControlLoop& loop) {
   ga::net::CableKind kind;
   if (!ga::net::parse_cable(args.cable, &kind, &err)) {
     std::fprintf(stderr, "%s\n", err.c_str());
-    return ga::net::OpenStatus::kEnvBroken;
+    co_return ga::net::OpenStatus::kEnvBroken;
   }
   ga::net::CableConfig ccfg;
   ccfg.kind = kind;
@@ -278,18 +282,19 @@ ga::net::OpenStatus ServerSession::open_cable() {
   // "致命性误判"一节).
   ga::net::OpenStatus opened = cable->begin_open(ccfg, &err);
   while (opened == ga::net::OpenStatus::kInProgress) {
-    pollfd pfd{cable->fd(), POLLIN, 0};
+    std::vector<pollfd> fds;
+    poll_add(&fds, cable->fd());
     const std::int64_t now = steady_ns();
     const std::int64_t deadline =
         earlier(cable->next_open_deadline_ns(), now + 100'000'000);
-    (void)::poll(&pfd, 1, wait_ms_until(deadline, now));
+    co_await loop.await_poll(&fds, deadline);
     opened = cable->step_open(&err);
   }
   if (opened == ga::net::OpenStatus::kEnvBroken) {
     std::fprintf(stderr, "[srv%d] cable open failed: %s\n", wid, err.c_str());
   }
   if (opened != ga::net::OpenStatus::kOk) {
-    return opened;
+    co_return opened;
   }
   std::printf("[srv%d] tunnel server: %s  proto ga/%u  %s\n", wid,
               cable->describe().c_str(),
@@ -298,7 +303,7 @@ ga::net::OpenStatus ServerSession::open_cable() {
   std::printf("  stats %dms  log %dms  sim-loss %.1f%%\n", args.stats_ms,
               args.log_ms, args.sim_loss * 100.0);
   std::fflush(stdout);
-  return opened;
+  co_return opened;
 }
 
 void ServerSession::init_tcp_manager() {
@@ -1344,11 +1349,11 @@ void ServerSession::cleanup_and_report() {
   }
 }
 
-ServeResult ServerSession::run() {
-  const auto opened = open_cable();
+Task<ServeResult> ServerSession::run(ControlLoop& loop) {
+  const auto opened = co_await open_cable(loop);
   if (opened != ga::net::OpenStatus::kOk) {
-    return opened == ga::net::OpenStatus::kEnvBroken ? ServeResult::kFatal
-                                                     : ServeResult::kDone;
+    co_return opened == ga::net::OpenStatus::kEnvBroken ? ServeResult::kFatal
+                                                        : ServeResult::kDone;
   }
 
   // 出口中继. 绑 0 让内核挑端口: 出口不需要一个固定端口, 因为没有谁需要"主动
@@ -1486,19 +1491,45 @@ ServeResult ServerSession::run() {
   }
 
   cleanup_and_report();
-  return ServeResult::kDone;
+  co_return ServeResult::kDone;
 }
 
 // 一个 worker 服务一个客户端, 结束后回池子里等下一个 SYN.
 // announce_wait 由 worker 线程跨轮持有: 启动时打印一次 opening; 空闲超时
 // (kNoPeer) 不再重复刷屏, 只有真的建过链, 会话结束回到等待池后才再打一次.
-ServeResult serve_one_client(
-    const TunnelArgs& args, const ga::crypto::Psk& psk, AcceptGate* gate,
-    int wid, const std::shared_ptr<ga::wire::LinkBudget>& link_budget,
+Task<ServeResult> serve_one_client(
+    ControlLoop& loop, const TunnelArgs& args, const ga::crypto::Psk& psk,
+    AcceptGate* gate, int wid,
+    const std::shared_ptr<ga::wire::LinkBudget>& link_budget,
     ga::monitor::MonitorHub* monitor, bool* announce_wait) {
   ServerSession session(args, psk, gate, wid, link_budget, monitor,
                         announce_wait);
-  return session.run();
+  co_return co_await session.run(loop);
+}
+
+// worker 线程的控制面: 等新会话 (open_cable 的 fd/定时等待) -> 同步跑数据面
+// 会话主循环 -> 回池子前的 50ms 冷却. 数据面 run_session 本体仍是同步函数,
+// 协程只负责把外层顺序流程写成线性代码; 不新增调度线程, 不引入三方运行时.
+Task<void> server_worker(
+    ControlLoop& loop, const TunnelArgs& args, const ga::crypto::Psk& psk,
+    AcceptGate* gate, int wid,
+    const std::shared_ptr<ga::wire::LinkBudget>& link_budget,
+    ga::monitor::MonitorHub* monitor, bool* announce_wait,
+    std::atomic<bool>* fatal) {
+  while (!fatal->load(std::memory_order_relaxed)) {
+    const ServeResult rc = co_await serve_one_client(
+        loop, args, psk, gate, wid, link_budget, monitor, announce_wait);
+    monitor->clear(static_cast<std::uint32_t>(wid));
+    gate->release(wid);
+    if (rc == ServeResult::kFatal) {
+      fatal->store(true, std::memory_order_relaxed);
+      break;
+    }
+    // 刚放掉对端的槽就立刻再抢同一个 SYN 没有意义; 给内核一点时间把
+    // 上一会话的尾包收干净.
+    co_await loop.sleep_ms(50);
+  }
+  co_return;
 }
 
 }  // namespace
@@ -1585,19 +1616,9 @@ int cmd_tunnel_server(int argc, char** argv, const char* build_rev) {
       auto link_budget = std::make_shared<ga::wire::LinkBudget>();
       link_budget->configure(budget_config(args), steady_ns());
       bool announce_wait = true;
-      while (!fatal.load(std::memory_order_relaxed)) {
-        const ServeResult rc = serve_one_client(
-            args, psk, &gate, i, link_budget, &monitor_hub, &announce_wait);
-        monitor_hub.clear(static_cast<std::uint32_t>(i));
-        gate.release(i);
-        if (rc == ServeResult::kFatal) {
-          fatal.store(true, std::memory_order_relaxed);
-          break;
-        }
-        // 刚放掉对端的槽就立刻再抢同一个 SYN 没有意义; 给内核一点时间把
-        // 上一会话的尾包收干净.
-        wait_timeout_ms(50);
-      }
+      ControlLoop loop;
+      loop.run(server_worker(loop, args, psk, &gate, i, link_budget,
+                             &monitor_hub, &announce_wait, &fatal));
     });
   }
   for (auto& t : workers) {

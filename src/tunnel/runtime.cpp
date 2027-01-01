@@ -220,33 +220,6 @@ std::int64_t ms_to_deadline(double delta_ms, std::int64_t now) {
   return now + static_cast<std::int64_t>(delta_ms * 1'000'000.0);
 }
 
-// 无 fd 的定时等待. 统一走 poll() 而不是线程 sleep, 信号打断时按剩余时间续等.
-void wait_timeout_ms(int ms) {
-  if (ms <= 0) {
-    return;
-  }
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
-  for (;;) {
-    const auto now = std::chrono::steady_clock::now();
-    if (now >= deadline) {
-      return;
-    }
-    const auto remain_us =
-        std::chrono::duration_cast<std::chrono::microseconds>(deadline - now)
-            .count();
-    const int wait_ms =
-        remain_us <= 0 ? 0 : static_cast<int>((remain_us + 999) / 1000);
-    if (wait_ms <= 0) {
-      return;
-    }
-    const int rc = ::poll(nullptr, 0, wait_ms);
-    if (rc < 0 && errno != EINTR) {
-      return;
-    }
-  }
-}
-
 // 跑一次 poll. fd 集合每轮重建: 流表会因新建/回收而变化, 缓存一份 fd 列表
 // 迟早会 poll 到一个已经关掉的数字 (EBADF, 或者更糟: 同一个数字被新 socket
 // 复用, 于是醒来却读错对象).

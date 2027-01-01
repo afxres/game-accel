@@ -87,6 +87,8 @@ fakeTCP shard 丢包率, 高峰期限速/降级主要打在 ICMP 上; 判断重�
 src/main.cpp                 子命令入口 (参数分派, usage, version 与覆盖率钩子)
 src/util/bytes.h             大端编解码原语 (put/get u16/u32/u64), 握手/反馈/流帧/选项共用
 src/util/clock.h             单调/墙钟时间换算 (纳秒与毫秒), 主循环/线缆/监控共用
+src/util/task.h              最小无栈协程 Task<T>/Task<void> (只给控制面, 不进每包热路径)
+src/util/control_loop.*      控制面单线程事件循环: poll 驱动的 fd/定时等待与取消令牌
 src/net/addr.*               IPv4 文本格式化, 路由源地址查询, 回环判定 (IPv4/IPv6)
 src/net/udp_socket.*         非阻塞 UDP 封装 (喂字节/吐字节, 不带协议状态)
 src/net/tcp_listener.*       非阻塞 TCP 监听/accept 封装 (只持 fd, 供 --tcp-forward 用)
@@ -1116,11 +1118,27 @@ WireGuard 自己承认"mac2 生效前那波 INIT 照样做 ECDH". 原文: <https
 
 任何往主循环里塞轮询的改动都要重新量这三件事: 空闲 CPU, 中继 RTT, 丢包数.
 
-控制面同样不再有阻塞式等待: fakeTCP 建链由 `begin_open`/`step_open` 分步推进, 客户端
-`--peer` 解析走 `PeerResolver` 分步驱动 c-ares (字面地址立即完成, 域名由 poll 推进),
-重连退避/worker 回池间隔用 `wait_timeout_ms` (内部 `poll(nullptr, 0, ms)`), 本地入口等待
-`wait_for_local_request` 用有界 `poll` 而非 `poll(-1)`. 数据面状态机仍保持原样, 这些改动
-只是把原先占着线程的阻塞点换成可被事件循环/死线推进的原语.
+控制面同样不再有阻塞式等待. Phase 0 把阻塞点换成非阻塞原语: fakeTCP 建链由
+`begin_open`/`step_open` 分步推进, 客户端 `--peer` 解析走 `PeerResolver` 分步驱动 c-ares
+(字面地址立即完成, 域名由 poll 推进). Phase 1 再在控制面加一层最小协程, 把外层重连
+状态写成线性流程, 数据面状态机保持原样.
+
+### 控制面协程: 只写线性流程, 数据面仍是同步状态机
+- `src/util/task.h`: 最小无栈协程 `Task<T>` / `Task<void>` (C++20, 懒启动, 对称转移).
+- `src/util/control_loop.*`: 单线程 `ControlLoop`, 复用 `poll` 统一管理 fd 等待与定时死线,
+  提供 `await_poll` / `await_events` / `await_readable` / `await_writable` / `await_timer` /
+  `sleep_ms` 以及 `CancelSource` / `CancelToken`. 不新增线程, 不引入三方运行时; poll 仍是
+  唯一的等待来源.
+- 客户端 `control_flow()` 把 等本地流量 → DNS → fakeTCP 建链 → 会话 → 闲时等待 → 重连退避
+  写成一条顺序协程; 真正跑包与定时器的 `run_session()` 原样作为普通函数调用.
+- 服务端每个 worker 的 `server_worker()` 用协程串起 等 SYN (`open_cable` 的 `await_poll`) →
+  同步跑 `run_session()` → 50ms 冷却; 数据面主循环本身一行未改成协程.
+- **硬边界: 每包路径禁止 `co_await`.** 协程帧分配/恢复与调度开销在热路径上是负收益, 还会
+  破坏 `std::span` 指向临时缓冲区的生命周期假设与显式状态机的确定性时序; 这里只允许在
+  秒级/分钟级的控制面边界挂起. 需要取消时由 `CancelSource` 触发等待返回 `kCancelled`,
+  不在数据面每包路径做取消检查.
+- 这套改动解决的是控制面可读性与可维护性, **不减少 `poll` 调用次数, 也不降低每包系统调用
+  开销**; 若目标是后者, 应单独评估 `epoll`/批量收发, 不能归因于协程.
 
 ## 8. 本地实时面板 `ga watch`
 

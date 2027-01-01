@@ -61,6 +61,8 @@
 #include "tunnel/probe.h"
 #include "tunnel/runtime.h"
 #include "util/clock.h"
+#include "util/control_loop.h"
+#include "util/task.h"
 #include "wire/block_link.h"
 #include "wire/fec_negotiation.h"
 #include "wire/feedback.h"
@@ -74,8 +76,11 @@ using ga::cli::parse_tunnel_args;
 using ga::cli::TunnelArgs;
 using ga::cli::validate_tunnel_args;
 using ga::net::kMaxDatagram;
+using ga::util::ControlLoop;
 using ga::util::steady_ms;
 using ga::util::steady_ns;
+using ga::util::Task;
+using ga::util::WaitStatus;
 
 // 客户端一次会话尝试的结局. 代理/映射模式下 kRetry 走进程内重连 (重新解析
 // --peer, 重新握手, 重建线缆); 只有启动/配置类不可恢复错误才 kFatal 退进程.
@@ -96,10 +101,12 @@ class TunnelClient {
                        const sockaddr_storage& src) const;
   std::uint32_t flow_for(std::uint32_t ingress, const sockaddr_storage& src,
                          std::int64_t tns);
-  void wait_for_local_request();
-  bool resolve_peer_async(sockaddr_storage* out);
-  ga::net::OpenStatus open_cable_async(const ga::net::CableConfig& cfg,
-                                       std::string* out_err);
+  Task<void> wait_for_local_request(ControlLoop& loop);
+  Task<bool> resolve_peer_async(ControlLoop& loop, sockaddr_storage* out);
+  Task<ga::net::OpenStatus> open_cable_async(ControlLoop& loop,
+                                             const ga::net::CableConfig& cfg,
+                                             std::string* out_err);
+  Task<int> control_flow(ControlLoop& loop);
   std::uint64_t next_init_ts_ns();
 
   void init_session_state();
@@ -458,7 +465,7 @@ std::uint32_t TunnelClient::flow_for(std::uint32_t ingress,
   return id;
 }
 
-void TunnelClient::wait_for_local_request() {
+Task<void> TunnelClient::wait_for_local_request(ControlLoop& loop) {
   // 业务闲时断开之后的状态: 不主动建链, 等本地入口出现第一个 datagram.
   // SOCKS5 控制连接照常服务 (游戏先 ASSOCIATE 再发 UDP); 真正触发建链的是
   // relay_sock / 静态映射上的可读事件. 等待期间一个字节都不发, 触发连接的那
@@ -482,22 +489,18 @@ void TunnelClient::wait_for_local_request() {
     // 这之后的 fd 属于 SOCKS5 控制连接: 只服务, 不算"有业务".
     const std::size_t udp_count = fds.size();
     if (udp_count == 0 && socks5 == nullptr) {
-      return;  // 没有本地入口 (理论上到不了): 别在这里空转
+      co_return;  // 没有本地入口 (理论上到不了): 别在这里空转
     }
     if (socks5 != nullptr) {
       socks5->append_pollfds(&fds);
     }
-    // 不设无限超时: 等待状态也要周期性醒来检查信号/退出路径, 不能把线程
-    // 永远钉死在 poll(-1) 上.
-    const int n = ::poll(fds.data(), fds.size(), kMaxIdleWaitMs);
-    if (n < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      return;  // poll 坏到这个程度, 交给下一轮尝试去报错
+    if (fds.empty()) {
+      co_return;
     }
-    if (n == 0) {
-      continue;
+    const WaitStatus waited =
+        co_await loop.await_poll(&fds, ga::util::kNoDeadlineNs);
+    if (waited != WaitStatus::kReady) {
+      co_return;
     }
     if (socks5 != nullptr) {
       socks5->poll(steady_ns());
@@ -505,19 +508,20 @@ void TunnelClient::wait_for_local_request() {
     if (tcp_mgr != nullptr && tcp_mgr->has_pending_open()) {
       std::printf("local TCP CONNECT; reconnecting\n");
       std::fflush(stdout);
-      return;
+      co_return;
     }
     for (std::size_t i = 0; i < udp_count; ++i) {
       if ((fds[i].revents & POLLIN) != 0) {
         std::printf("local traffic; reconnecting\n");
         std::fflush(stdout);
-        return;
+        co_return;
       }
     }
   }
 }
 
-bool TunnelClient::resolve_peer_async(sockaddr_storage* out) {
+Task<bool> TunnelClient::resolve_peer_async(ControlLoop& loop,
+                                            sockaddr_storage* out) {
   ga::net::PeerResolver resolver(
       args.peer, args.listen_port != 0 ? args.listen_port : 4042,
       args.dns_servers);
@@ -526,32 +530,40 @@ bool TunnelClient::resolve_peer_async(sockaddr_storage* out) {
     std::vector<pollfd> fds;
     resolver.append_pollfds(&fds);
     const std::int64_t now = steady_ns();
-    const int timeout_ms = wait_ms_until(resolver.next_deadline_ns(now), now);
-    (void)::poll(fds.empty() ? nullptr : fds.data(), fds.size(), timeout_ms);
+    const std::int64_t max_slice =
+        now + static_cast<std::int64_t>(kMaxIdleWaitMs) * 1'000'000LL;
+    const std::int64_t wait_deadline =
+        std::min(resolver.next_deadline_ns(now), max_slice);
+    const WaitStatus waited = co_await loop.await_poll(&fds, wait_deadline);
+    if (waited == WaitStatus::kCancelled) {
+      co_return false;
+    }
     const std::int64_t after = steady_ns();
     resolver.process_poll(fds, after);
     status = resolver.finish();
   }
   if (status != ga::net::PeerResolver::Status::kOk) {
-    return false;
+    co_return false;
   }
   *out = resolver.addr();
-  return true;
+  co_return true;
 }
 
-ga::net::OpenStatus TunnelClient::open_cable_async(
-    const ga::net::CableConfig& cfg, std::string* out_err) {
+Task<ga::net::OpenStatus> TunnelClient::open_cable_async(
+    ControlLoop& loop, const ga::net::CableConfig& cfg, std::string* out_err) {
   cable = ga::net::make_cable(cfg.kind);
   ga::net::OpenStatus opened = cable->begin_open(cfg, out_err);
   while (opened == ga::net::OpenStatus::kInProgress) {
     std::vector<pollfd> fds;
     poll_add(&fds, cable->fd());
-    const std::int64_t now = steady_ns();
-    const int timeout_ms = wait_ms_until(cable->next_open_deadline_ns(), now);
-    (void)::poll(fds.empty() ? nullptr : fds.data(), fds.size(), timeout_ms);
+    const WaitStatus waited =
+        co_await loop.await_poll(&fds, cable->next_open_deadline_ns());
+    if (waited == WaitStatus::kCancelled) {
+      co_return ga::net::OpenStatus::kNoPeer;
+    }
     opened = cable->step_open(out_err);
   }
-  return opened;
+  co_return opened;
 }
 
 std::uint64_t TunnelClient::next_init_ts_ns() {
@@ -2150,6 +2162,11 @@ int TunnelClient::run(int argc, char** argv, const char* build_rev) {
   prev_established = false;
   wait_for_traffic = false;
   last_init_ts_ns = 0;
+  ControlLoop loop;
+  return loop.run(control_flow(loop));
+}
+
+Task<int> TunnelClient::control_flow(ControlLoop& loop) {
   for (int attempt = 1;; ++attempt) {
     monitor_hub->clear(0);
     if (wait_for_traffic) {
@@ -2159,7 +2176,7 @@ int TunnelClient::run(int argc, char** argv, const char* build_rev) {
       // 对端也已经把 worker 还回池子.
       wait_for_traffic = false;
       reconnect_backoff_ms = 0;
-      wait_for_local_request();
+      co_await wait_for_local_request(loop);
     } else if (attempt > 1) {
       // 刚正常断开 (业务闲时/对端失联)
       // 的会话立即重连; 连续失败才退避.
@@ -2177,7 +2194,7 @@ int TunnelClient::run(int argc, char** argv, const char* build_rev) {
       std::printf("\n");
       std::fflush(stdout);
       if (wait_ms > 0) {
-        wait_timeout_ms(wait_ms);
+        co_await loop.sleep_ms(wait_ms);
       }
     }
     // 这一轮怎么结束: 探针模式原样退出;
@@ -2187,11 +2204,11 @@ int TunnelClient::run(int argc, char** argv, const char* build_rev) {
     end = SessionEnd::kProbeDone;
     on_demand = false;
 
-    if (!resolve_peer_async(&dst)) {
+    if (!co_await resolve_peer_async(loop, &dst)) {
       std::fprintf(stderr, "cannot resolve peer: %s (DNS?)\n",
                    args.peer.c_str());
       if (!local_ingress) {
-        return 2;
+        co_return 2;
       }
       prev_established = false;
       continue;
@@ -2217,11 +2234,11 @@ int TunnelClient::run(int argc, char** argv, const char* build_rev) {
     std::printf("tunnel client: opening %s -> %s ...\n",
                 ga::net::cable_name(kind), args.peer.c_str());
     std::fflush(stdout);
-    const auto opened = open_cable_async(ccfg, &err);
+    const auto opened = co_await open_cable_async(loop, ccfg, &err);
     if (opened != ga::net::OpenStatus::kOk) {
       std::fprintf(stderr, "cable open failed: %s\n", err.c_str());
       if (opened == ga::net::OpenStatus::kEnvBroken || !local_ingress) {
-        return 1;
+        co_return 1;
       }
       prev_established = false;
       continue;
@@ -2232,11 +2249,11 @@ int TunnelClient::run(int argc, char** argv, const char* build_rev) {
     init.clear();
     if (!hs->begin(&init, next_init_ts_ns())) {
       std::fprintf(stderr, "handshake begin failed: %s\n", hs->error());
-      return 1;
+      co_return 1;
     }
     init_session_state();
     if (!run_session()) {
-      return exit_code_;
+      co_return exit_code_;
     }
     prev_established = established;
     wait_for_traffic = on_demand;
@@ -2249,6 +2266,7 @@ int TunnelClient::run(int argc, char** argv, const char* build_rev) {
         "up\n");
     std::fflush(stdout);
   }
+  co_return exit_code_;
 }
 
 }  // namespace
