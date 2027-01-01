@@ -26,9 +26,6 @@ struct ChartPoint {
   double ploss_pct = -1.0;
   double closs_pct = -1.0;
   double hbloss_pct = -1.0;
-  double peer_ploss_pct = -1.0;
-  double peer_closs_pct = -1.0;
-  double peer_hbloss_pct = -1.0;
 };
 
 ChartPoint make_chart_point(const monitor::SnapshotHeader& h,

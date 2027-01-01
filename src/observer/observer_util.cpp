@@ -114,9 +114,6 @@ ChartPoint make_chart_point(const monitor::SnapshotHeader& h,
   p.ploss_pct = s.ploss_pct;
   p.closs_pct = s.closs_pct;
   p.hbloss_pct = s.hbloss_pct;
-  p.peer_ploss_pct = s.peer_ploss_pct;
-  p.peer_closs_pct = s.peer_closs_pct;
-  p.peer_hbloss_pct = s.peer_hbloss_pct;
   return p;
 }
 
@@ -136,10 +133,10 @@ void append_history(std::deque<ChartPoint>* h, const ChartPoint& p,
 }
 
 nlohmann::json history_point_json(const ChartPoint& p) {
-  return nlohmann::json::array(
-      {p.t_ms, p.link_mbps, p.tcp_mbps, p.udp_cap_mbps, p.up_mbps, p.down_mbps,
-       p.rtt_ms, p.rtt_base_ms, p.rtt_thr_ms, p.ploss_pct, p.closs_pct,
-       p.hbloss_pct, p.peer_ploss_pct, p.peer_closs_pct, p.peer_hbloss_pct});
+  return nlohmann::json::array({p.t_ms, p.link_mbps, p.tcp_mbps, p.udp_cap_mbps,
+                                p.up_mbps, p.down_mbps, p.rtt_ms, p.rtt_base_ms,
+                                p.rtt_thr_ms, p.ploss_pct, p.closs_pct,
+                                p.hbloss_pct});
 }
 
 nlohmann::json history_response_json(

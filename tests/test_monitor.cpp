@@ -45,9 +45,6 @@ TEST_CASE("monitor: JSON snapshot encode/decode roundtrip and validation") {
   s.slots[0].rtt_mdev_ms = 4.3;
   s.slots[0].rtt_mdev_avg_ms = 4.6;
   s.slots[0].rtt_long_sigma_ms = 5.5;
-  s.slots[0].peer_ploss_pct = 3.25;
-  s.slots[0].peer_closs_pct = 0.25;
-  s.slots[0].peer_hbloss_pct = 4.5;
   s.slots[0].floss_pct = 10.0;
   s.slots[0].floss_scale = 0.75;
   s.slots[0].tcp_budget_bps = 2.5e6;
@@ -135,9 +132,6 @@ TEST_CASE("monitor: JSON snapshot encode/decode roundtrip and validation") {
   CHECK(out.slots[0].rtt_mdev_ms == doctest::Approx(4.3));
   CHECK(out.slots[0].rtt_mdev_avg_ms == doctest::Approx(4.6));
   CHECK(out.slots[0].rtt_long_sigma_ms == doctest::Approx(5.5));
-  CHECK(out.slots[0].peer_ploss_pct == doctest::Approx(3.25));
-  CHECK(out.slots[0].peer_closs_pct == doctest::Approx(0.25));
-  CHECK(out.slots[0].peer_hbloss_pct == doctest::Approx(4.5));
   CHECK(out.slots[0].floss_pct == doctest::Approx(10.0));
   CHECK(out.slots[0].floss_scale == doctest::Approx(0.75));
   CHECK(out.slots[0].tcp_budget_bps == doctest::Approx(2.5e6));
@@ -213,8 +207,10 @@ TEST_CASE("monitor: JSON snapshot encode/decode roundtrip and validation") {
     return in;
   };
   err.clear();
+  const std::string proto_key =
+      "\"proto\":" + std::to_string(ga::monitor::kProtoVersion);
   CHECK_FALSE(ga::monitor::decode_snapshot(
-      replace_once(compact, "\"proto\":17", "\"proto\":999"), &out, &err));
+      replace_once(compact, proto_key, "\"proto\":999"), &out, &err));
   CHECK(err.find("protocol") != std::string::npos);
   err.clear();
   const std::string magic_key =

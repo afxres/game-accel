@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <string>
 
+#include "monitor/monitor.h"
 #include "observer/observer.h"
 
 #ifndef GA_BUILD_ID
@@ -152,7 +153,9 @@ int main(int argc, char** argv) {
       return 0;
     }
     if (a == "--version") {
-      std::printf("ga-observer proto 17 build %s\n", ga::observer::build_id());
+      std::printf("ga-observer proto %u build %s\n",
+                  static_cast<unsigned>(ga::monitor::kProtoVersion),
+                  ga::observer::build_id());
       return 0;
     }
   }

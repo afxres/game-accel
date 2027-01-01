@@ -14,7 +14,7 @@
 namespace ga::monitor {
 
 constexpr std::uint32_t kMagic = 0x47415732u;  // "GAW2"
-constexpr std::uint32_t kProtoVersion = 17;
+constexpr std::uint32_t kProtoVersion = 18;
 constexpr std::size_t kMaxWorkers = 64;
 constexpr std::size_t kBuildMax = 32;
 constexpr std::size_t kMaxSnapshotJsonBytes = 1024 * 1024;
@@ -81,9 +81,6 @@ struct SlotSnapshot {
   double rloss_pct = -1.0;
   double ploss_pct = -1.0;
   double hbloss_pct = -1.0;
-  double peer_ploss_pct = -1.0;
-  double peer_closs_pct = -1.0;
-  double peer_hbloss_pct = -1.0;
 
   // Exit relay / local forward / socks5.
   std::uint32_t relay_flows = 0;

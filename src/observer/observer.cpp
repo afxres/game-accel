@@ -936,7 +936,7 @@ void Daemon::handle_history(FetchTask* task, RemoteView* r, const json& j,
       continue;
     }
     for (const auto& pt : *pts) {
-      if (!pt.is_array() || pt.size() < 15) {
+      if (!pt.is_array() || pt.size() < 12) {
         continue;
       }
       auto num = [&](std::size_t idx) {
@@ -955,9 +955,6 @@ void Daemon::handle_history(FetchTask* task, RemoteView* r, const json& j,
       p.ploss_pct = num(9);
       p.closs_pct = num(10);
       p.hbloss_pct = num(11);
-      p.peer_ploss_pct = num(12);
-      p.peer_closs_pct = num(13);
-      p.peer_hbloss_pct = num(14);
       append_history(&hist[static_cast<std::size_t>(widx)], p, keep_ms);
     }
   }

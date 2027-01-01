@@ -266,7 +266,7 @@ class TunnelClient {
   LinkWindow link_win;
   RttMdev rtt_mdev;
   PeerFrameLoss frame_loss;
-  PeerObservation peer_obs;
+
   int sample_ms = 0;
   LinkMetrics link_metrics;
   std::int64_t t0_ns = 0;
@@ -704,7 +704,7 @@ void TunnelClient::init_session_state() {
   link_win = LinkWindow{};
   rtt_mdev.configure(args.log_ms);
   frame_loss = PeerFrameLoss{};
-  peer_obs = PeerObservation{};
+
   // 采样周期取 stats_ms 与 log_ms 的较小值 (理由见服务端同名注释).
   sample_ms = std::min(args.stats_ms, args.log_ms);
   link_win.configure(sample_ms, args.log_ms);
@@ -962,9 +962,8 @@ bool TunnelClient::feed_rekey(std::span<const std::uint8_t> in,
     // seq = 0: 这是 rekey 确认帧, 不是周期采样,
     // 不进心跳丢包统计.
     err.clear();
-    send_ping(*cable, dst, sessions.staged(),
-              make_probe(0, now_tns, *cable, link_metrics), &ping_scratch,
-              &err);
+    send_ping(*cable, dst, sessions.staged(), make_probe(0, now_tns, *cable),
+              &ping_scratch, &err);
     if (!err.empty()) {
       note_send_failure("rekey-ping", err);
     }
@@ -1015,9 +1014,8 @@ void TunnelClient::handle_rekey_timers(double now, std::int64_t tns) {
         }
         const std::int64_t ptns = steady_ns();
         err.clear();
-        send_ping(*cable, dst, sessions.staged(),
-                  make_probe(0, ptns, *cable, link_metrics), &ping_scratch,
-                  &err);
+        send_ping(*cable, dst, sessions.staged(), make_probe(0, ptns, *cable),
+                  &ping_scratch, &err);
         if (!err.empty()) {
           note_send_failure("rekey-ping", err);
         }
@@ -1318,9 +1316,8 @@ void TunnelClient::maybe_send_ping(std::int64_t tns, bool ping_due) {
   if (ping_due && session != nullptr) {
     err.clear();
     ++pings_sent;
-    send_ping(*cable, dst, session,
-              make_probe(pings_sent, tns, *cable, link_metrics), &ping_scratch,
-              &err);
+    send_ping(*cable, dst, session, make_probe(pings_sent, tns, *cable),
+              &ping_scratch, &err);
     if (!err.empty()) {
       note_send_failure("ping", err);
     }
@@ -1418,11 +1415,6 @@ void TunnelClient::sample_stats(std::int64_t tns) {
   double mdev_ms = -1.0;
   if (rtt_mdev.mdev_ms(tns, &mdev_ms)) {
     m.rtt_mdev_ms = mdev_ms;
-  }
-  if (peer_obs.report_ns >= 0 && tns - peer_obs.report_ns <= kRttStaleNs) {
-    m.peer_ploss_pct = peer_obs.ploss_pct;
-    m.peer_closs_pct = peer_obs.closs_pct;
-    m.peer_hbloss_pct = peer_obs.hbloss_pct;
   }
   // 出方向丢包率只看底层数据帧, 贴标签比例再乘
   // kRetxScale, 口径见服务端同段注释.
@@ -1925,9 +1917,8 @@ void TunnelClient::on_record(const ga::crypto::OuterHeader& oh,
   if (handle_ping(plain, type, &probe)) {
     if (probe.seq != 0) {
       frame_loss.report(tns, probe.rx_frames, cable->tx_frames());
-      note_peer_probe(probe, tns, &peer_obs);
     }
-    const Probe local = make_probe(0, tns, *cable, link_metrics);
+    const Probe local = make_probe(0, tns, *cable);
     err.clear();
     send_pong(*cable, dst, session, probe, local, &ping_scratch, &err);
     if (!err.empty()) {
@@ -1956,7 +1947,6 @@ void TunnelClient::on_record(const ga::crypto::OuterHeader& oh,
     if (probe.seq != 0) {
       ++pongs_seen;
       frame_loss.report(tns, probe.rx_frames, cable->tx_frames());
-      note_peer_probe(probe, tns, &peer_obs);
     }
     return;
   }

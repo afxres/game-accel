@@ -66,9 +66,6 @@ TEST_SUITE("tunnel_runtime") {
     p.seq = 0x0102030405060708ull;
     p.tns = 0x1122334455667788ll;
     p.rx_frames = 0x0a0b0c0d0e0f1011ull;
-    p.ploss_bp = 1234;
-    p.closs_bp = 56;
-    p.hbloss_bp = 789;
     const auto raw = encode_probe(p);
     REQUIRE(raw.size() == ga::tunnel::kProbeWireLen);
     Probe out;
@@ -76,28 +73,9 @@ TEST_SUITE("tunnel_runtime") {
     CHECK(out.seq == p.seq);
     CHECK(out.tns == p.tns);
     CHECK(out.rx_frames == p.rx_frames);
-    CHECK(out.ploss_bp == p.ploss_bp);
-    CHECK(out.closs_bp == p.closs_bp);
-    CHECK(out.hbloss_bp == p.hbloss_bp);
 
     std::array<std::uint8_t, ga::tunnel::kProbeWireLen - 1> short_buf{};
     CHECK_FALSE(decode_probe(short_buf, &out));
-  }
-
-  TEST_CASE("note_peer_probe 解出对侧观测并把哨兵转成无效") {
-    Probe p;
-    p.ploss_bp = 250;
-    p.closs_bp = 10;
-    p.hbloss_bp = 500;
-    ga::tunnel::PeerObservation obs;
-    ga::tunnel::note_peer_probe(p, 999, &obs);
-    CHECK(obs.report_ns == 999);
-    CHECK(obs.ploss_pct == doctest::Approx(2.5));
-    CHECK(obs.closs_pct == doctest::Approx(0.1));
-    CHECK(obs.hbloss_pct == doctest::Approx(5.0));
-    p.ploss_bp = ga::tunnel::kProbeLossInvalid;
-    ga::tunnel::note_peer_probe(p, 1000, &obs);
-    CHECK(obs.ploss_pct < 0.0);
   }
 
   TEST_CASE("fec_params_from_args 按 relay-class 映射类别并保留数值项") {

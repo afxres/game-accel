@@ -71,9 +71,6 @@ void copy_build(const std::string& src, char* dst) {
   F(rloss_pct)                \
   F(ploss_pct)                \
   F(hbloss_pct)               \
-  F(peer_ploss_pct)           \
-  F(peer_closs_pct)           \
-  F(peer_hbloss_pct)          \
   F(relay_flows)              \
   F(relay_max)                \
   F(relay_up)                 \

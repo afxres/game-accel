@@ -130,10 +130,10 @@ TEST_CASE("observer util: chart points, history window and ordering") {
   REQUIRE(j.at("workers").size() == 2);
   CHECK(j.at("workers")[0].at("worker") == 0);
   CHECK(j.at("workers")[0].at("points").size() == 2);
-  CHECK(j.at("workers")[0].at("points")[0].size() == 15);
+  CHECK(j.at("workers")[0].at("points")[0].size() == 12);
   CHECK(j.at("workers")[1].at("points").empty());
   const auto pj = history_point_json(p);
-  CHECK(pj.size() == 15);
+  CHECK(pj.size() == 12);
   CHECK(pj[0].get<std::int64_t>() == p.t_ms);
   CHECK(pj[1].get<double>() == doctest::Approx(4.0));
 }

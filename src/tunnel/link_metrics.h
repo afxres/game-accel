@@ -35,10 +35,6 @@ struct LinkMetrics {
   // 最近一个日志窗口 (--log-ms) 内所有 PONG 样本的 RTT 标准差 (ms),
   // 至少 2 个样本才有值; 体感延迟近似, 供 [CABLE] / --once 展示.
   double rtt_mdev_ms = -1.0;
-  // 对端经 PING/PONG 报来的本端观测摘要, -1 表示尚未收到或已过期.
-  double peer_ploss_pct = -1.0;
-  double peer_closs_pct = -1.0;
-  double peer_hbloss_pct = -1.0;
 };
 
 // 日志窗口滑动窗口: 采样按 stats_ms 节拍, 窗口按 log_ms 长度. span 是

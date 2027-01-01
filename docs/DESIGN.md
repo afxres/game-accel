@@ -209,18 +209,14 @@ m=3, 变成 4 x (20 + 64) = 336 B (28 倍) — 省头的前提是块里装的是
 放在超时分支意味着"只有收不到包时才发心跳", 而**断线前的静默期恰恰是数据最少的时刻**,
 那时最需要证据. 所以 PING 与 FEEDBACK 并列, 每个循环都检查 `next_ping_ns`.
 
-### 探活载荷: 心跳对账 + 对端观测摘要
-PING/PONG 共用同一份 30 B 固定载荷 (小端), 字段依次为 `seq(8)` / `tns(8)` /
-`rx_frames(8)` / `ploss(2)` / `closs(2)` / `hbloss(2)`. `rx_frames` 是本端累计收到的数据帧数;
-对端拿它与自己的 `tx_frames` 对账 (`p = 1 - Δrx_peer / Δtx_self`), 得到对端出方向的
-底层数据帧丢包率 (`floss`), 采样窗口和有效条件见 README.md 的"日志字段"一节.
-三项丢包是本端最近一个采样窗口的 `link_metrics` 值,
-单位 0.01% (100% = 10000), `0xFFFF` 表示暂无有效值; 对端经 `note_peer_probe` 收下后在 watch 的 `peer loss` 图表展示
-(语义是对端自己的 `ploss/closs/hbloss`).
-**PONG 只原样回带 `seq` 与 `tns`** (`tns` 用于发起端算 RTT), 其余字段必须换成应答方自己的
-观测; 原样回带会让发起端把本地值当对端值, 丢包对账恒为 0. `seq = 0` 是 rekey 确认帧, 不进
-心跳丢包统计, 也不更新对端观测. 对端观测超过 `kRttStaleNs` (5s) 未刷新即视为过期, 采样时
-回落为 `-1`; 载荷填充规则与线上总长见上文 `ga/3` 的说明.
+### 探活载荷: 心跳对账
+PING/PONG 共用同一份 24 B 固定载荷 (小端), 字段依次为 `seq(8)` / `tns(8)` /
+`rx_frames(8)`. `rx_frames` 是本端累计收到的数据帧数; 对端拿它与自己的 `tx_frames`
+对账 (`p = 1 - Δrx_peer / Δtx_self`), 得到对端出方向的底层数据帧丢包率 (`floss`),
+采样窗口和有效条件见 README.md 的"日志字段"一节.
+**PONG 只原样回带 `seq` 与 `tns`** (`tns` 用于发起端算 RTT), `rx_frames` 必须换成应答方
+自己的累计值; 原样回带会让发起端把本地值当对端值, 丢包对账恒为 0. `seq = 0` 是 rekey
+确认帧, 不进心跳丢包统计. 载荷填充规则与线上总长见上文 `ga/3` 的说明.
 
 ## 3. FEC
 
@@ -1065,7 +1061,7 @@ FINISH. 代价是任意 72 B 垃圾都会触发 2 次 HKDF; 现有 8 个 worker 
   仅是解掩码后的校验). 外层外键在构造 `Session` 时派生一次, 热路径每包只跑
   ChaCha20 keystream, 不调用 HKDF.
 - **控制帧 pad**: 从 `[80,127]` B 取目标长度, 仅在目标大于帧本身时补齐. 当前 PING/PONG 载荷
-  30 B, 无填充 66 B, 线上总长 80..127 B; `ga/7` 的 FEEDBACK 载荷 84 B, 无填充 120 B,
+  24 B, 无填充 60 B, 线上总长 80..127 B; `ga/7` 的 FEEDBACK 载荷 84 B, 无填充 120 B,
   线上总长 120..127 B. 这两个范围都含外层头和 tag. pad 在 tag 之后, 不认证; 数据帧/填充帧不允许 pad.
 
 **价值上限**: mask 不是机密性 (持有会话密钥者可还原), 也不抗流量形状分析 — FEC 的
@@ -1172,7 +1168,7 @@ JSON 快照, `ga-observer` 作为独立常驻进程采集指标/日志并提供�
   journald 面板按独立的 `--log-ms` (默认 10s) 打印, 两者共用同一次采样. 主循环只做一次短互斥
   拷贝, 不碰 socket; 展示与日志不会出现两套口径.
 - **JSON 线格式**: `WatchServer` 独立线程监听 `AF_UNIX`, 每次 epoch 变化把整份快照编码成一行
-  JSON (NDJSON, `magic=GAW2` + `proto=17` + build id) 推给所有已连接观察者; 新连接立刻收到
+  JSON (NDJSON, `magic=GAW2` + `proto=18` + build id) 推给所有已连接观察者; 新连接立刻收到
   当前帧. 快照还带实例元信息 (`instance`, `tcp_enabled`, `socks5_bind/port`, `peer`,
   `listen_port`) 与墙钟时间戳 (`sampled_wall_ms`), 供 observer 自动发现和跨主机曲线使用.
   编解码用 header-only 的 `nlohmann/json`, 序列化只在 WatchServer 线程做, 不进数据面主循环.

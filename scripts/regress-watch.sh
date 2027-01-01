@@ -237,13 +237,13 @@ assert srv_inst["ga-srv"]["role"] == "server"
 
 # Snapshot + history + log cache for a discovered client instance.
 snap = get_json(cli_port, "/api/instances/ga-cli/snapshot")
-assert snap["proto"] == 17 and snap["role"] == "client"
+assert snap["proto"] == 18 and snap["role"] == "client"
 assert snap["instance"] == "ga-cli" and len(snap["slots"]) == 1
 
 hist = get_json(cli_port, "/api/instances/ga-cli/history?window=60")
 pts = hist["workers"][0]["points"]
 assert hist["seeded"] is True and len(pts) >= 2, hist
-assert len(pts[0]) == 15
+assert len(pts[0]) == 12
 
 logs = get_json(cli_port, "/api/instances/ga-cli/logs?limit=50")
 assert logs["items"], logs
@@ -274,7 +274,7 @@ assert "event: log" in rbuf, rbuf[:400]
 # Server observer itself only needs loopback; verify it answers directly and
 # reports its own build/proto.
 meta = get_json(srv_port, "/api/meta")
-assert meta["proto"] == 17 and meta["build"], meta
+assert meta["proto"] == 18 and meta["build"], meta
 print("observer ok")
 PY
 if [ $? -ne 0 ]; then

@@ -302,7 +302,7 @@ Web 面板 `OVERVIEW` 默认展示实时值 (CPU 约 1 秒窗口, MEM 当前 RSS
 socket; 部署脚本 `deploy/run.sh` 默认按实例传入 `/run/ga-<role>[-<profile>]/monitor.sock`
 (systemd `RuntimeDirectory` 建目录, socket 权限 `0660`, 配置写 `WATCH_SOCKET=off` 可关).
 它只接受本机 Unix socket 连接, 不监听网络端口; 内容是每次采样 (`min(--stats-ms, --log-ms)`,
-默认 2s) 一行的 JSON 快照 (NDJSON, magic `GAW2` + proto 17 + build id 严格校验), 连接建立
+默认 2s) 一行的 JSON 快照 (NDJSON, magic `GAW2` + proto 18 + build id 严格校验), 连接建立
 立刻收到当前快照; 只传实时统计, 事件日志和周期文本日志仍由 journald 收集.
 
 Web 面板由独立常驻进程 `ga-observer` 提供 (单独 systemd unit, 与隧道进程生命周期解耦),
@@ -322,7 +322,7 @@ sudo systemctl enable --now ga-observer   # 客户端宿主: Web 服务, 默认 
 - **日志**: 按实例映射 unit 名 (`ga-client@<profile>`, `ga-server`) 用 `journalctl -o json`
   采集, 保留最近 `--log-lines` (默认 2000) 行; `--log-file <id>=<path>` 可用于手工运行和回归.
 - **Web UI**: 原生 HTML/CSS/JS, 静态文件在 `/opt/ga/web` (改前端无需重启 observer). 仪表盘
-  覆盖 OVERVIEW 指标卡 / 流量卡片 / 5 张趋势图 (link+TX/RX, budgets, loss, peer loss, RTT) /
+  覆盖 OVERVIEW 指标卡 / 流量卡片 / 4 张趋势图 (link+TX/RX, budgets, loss, RTT) /
   DETAIL 全字段 / 日志 (回溯, 过滤, 暂停, 跟随). 默认等宽字体, 可在 Settings 配置字体族与字号,
   支持亮色/暗色/跟随系统主题, 宽度自适应布局; 统一 UTF-8, 不再有 ASCII 开关.
 - **只读 HTTP API**: `GET /api/instances`, `/api/instances/<id>/snapshot`,
@@ -334,7 +334,7 @@ sudo systemctl enable --now ga-observer   # 客户端宿主: Web 服务, 默认 
   在浏览器订阅远端实例时经该 profile 的 ga 隧道发 SOCKS5 CONNECT 到服务端
   `127.0.0.1:<OBSERVER_REMOTE_PORT>` (默认 4043, 服务端需 `RELAY=1`), 按需拉取并合并为
   `remote-<profile>` 实例; 没有订阅时不保持隧道流. 远端 build/proto 不一致会明确报错.
-- **强版本校验**: 快照 JSON 带 `proto=17` 与编译期 build id, observer/`--once` 要求与 daemon
+- **强版本校验**: 快照 JSON 带 `proto=18` 与编译期 build id, observer/`--once` 要求与 daemon
   精确一致; 主程序与 observer 必须同一次构建一起升级, 不匹配时显式报错. 只替换
   `/opt/ga/web` 静态资源不影响运行中的进程.
 
