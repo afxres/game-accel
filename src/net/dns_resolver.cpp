@@ -576,6 +576,7 @@ PeerResolver::Status PeerResolver::start(std::int64_t now_ns) {
   }
   started_ = true;
   if (invalid_) {
+    error_ = "bad peer address";
     return Status::kFailed;
   }
   if (has_literal_) {
@@ -584,10 +585,13 @@ PeerResolver::Status PeerResolver::start(std::int64_t now_ns) {
   }
   resolver_ = std::make_unique<CaresResolver>(servers_csv_, 1);
   if (!resolver_->valid()) {
+    error_ = resolver_->error().empty() ? "dns resolver init failed"
+                                        : resolver_->error();
     return Status::kFailed;
   }
   if (resolver_->submit(host_, false, true, now_ns) ==
       CaresResolver::Submit::kBusy) {
+    error_ = "dns resolver busy";
     return Status::kFailed;
   }
   return Status::kPending;
@@ -620,6 +624,7 @@ PeerResolver::Status PeerResolver::finish() {
   }
   const DnsAnswer& answer = answers.front();
   if (!answer.ok || answer.addrs.empty()) {
+    error_ = answer.error.empty() ? "no address" : answer.error;
     return Status::kFailed;
   }
   addr_ = answer.addrs.front();
@@ -628,6 +633,7 @@ PeerResolver::Status PeerResolver::finish() {
   } else if (addr_.ss_family == AF_INET6) {
     reinterpret_cast<sockaddr_in6*>(&addr_)->sin6_port = htons(port_);
   } else {
+    error_ = "unsupported address family";
     return Status::kFailed;
   }
   return Status::kOk;

@@ -89,9 +89,11 @@ Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-
 没有样本写 `-`; `floss` 是按 PING/PONG 报告滑窗算的最近样本, 不走日志窗口.
 周期面板默认每 `--log-ms` (10s) 打一行, 采样与 watch 快照按 `min(--stats-ms, --log-ms)` (默认 2s) 刷新;
 连接建立/断开, rekey, 抢占, 空闲退出等事件日志不聚合, 仍然实时输出.
-失败类事件日志 (`dns` / `tcp` 流打开失败 / SOCKS5 控制拒绝 / UDP 流表 LRU 淘汰) 按原因或目标
-10 秒限频: 同一原因/目标每窗口只打首条, 窗口内被压掉的次数在下一窗口的首条末尾以
-`(+N suppressed)` 带回; 被压掉的同类事件仍计入周期行对应计数.
+失败类事件日志 (`dns` / `tcp` 流打开失败 / SOCKS5 控制拒绝 / UDP 流表 LRU 淘汰 / 线缆发送失败 /
+`relay bind/sendto` / 本地回程写 socket 失败) 按原因或目标 10 秒限频: 同一原因/目标每窗口只打
+首条, 窗口内被压掉的次数在下一窗口的首条末尾以 `(+N suppressed)` 带回; 被压掉的同类事件仍计入
+周期行对应计数. 首次握手预认证阶段的无效包不逐包打印, 服务端 `pre-auth timeout` 行汇总
+`(rx / badlen / drop / replay / reject)`; 客户端 `cannot resolve peer` 带 DNS 失败原因.
 
 `closs` / `rloss` / `ploss` 都来自块层; 直通链路或反馈历史不完整的窗口写 `-`.
 `hbloss` 不吃块层: PING 带序号, 按 PONG 回收率对账, 两种模式
@@ -207,6 +209,7 @@ fakeTCP 的 CABLE 行不打印 `trunc`; `retx`/`retxB`/`dup` 仅非零时出现.
 | `expired` | 空闲超时回收的流 | `accepted` | 静态 TCP 映射 accept 到的本地连接数 |
 | `acceptfail` | accept 真错误次数 | `ka` | SOCKS5 控制连接内核 keepalive 开启成功/失败次数 |
 | `ctlbad` | SOCKS5 控制握手被拒或应答写失败的次数 (超连接上限仍只计 `reject`) | `evict` | 流表满时按 LRU 淘汰的流数 (不含空闲 `expired` 回收) |
+| `deliverfail` | 回程写给本地入口 socket 失败的次数 (SOCKS5 与静态映射共用) | | |
 
 `bad` / `trunc` 在入口行也出现, `dlv` 在块层行出现但口径不同 (`[CABLE]` 是交付帧数, `[FEC]` 是交付块数/已结算块数). `[tcp-forward]` 只报
 监听入口 (`maps` / `accepted` / `acceptfail`), 每条连接的 open/fail/full/idle 与流量都记在同一条
@@ -224,7 +227,7 @@ fakeTCP 的 CABLE 行不打印 `trunc`; `retx`/`retxB`/`dup` 仅非零时出现.
 | `evict` | 流表满时按 LRU 淘汰的流数 (不含空闲 `expired` 回收) | | |
 
 会话结束时服务端还会打两行摘要: `[srvN] relay:` 用同一批计数 (`flows` / `up` / `down` / `bad` /
-`trunc` / `unresolved` / `dnsdrop` / `sendfail` / `evict`); `[srvN] server done:` 报 `frames out`/`in` (线缆发/收帧),
+`trunc` / `unresolved` / `dnsdrop` / `sendfail` / `bindfail` / `expired` / `evict`); `[srvN] server done:` 报 `frames out`/`in` (线缆发/收帧),
 `ping` (PONG/PING 次数) 与 `rtt` (最近往返, 无样本写 `n/a`).
 
 ### TCP 代理 `[tcp]`

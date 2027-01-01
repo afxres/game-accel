@@ -87,6 +87,8 @@ class PeerResolver {
   std::int64_t next_deadline_ns(std::int64_t now_ns) const;
 
   const sockaddr_storage& addr() const { return addr_; }
+  // 最近一次失败的原因 (参数非法 / resolver 初始化失败 / c-ares 错误文本).
+  const std::string& error() const { return error_; }
 
  private:
   std::string spec_;
@@ -97,6 +99,7 @@ class PeerResolver {
   bool started_ = false;
   sockaddr_storage literal_{};
   std::string host_;
+  std::string error_;
   uint16_t port_ = 0;
   sockaddr_storage addr_{};
   std::unique_ptr<CaresResolver> resolver_;

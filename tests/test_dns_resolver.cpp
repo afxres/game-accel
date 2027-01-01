@@ -370,6 +370,7 @@ TEST_CASE("peer resolver: non-blocking steps for literals and hostnames") {
 
   PeerResolver bad("peer.test:abc", 80, server.servers_csv());
   CHECK(bad.start(ga::util::steady_ns()) == PeerResolver::Status::kFailed);
+  CHECK_FALSE(bad.error().empty());
 
   auto drive = [](PeerResolver* r) {
     const std::int64_t deadline =
@@ -406,4 +407,5 @@ TEST_CASE("peer resolver: non-blocking steps for literals and hostnames") {
   REQUIRE(missing.start(ga::util::steady_ns()) ==
           PeerResolver::Status::kPending);
   CHECK(drive(&missing) == PeerResolver::Status::kFailed);
+  CHECK_FALSE(missing.error().empty());
 }

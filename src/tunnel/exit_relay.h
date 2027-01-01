@@ -102,6 +102,9 @@ void dns_cache_store_failure(ExitRelay* r, const std::string& host,
 // 缓存命中与 IP 字面量同步返回 kOk/kError.
 RelayTargetStatus relay_target_async(ExitRelay* r, const ga::proxy::Envelope& e,
                                      std::int64_t tns, sockaddr_storage* out);
+// 输出一条限频的出口事件日志 ([log_tag] 前缀, 同 key 10 秒首条 + suppressed).
+void relay_event_log(ExitRelay* r, const std::string& key, std::int64_t now_ns,
+                     const std::string& msg);
 // 收集解析完成/超时结果并写入缓存或负缓存. 服务端主循环每轮调用.
 void poll_dns(ExitRelay* r, std::int64_t now_ns);
 // c-ares 的 fd 接入主循环 poll 集合; poll 返回后把 revents 交回 c-ares.

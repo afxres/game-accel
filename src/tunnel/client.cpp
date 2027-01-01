@@ -103,7 +103,8 @@ class TunnelClient {
   std::uint32_t flow_for(std::uint32_t ingress, const sockaddr_storage& src,
                          std::int64_t tns);
   Task<void> wait_for_local_request(ControlLoop& loop);
-  Task<bool> resolve_peer_async(ControlLoop& loop, sockaddr_storage* out);
+  Task<bool> resolve_peer_async(ControlLoop& loop, sockaddr_storage* out,
+                                std::string* out_err);
   Task<ga::net::OpenStatus> open_cable_async(ControlLoop& loop,
                                              const ga::net::CableConfig& cfg,
                                              std::string* out_err);
@@ -132,6 +133,10 @@ class TunnelClient {
   void deliver(std::span<const std::uint8_t> frame, double now);
   bool feed_rekey(std::span<const std::uint8_t> in, std::int64_t now_tns,
                   double now_d, bool* was_running);
+  bool send_cable(std::span<const std::uint8_t> frame,
+                  const sockaddr_storage& to, const char* what);
+  void note_send_failure(const char* what, const std::string& detail);
+  void note_deliver_failure(const char* what, int err_no);
   bool on_handshake_packet(std::span<const std::uint8_t> dg, std::int64_t tns);
   void maybe_promote(ga::crypto::Session* auth_sess, std::int64_t tns,
                      double now);
@@ -192,6 +197,7 @@ class TunnelClient {
   std::uint64_t fwd_truncated = 0;
   std::uint64_t flow_expired = 0;
   std::uint64_t flow_evicted = 0;
+  std::uint64_t deliver_failed = 0;
   ga::util::LogLimiter log_limit_;
   std::vector<uint8_t> flow_env;
   std::vector<uint8_t> game_out;
@@ -535,7 +541,8 @@ Task<void> TunnelClient::wait_for_local_request(ControlLoop& loop) {
 }
 
 Task<bool> TunnelClient::resolve_peer_async(ControlLoop& loop,
-                                            sockaddr_storage* out) {
+                                            sockaddr_storage* out,
+                                            std::string* out_err) {
   ga::net::PeerResolver resolver(
       args.peer, args.listen_port != 0 ? args.listen_port : 4042,
       args.dns_servers);
@@ -550,6 +557,9 @@ Task<bool> TunnelClient::resolve_peer_async(ControlLoop& loop,
         std::min(resolver.next_deadline_ns(now), max_slice);
     const WaitStatus waited = co_await loop.await_poll(&fds, wait_deadline);
     if (waited == WaitStatus::kCancelled) {
+      if (out_err != nullptr) {
+        *out_err = "cancelled";
+      }
       co_return false;
     }
     const std::int64_t after = steady_ns();
@@ -557,10 +567,50 @@ Task<bool> TunnelClient::resolve_peer_async(ControlLoop& loop,
     status = resolver.finish();
   }
   if (status != ga::net::PeerResolver::Status::kOk) {
+    if (out_err != nullptr) {
+      *out_err = resolver.error();
+    }
     co_return false;
   }
   *out = resolver.addr();
   co_return true;
+}
+
+bool TunnelClient::send_cable(std::span<const std::uint8_t> frame,
+                              const sockaddr_storage& to, const char* what) {
+  err.clear();
+  const bool ok = cable->send(frame, to, &err);
+  if (!ok && !err.empty()) {
+    note_send_failure(what, err);
+  }
+  return ok;
+}
+
+void TunnelClient::note_send_failure(const char* what,
+                                     const std::string& detail) {
+  const ga::util::LogLimiter::Result res =
+      log_limit_.allow(std::string("cable:") + what, steady_ns());
+  if (!res.emit) {
+    return;
+  }
+  std::printf("[client] cable send failed (%s): %s%s\n", what,
+              ga::util::log_field(detail).c_str(),
+              ga::util::suppressed_suffix(res.suppressed).c_str());
+  std::fflush(stdout);
+}
+
+void TunnelClient::note_deliver_failure(const char* what, int err_no) {
+  ++deliver_failed;
+  const ga::util::LogLimiter::Result res = log_limit_.allow(
+      std::string("deliver:") + what + ":" + std::to_string(err_no),
+      steady_ns());
+  if (!res.emit) {
+    return;
+  }
+  std::printf("[client] local delivery failed (%s): errno=%d %s%s\n", what,
+              err_no, std::strerror(err_no),
+              ga::util::suppressed_suffix(res.suppressed).c_str());
+  std::fflush(stdout);
 }
 
 Task<ga::net::OpenStatus> TunnelClient::open_cable_async(
@@ -707,8 +757,7 @@ void TunnelClient::init_session_state() {
       if (!session->seal_as(ga::crypto::kRecordStream, frame, &sealed)) {
         return false;
       }
-      std::string send_err;
-      const bool sent = cable->send(sealed, dst, &send_err);
+      const bool sent = send_cable(sealed, dst, "tcp");
       if (sent && link_budget != nullptr) {
         link_budget->note_wire_bytes(ga::wire::LinkTrafficClass::kTcp,
                                      sealed.size());
@@ -777,7 +826,7 @@ TunnelClient::UpStatus TunnelClient::forward_up(
     if (sim.drop()) {
       return UpStatus::kNotReady;
     }
-    cable->send(sealed, dst, &err);
+    send_cable(sealed, dst, "record");
     return UpStatus::kSent;
   }
   // 直通模式也把已经封好的记录帧交给同一份发送整形: 线缆上仍然是一包一帧,
@@ -820,6 +869,8 @@ void TunnelClient::deliver(std::span<const std::uint8_t> frame, double now) {
     if (forwards[idx].sock.send(fe.env.data, fit->second.src) >= 0) {
       ++fwd_down;
       local_udp_rx_bytes += fe.env.data.size();
+    } else {
+      note_deliver_failure("forward", errno);
     }
     return;
   }
@@ -836,6 +887,8 @@ void TunnelClient::deliver(std::span<const std::uint8_t> frame, double now) {
   if (relay_sock.send(game_out, fit->second.src) >= 0) {
     ++relay_down;
     local_udp_rx_bytes += fe.env.data.size();
+  } else {
+    note_deliver_failure("socks5", errno);
   }
 }
 
@@ -889,7 +942,7 @@ bool TunnelClient::feed_rekey(std::span<const std::uint8_t> in,
     return true;
   }
   if (!rep.empty()) {
-    cable->send(rep, dst, &err);
+    send_cable(rep, dst, "rekey-resp");
   }
   if (rekey_hs->done()) {
     sessions.stage(std::make_unique<ga::crypto::Session>(
@@ -903,9 +956,13 @@ bool TunnelClient::feed_rekey(std::span<const std::uint8_t> in,
     rekey_next_send = now_d + retry_jitter_ms(150.0, 400.0);
     // seq = 0: 这是 rekey 确认帧, 不是周期采样,
     // 不进心跳丢包统计.
+    err.clear();
     send_ping(*cable, dst, sessions.staged(),
               make_probe(0, now_tns, *cable, link_metrics), &ping_scratch,
               &err);
+    if (!err.empty()) {
+      note_send_failure("rekey-ping", err);
+    }
   }
   return true;
 }
@@ -928,7 +985,7 @@ void TunnelClient::handle_rekey_timers(double now, std::int64_t tns) {
         rekey_hs.reset();
         next_rekey_ns = tns + 5'000'000'000;
       } else {
-        cable->send(rekey_init, dst, &err);
+        send_cable(rekey_init, dst, "rekey-init");
         rekey_next_send = now + retry_jitter_ms(150.0, 400.0);
         rekey_started_ms = now;
         ++rekey_starts;
@@ -941,7 +998,7 @@ void TunnelClient::handle_rekey_timers(double now, std::int64_t tns) {
     if (rekey_hs != nullptr && now >= rekey_next_send) {
       // INIT 重发: 字节不变, 时刻抖动 —
       // 与首次握手同一个理由.
-      cable->send(rekey_init, dst, &err);
+      send_cable(rekey_init, dst, "rekey-init");
       rekey_next_send = now + retry_jitter_ms(150.0, 400.0);
     }
     if (sessions.has_staged()) {
@@ -949,12 +1006,16 @@ void TunnelClient::handle_rekey_timers(double now, std::int64_t tns) {
         // FINISH 与 PING 一起重发. PING 才是让服务端提升的那一帧: FINISH
         // 只让握手状态机走到 done, 不产生任何回包, 丢一次就要干等 3 秒确认超时.
         if (!rekey_finish.empty()) {
-          cable->send(rekey_finish, dst, &err);
+          send_cable(rekey_finish, dst, "rekey-finish");
         }
         const std::int64_t ptns = steady_ns();
+        err.clear();
         send_ping(*cable, dst, sessions.staged(),
                   make_probe(0, ptns, *cable, link_metrics), &ping_scratch,
                   &err);
+        if (!err.empty()) {
+          note_send_failure("rekey-ping", err);
+        }
         rekey_next_send = now + retry_jitter_ms(150.0, 400.0);
       }
       if (now >= rekey_confirm_deadline) {
@@ -1256,7 +1317,7 @@ void TunnelClient::maybe_send_ping(std::int64_t tns, bool ping_due) {
               make_probe(pings_sent, tns, *cable, link_metrics), &ping_scratch,
               &err);
     if (!err.empty()) {
-      std::fprintf(stderr, "ping send failed: %s\n", err.c_str());
+      note_send_failure("ping", err);
     }
   }
 }
@@ -1268,17 +1329,29 @@ void TunnelClient::poll_tx(std::int64_t tns, bool fb_due) {
     shards.clear();
     tx->poll_tagged(tns, &shards);
     if (!shards.empty()) {
+      err.clear();
       send_shards(*cable, dst, shards, *tx, &sim, &err);
+      if (!err.empty()) {
+        note_send_failure("shards", err);
+      }
     }
     if (fb_due && rx != nullptr) {
+      err.clear();
       send_feedback(*cable, dst, session, rx.get(), tx->sent_through_stream(),
                     tx->sent_through_critical(), tns, &fb_scratch, &err);
+      if (!err.empty()) {
+        note_send_failure("feedback", err);
+      }
     }
   }
   if (record_pacer != nullptr) {
     records.clear();
     record_pacer->poll(tns, &records);
+    err.clear();
     send_frames(*cable, dst, records, &sim, &err);
+    if (!err.empty()) {
+      note_send_failure("frames", err);
+    }
   }
 }
 
@@ -1440,7 +1513,7 @@ void TunnelClient::print_panels(std::int64_t tns) {
         "flows %zu  up %llu "
         " down %llu  bad %llu  "
         "trunc %llu  noflow %llu  outer %llu  "
-        "pad %llu  expired %llu  evict %llu\n",
+        "pad %llu  expired %llu  evict %llu  deliverfail %llu\n",
         socks5->associations(), socks5->connections(),
         static_cast<unsigned long long>(socks5->rejected()),
         static_cast<unsigned long long>(socks5->control_bad()),
@@ -1454,7 +1527,8 @@ void TunnelClient::print_panels(std::int64_t tns) {
         static_cast<unsigned long long>(sessions.rx_outer_bad()),
         static_cast<unsigned long long>(sessions.tx_outer_pad()),
         static_cast<unsigned long long>(flow_expired),
-        static_cast<unsigned long long>(flow_evicted));
+        static_cast<unsigned long long>(flow_evicted),
+        static_cast<unsigned long long>(deliver_failed));
     std::fflush(stdout);
   }
   if (!forwards.empty()) {
@@ -1464,7 +1538,7 @@ void TunnelClient::print_panels(std::int64_t tns) {
         "[forward] maps %zu  flows %zu  up "
         "%llu  down %llu  trunc %llu  "
         "bad %llu  noflow %llu  "
-        "expired %llu  evict %llu\n",
+        "expired %llu  evict %llu  deliverfail %llu\n",
         forwards.size(), game_flows.size(),
         static_cast<unsigned long long>(fwd_up),
         static_cast<unsigned long long>(fwd_down),
@@ -1472,7 +1546,8 @@ void TunnelClient::print_panels(std::int64_t tns) {
         static_cast<unsigned long long>(relay_bad),
         static_cast<unsigned long long>(relay_unknown),
         static_cast<unsigned long long>(flow_expired),
-        static_cast<unsigned long long>(flow_evicted));
+        static_cast<unsigned long long>(flow_evicted),
+        static_cast<unsigned long long>(deliver_failed));
     std::fflush(stdout);
   }
   if (tcp_mgr != nullptr) {
@@ -1505,7 +1580,7 @@ void TunnelClient::print_panels(std::int64_t tns) {
 TunnelClient::ProbeStep TunnelClient::send_timers_and_probe(double now,
                                                             std::int64_t tns) {
   if (session == nullptr && now >= next_init && now < deadline) {
-    cable->send(init, dst, &err);
+    send_cable(init, dst, "init");
     // INIT 丢了就再来一次: 整轮重来,
     // 不复用旧状态. 时刻抖动, 字节不变.
     next_init = now + retry_jitter_ms(150.0, 400.0);
@@ -1517,7 +1592,7 @@ TunnelClient::ProbeStep TunnelClient::send_timers_and_probe(double now,
   if (session != nullptr && !established) {
     if (now >= next_finish) {
       if (!finish_msg.empty()) {
-        cable->send(finish_msg, dst, &err);
+        send_cable(finish_msg, dst, "finish");
       }
       next_finish = now + retry_jitter_ms(150.0, 400.0);
     }
@@ -1556,7 +1631,7 @@ TunnelClient::ProbeStep TunnelClient::send_timers_and_probe(double now,
       // 坏线上直接对照,
       // 而不是各跑一条不同的链路.
       if (!sim.drop()) {
-        cable->send(sealed, dst, &err);
+        send_cable(sealed, dst, "probe");
       }
     }
     // 块模式下这是"交给 FEC"的时刻, RTT 因此包含攒批等待 — 那正是要量的延迟税,
@@ -1649,7 +1724,7 @@ bool TunnelClient::on_handshake_packet(std::span<const std::uint8_t> dg,
     return true;
   }
   if (!reply.empty()) {
-    cable->send(reply, dst, &err);
+    send_cable(reply, dst, "handshake");
   }
   if (hs->done()) {
     // 以 RESP 回显为准. 服务端可能把某一项夹小
@@ -1838,7 +1913,11 @@ void TunnelClient::on_record(const ga::crypto::OuterHeader& oh,
       note_peer_probe(probe, tns, &peer_obs);
     }
     const Probe local = make_probe(0, tns, *cable, link_metrics);
+    err.clear();
     send_pong(*cable, dst, session, probe, local, &ping_scratch, &err);
+    if (!err.empty()) {
+      note_send_failure("pong", err);
+    }
     return;
   }
   if (handle_pong(plain, type, &probe)) {
@@ -1899,7 +1978,11 @@ void TunnelClient::cleanup_and_report() {
     shards.clear();
     tx->flush_tagged(tns, &shards);
     if (!shards.empty()) {
+      err.clear();
       send_shards(*cable, dst, shards, *tx, &sim, &err);
+      if (!err.empty()) {
+        note_send_failure("shards", err);
+      }
     }
     print_block_panel("client", static_cast<double>(tns - t0_ns) / 1e9,
                       tx.get(), rx.get(), sim, tns);
@@ -1907,7 +1990,11 @@ void TunnelClient::cleanup_and_report() {
   if (record_pacer != nullptr) {
     records.clear();
     record_pacer->flush(&records);
+    err.clear();
     send_frames(*cable, dst, records, &sim, &err);
+    if (!err.empty()) {
+      note_send_failure("frames", err);
+    }
   }
 
   char rtt_buf[32];
@@ -1931,7 +2018,7 @@ void TunnelClient::cleanup_and_report() {
           "socks5: flows %zu  up %llu  down "
           "%llu  bad %llu  trunc %llu  "
           "noflow %llu  assoc %llu  expired "
-          "%llu  evict %llu\n",
+          "%llu  evict %llu  deliverfail %llu\n",
           game_flows.size(), static_cast<unsigned long long>(relay_up),
           static_cast<unsigned long long>(relay_down),
           static_cast<unsigned long long>(relay_bad),
@@ -1939,14 +2026,15 @@ void TunnelClient::cleanup_and_report() {
           static_cast<unsigned long long>(relay_unknown),
           static_cast<unsigned long long>(socks5->accepted()),
           static_cast<unsigned long long>(flow_expired),
-          static_cast<unsigned long long>(flow_evicted));
+          static_cast<unsigned long long>(flow_evicted),
+          static_cast<unsigned long long>(deliver_failed));
     }
     if (!forwards.empty()) {
       std::printf(
           "forward: maps %zu  flows %zu  up "
           "%llu  down %llu  trunc %llu  "
           "bad %llu  noflow %llu  "
-          "expired %llu  evict %llu\n",
+          "expired %llu  evict %llu  deliverfail %llu\n",
           forwards.size(), game_flows.size(),
           static_cast<unsigned long long>(fwd_up),
           static_cast<unsigned long long>(fwd_down),
@@ -1954,7 +2042,8 @@ void TunnelClient::cleanup_and_report() {
           static_cast<unsigned long long>(relay_bad),
           static_cast<unsigned long long>(relay_unknown),
           static_cast<unsigned long long>(flow_expired),
-          static_cast<unsigned long long>(flow_evicted));
+          static_cast<unsigned long long>(flow_evicted),
+          static_cast<unsigned long long>(deliver_failed));
     }
     if (!tcp_forwards.empty()) {
       std::printf(
@@ -2248,9 +2337,13 @@ Task<int> TunnelClient::control_flow(ControlLoop& loop) {
     end = SessionEnd::kProbeDone;
     on_demand = false;
 
-    if (!co_await resolve_peer_async(loop, &dst)) {
-      std::fprintf(stderr, "cannot resolve peer: %s (DNS?)\n",
-                   args.peer.c_str());
+    std::string resolve_err;
+    if (!co_await resolve_peer_async(loop, &dst, &resolve_err)) {
+      const std::string reason = resolve_err.empty()
+                                     ? std::string("DNS?")
+                                     : ga::util::log_field(resolve_err);
+      std::fprintf(stderr, "cannot resolve peer: %s (%s)\n", args.peer.c_str(),
+                   reason.c_str());
       if (!local_ingress) {
         co_return 2;
       }

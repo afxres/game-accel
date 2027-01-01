@@ -1,5 +1,6 @@
 #include "tunnel/server.h"
 
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -13,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -62,6 +64,7 @@
 #include "tunnel/runtime.h"
 #include "util/clock.h"
 #include "util/control_loop.h"
+#include "util/log_limit.h"
 #include "util/task.h"
 #include "wire/block_link.h"
 #include "wire/fec_negotiation.h"
@@ -91,6 +94,23 @@ constexpr std::int64_t kPreAuthTimeoutMs = 5000;
 // 域名解析在途时暂存的 UDP 帧上限; 每帧最大一条信封, 防止坏域名洪水撑大内存.
 constexpr std::size_t kMaxPendingRelayFrames = 64;
 using ga::net::AcceptGate;
+
+std::string format_endpoint(const sockaddr_storage& ss) {
+  char ip[INET6_ADDRSTRLEN] = {};
+  if (ss.ss_family == AF_INET) {
+    const auto* v4 = reinterpret_cast<const sockaddr_in*>(&ss);
+    if (::inet_ntop(AF_INET, &v4->sin_addr, ip, sizeof(ip)) != nullptr) {
+      return std::string(ip) + ":" + std::to_string(ntohs(v4->sin_port));
+    }
+  } else if (ss.ss_family == AF_INET6) {
+    const auto* v6 = reinterpret_cast<const sockaddr_in6*>(&ss);
+    if (::inet_ntop(AF_INET6, &v6->sin6_addr, ip, sizeof(ip)) != nullptr) {
+      return "[" + std::string(ip) +
+             "]:" + std::to_string(ntohs(v6->sin6_port));
+    }
+  }
+  return "?";
+}
 
 // 一个 worker 这一轮的结果: kDone 表示会话结束 (包括"这一轮根本没对端"),
 // 回池子等下一个 SYN; kFatal 表示环境/配置问题, 重试没有意义, 整池退出.
@@ -157,6 +177,9 @@ class ServerSession {
                  std::span<const std::uint8_t> dg, ga::crypto::Session* hit,
                  const sockaddr_storage& from, std::int64_t tns);
   void cleanup_and_report();
+  bool send_cable(std::span<const std::uint8_t> frame,
+                  const sockaddr_storage& to, const char* what);
+  void note_send_failure(const char* what, const std::string& detail);
 
   const TunnelArgs& args;
   const ga::crypto::Psk& psk;
@@ -190,6 +213,14 @@ class ServerSession {
   bool fec_known = false;
   bool tcp_session = false;
   std::uint64_t tcp_unexpected = 0;
+  // 预认证阶段收包分类: rx 总数, badlen 长度越界, drop 解不开/验不过,
+  // replay 旧 INIT, reject 被握手裁决拒绝. 只在 pre-auth timeout 行汇总.
+  std::uint64_t preauth_rx = 0;
+  std::uint64_t preauth_badlen = 0;
+  std::uint64_t preauth_drop = 0;
+  std::uint64_t preauth_replay = 0;
+  std::uint64_t preauth_reject = 0;
+  ga::util::LogLimiter log_limit_;
   std::array<uint8_t, kMaxDatagram> buf{};
   std::vector<uint8_t> reply;
   std::vector<uint8_t> plain;
@@ -345,7 +376,7 @@ void ServerSession::init_tcp_manager() {
         return false;
       }
       std::string send_err;
-      const bool sent = cable->send(sealed, last_from, &send_err);
+      const bool sent = send_cable(sealed, last_from, "tcp");
       if (sent && link_budget != nullptr) {
         link_budget->note_wire_bytes(ga::wire::LinkTrafficClass::kTcp,
                                      sealed.size());
@@ -409,6 +440,29 @@ void ServerSession::init_metrics() {
                       cable->rx_ip_bytes(), t0_ns, &link_metrics);
 }
 
+bool ServerSession::send_cable(std::span<const std::uint8_t> frame,
+                               const sockaddr_storage& to, const char* what) {
+  err.clear();
+  const bool ok = cable->send(frame, to, &err);
+  if (!ok && !err.empty()) {
+    note_send_failure(what, err);
+  }
+  return ok;
+}
+
+void ServerSession::note_send_failure(const char* what,
+                                      const std::string& detail) {
+  const ga::util::LogLimiter::Result res =
+      log_limit_.allow(std::string("cable:") + what, steady_ns());
+  if (!res.emit) {
+    return;
+  }
+  std::printf("[%s] cable send failed (%s): %s%s\n", tag.c_str(), what,
+              ga::util::log_field(detail).c_str(),
+              ga::util::suppressed_suffix(res.suppressed).c_str());
+  std::fflush(stdout);
+}
+
 bool ServerSession::feed_rekey(std::span<const std::uint8_t> in,
                                const sockaddr_storage& from,
                                std::int64_t now_tns, bool* was_running) {
@@ -457,7 +511,7 @@ bool ServerSession::feed_rekey(std::span<const std::uint8_t> in,
     return false;
   }
   if (!rep.empty()) {
-    cable->send(rep, from, &err);
+    send_cable(rep, from, "rekey-resp");
   }
   if (rekey_hs->state() == ga::crypto::Handshake::State::kWaitFinish) {
     // INIT 处理完 (RESP 已发) 立刻把新代放进 staged. 不等 FINISH:
@@ -531,9 +585,20 @@ bool ServerSession::check_idle(std::int64_t tns) {
                              std::chrono::nanoseconds(tns - last_rx_ns))
                              .count();
   if (silent_ms > limit_ms) {
-    std::printf("[%s] %s %.0f ms, exiting\n", tag.c_str(),
-                session ? "link idle (last auth frame)" : "pre-auth timeout",
-                static_cast<double>(silent_ms));
+    if (session != nullptr) {
+      std::printf("[%s] link idle (last auth frame) %.0f ms, exiting\n",
+                  tag.c_str(), static_cast<double>(silent_ms));
+    } else {
+      std::printf(
+          "[%s] pre-auth timeout %.0f ms (rx %llu badlen %llu drop %llu "
+          "replay %llu reject %llu), exiting\n",
+          tag.c_str(), static_cast<double>(silent_ms),
+          static_cast<unsigned long long>(preauth_rx),
+          static_cast<unsigned long long>(preauth_badlen),
+          static_cast<unsigned long long>(preauth_drop),
+          static_cast<unsigned long long>(preauth_replay),
+          static_cast<unsigned long long>(preauth_reject));
+    }
     return false;
   }
   // 业务闲时. 上面的判据问"对端还活着吗" — PING/PONG 持续刷新 last_rx_ns,
@@ -631,7 +696,12 @@ void ServerSession::send_relay_up(const ga::proxy::FlowEnvelope& fe,
     return;
   }
   if (fp->sock.send(fe.env.data, target) < 0) {
+    const int e = errno;
     ++relay->send_failed;
+    relay_event_log(relay.get(), "relay-send:" + std::to_string(e), tns,
+                    "relay sendto " + format_endpoint(target) +
+                        " failed: errno=" + std::to_string(e) + " " +
+                        std::strerror(e));
     return;
   }
   ++relay->up;
@@ -740,7 +810,7 @@ void ServerSession::relay_down(std::int64_t tns) {
           if (record_pacer != nullptr) {
             record_pacer->submit(std::move(sealed), fid, tns);
           } else {
-            cable->send(sealed, last_from, &err);
+            send_cable(sealed, last_from, "record");
           }
           ++relay->down;
           ++fp->down;
@@ -759,7 +829,11 @@ void ServerSession::poll_tx(std::int64_t tns, bool fb_due) {
     tx->poll_tagged(tns, &shards);
     if (!shards.empty()) {
       if (have_from) {
+        err.clear();
         send_shards(*cable, last_from, shards, *tx, &sim, &err);
+        if (!err.empty()) {
+          note_send_failure("shards", err);
+        }
       } else {
         // 握手完成但数据还没来过. 丢掉必须说出来 — 静默丢数据是这一层
         // 最坏的失败方式.
@@ -770,9 +844,13 @@ void ServerSession::poll_tx(std::int64_t tns, bool fb_due) {
     }
     // 反馈是控制环的采样, 与块死线无关, 所以按自己的时钟发.
     if (fb_due && rx != nullptr && have_from) {
+      err.clear();
       send_feedback(*cable, last_from, session, rx.get(),
                     tx->sent_through_stream(), tx->sent_through_critical(), tns,
                     &fb_scratch, &err);
+      if (!err.empty()) {
+        note_send_failure("feedback", err);
+      }
     }
   }
   if (record_pacer != nullptr) {
@@ -780,7 +858,11 @@ void ServerSession::poll_tx(std::int64_t tns, bool fb_due) {
     record_pacer->poll(tns, &records);
     if (!records.empty()) {
       if (have_from) {
+        err.clear();
         send_frames(*cable, last_from, records, &sim, &err);
+        if (!err.empty()) {
+          note_send_failure("frames", err);
+        }
       } else {
         std::printf("[%s] record: %zu frames dropped (peer address unknown)\n",
                     tag.c_str(), records.size());
@@ -810,9 +892,13 @@ void ServerSession::maybe_send_ping(std::int64_t tns, bool ping_due) {
   // 每周期打印, 真会话的那两行会被淹掉 (这个文件里反复付过这笔账).
   if (ping_due && session != nullptr && have_from) {
     ++pings_sent;
+    err.clear();
     send_ping(*cable, last_from, session,
               make_probe(pings_sent, tns, *cable, link_metrics), &ping_scratch,
               &err);
+    if (!err.empty()) {
+      note_send_failure("ping", err);
+    }
   }
 }
 
@@ -978,6 +1064,12 @@ void ServerSession::print_panels(std::int64_t tns) {
 void ServerSession::on_handshake(std::span<const std::uint8_t> dg,
                                  const sockaddr_storage& from,
                                  std::int64_t tns) {
+  ++preauth_rx;
+  const bool hs_len_ok =
+      dg.size() >= ga::crypto::kHsMinLen && dg.size() <= ga::crypto::kHsMaxLen;
+  if (!hs_len_ok) {
+    ++preauth_badlen;
+  }
   if (!session) {
     if (!pending) {
       pending = std::make_unique<ga::crypto::Handshake>(
@@ -1011,6 +1103,7 @@ void ServerSession::on_handshake(std::span<const std::uint8_t> dg,
     const auto step = pending->feed(dg, &reply);
     if (step == ga::crypto::Step::kFatal) {
       // 认证失败只销毁"进行中的握手", 不碰活着的会话.
+      ++preauth_reject;
       std::printf("handshake rejected from %s: %s\n",
                   ga::net::format_addr(from).c_str(), pending->error());
       std::fflush(stdout);
@@ -1019,9 +1112,13 @@ void ServerSession::on_handshake(std::span<const std::uint8_t> dg,
     }
     if (step == ga::crypto::Step::kReplay) {
       // 旧 INIT 重放: 不重启进行中的握手, 不回包, 不报错.
+      ++preauth_replay;
       return;
     }
     if (step == ga::crypto::Step::kIgnored) {
+      if (hs_len_ok) {
+        ++preauth_drop;
+      }
       // 密钥确认 tag 不匹配: 只忽略这一帧, 保留待 FINISH 的握手状态,
       // 等合法 FINISH 重传. 每个握手对象只报一次.
       if (confirm_fails == 0 && pending->key_confirm_failures() != 0) {
@@ -1034,7 +1131,7 @@ void ServerSession::on_handshake(std::span<const std::uint8_t> dg,
       return;
     }
     if (!reply.empty()) {
-      cable->send(reply, from, &err);
+      send_cable(reply, from, "handshake");
     }
     if (pending->done()) {
       sessions.adopt(std::make_unique<ga::crypto::Session>(
@@ -1184,7 +1281,11 @@ bool ServerSession::on_shard(const ga::crypto::OuterHeader& oh,
     tx->add(h.cls, whole, tns);
     shards.clear();
     tx->poll_tagged(tns, &shards);
+    err.clear();
     send_shards(*cable, from, shards, *tx, &sim, &err);
+    if (!err.empty()) {
+      note_send_failure("shards", err);
+    }
   }
   return true;
 }
@@ -1231,6 +1332,9 @@ bool ServerSession::on_record(const ga::crypto::OuterHeader& oh,
     const Probe local = make_probe(0, tns, *cable, link_metrics);
     err.clear();
     send_pong(*cable, from, session, probe, local, &ping_scratch, &err);
+    if (!err.empty()) {
+      note_send_failure("pong", err);
+    }
     last_from = from;
     have_from = true;
     return true;
@@ -1303,7 +1407,7 @@ bool ServerSession::on_record(const ga::crypto::OuterHeader& oh,
   // 注意 fakeTCP 下线缆本身是绑死四元组的 (Cable::send 会拒绝发给别的地址),
   // 所以"换出口继续服务"只在 UDP 下成立. 这不是回退: fakeTCP 的连接语义本就
   // 不允许无协商换出口, 换网必须重连 — 而重连由探活发现, 见下.
-  cable->send(sealed, from, &err);
+  send_cable(sealed, from, "record");
   return true;
 }
 
@@ -1336,7 +1440,8 @@ void ServerSession::cleanup_and_report() {
     // 在游戏里都是"卡住不动".
     std::printf(
         "[srv%d] relay: flows %zu  up %llu  down %llu  bad %llu  trunc %llu  "
-        "unresolved %llu  dnsdrop %llu  sendfail %llu  evict %llu\n",
+        "unresolved %llu  dnsdrop %llu  sendfail %llu  bindfail %llu  "
+        "expired %llu  evict %llu\n",
         wid, relay->flows.size(), static_cast<unsigned long long>(relay->up),
         static_cast<unsigned long long>(relay->down),
         static_cast<unsigned long long>(relay->malformed),
@@ -1344,6 +1449,8 @@ void ServerSession::cleanup_and_report() {
         static_cast<unsigned long long>(relay->unresolved),
         static_cast<unsigned long long>(relay->dns_dropped),
         static_cast<unsigned long long>(relay->send_failed),
+        static_cast<unsigned long long>(relay->bind_failed),
+        static_cast<unsigned long long>(relay->expired),
         static_cast<unsigned long long>(relay->evicted));
   }
   if (announce_wait != nullptr && authenticated) {

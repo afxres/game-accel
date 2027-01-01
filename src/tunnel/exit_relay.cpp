@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <sys/socket.h>
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -57,8 +58,8 @@ void set_target_port(sockaddr_storage* ss, std::uint16_t port) {
   }
 }
 
-void relay_log(ExitRelay* r, const std::string& key, std::int64_t now_ns,
-               const std::string& msg) {
+void relay_event_log(ExitRelay* r, const std::string& key, std::int64_t now_ns,
+                     const std::string& msg) {
   const ga::util::LogLimiter::Result res = r->log_limit.allow(key, now_ns);
   if (!res.emit) {
     return;
@@ -66,6 +67,15 @@ void relay_log(ExitRelay* r, const std::string& key, std::int64_t now_ns,
   std::printf("[%s] %s%s\n", r->log_tag.empty() ? "relay" : r->log_tag.c_str(),
               msg.c_str(), ga::util::suppressed_suffix(res.suppressed).c_str());
   std::fflush(stdout);
+}
+
+void relay_bind_failed(ExitRelay* r, const std::string& bind_addr, int err,
+                       std::int64_t now_ns) {
+  ++r->bind_failed;
+  relay_event_log(
+      r, "relay-bind:" + bind_addr + ":" + std::to_string(err), now_ns,
+      "relay bind " + bind_addr + " failed: errno=" + std::to_string(err) +
+          " " + std::strerror(err));
 }
 
 // target 是当前包的投递目标, 用来决定出口 socket 的绑定地址与地址族:
@@ -95,7 +105,8 @@ ExitRelay::Flow* relay_flow(ExitRelay* r, std::uint32_t id,
     if (want_loopback != f->loopback_bound || want_family != f->family) {
       ga::net::UdpSocket replacement;
       if (!replacement.bind(0, bind_addr)) {
-        ++r->bind_failed;
+        const int e = errno;
+        relay_bind_failed(r, bind_addr, e, now_ns);
         return nullptr;
       }
       replacement.set_buffers(1 << 20, 1 << 20);
@@ -113,14 +124,16 @@ ExitRelay::Flow* relay_flow(ExitRelay* r, std::uint32_t id,
     if (victim != r->flows.end()) {
       r->flows.erase(victim);
       ++r->evicted;
-      relay_log(r, "udp-evict", now_ns,
-                "udp flow table full (max " + std::to_string(r->max_flows) +
-                    "), evicting least recently used flow");
+      relay_event_log(r, "udp-evict", now_ns,
+                      "udp flow table full (max " +
+                          std::to_string(r->max_flows) +
+                          "), evicting least recently used flow");
     }
   }
   auto f = std::make_unique<ExitRelay::Flow>();
   if (!f->sock.bind(0, bind_addr)) {
-    ++r->bind_failed;
+    const int e = errno;
+    relay_bind_failed(r, bind_addr, e, now_ns);
     return nullptr;
   }
   f->sock.set_buffers(1 << 20, 1 << 20);
@@ -225,9 +238,9 @@ void poll_dns(ExitRelay* r, std::int64_t now_ns) {
       dns_cache_store(r, res.host, addr, now_ns);
     } else {
       dns_cache_store_failure(r, res.host, now_ns);
-      relay_log(r, "dns:" + res.host, now_ns,
-                "dns " + ga::util::log_field(res.host) + " failed: " +
-                    (res.error.empty() ? "unknown error" : res.error));
+      relay_event_log(r, "dns:" + res.host, now_ns,
+                      "dns " + ga::util::log_field(res.host) + " failed: " +
+                          (res.error.empty() ? "unknown error" : res.error));
     }
   }
 }
@@ -293,17 +306,19 @@ RelayTargetStatus relay_target_async(ExitRelay* r, const ga::proxy::Envelope& e,
   if (host.find('\0') != std::string::npos) {
     ++r->unresolved;
     dns_cache_store_failure(r, host, tns);
-    relay_log(r, "dns-badhost", tns, "dns invalid hostname (embedded NUL)");
+    relay_event_log(r, "dns-badhost", tns,
+                    "dns invalid hostname (embedded NUL)");
     return RelayTargetStatus::kError;
   }
   ga::net::CaresResolver* dns = ensure_dns_resolver(r);
   if (!dns->valid()) {
     ++r->unresolved;
     dns_cache_store_failure(r, host, tns);
-    relay_log(r, "dns-resolver", tns,
-              "dns resolver unavailable: " +
-                  (dns->error().empty() ? std::string("unknown error")
-                                        : ga::util::log_field(dns->error())));
+    relay_event_log(
+        r, "dns-resolver", tns,
+        "dns resolver unavailable: " +
+            (dns->error().empty() ? std::string("unknown error")
+                                  : ga::util::log_field(dns->error())));
     return RelayTargetStatus::kError;
   }
   (void)dns->submit(host, r->dns_prefer_v6, false, tns);
