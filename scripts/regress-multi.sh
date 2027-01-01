@@ -90,7 +90,7 @@ write_conf() { # dir, socks5_port, fec, local_port, extra
     [[ -n "$extra" ]] && printf '%b' "$extra"
   } >"$dir/ga.conf"
 }
-write_conf "$DEST/profiles/a" "$PORT_SOCKS_A" 1 12001 "UDP_FORWARD_1=127.0.0.1:$PORT_FWD=127.0.0.1:$PORT_TGT\n"
+write_conf "$DEST/profiles/a" "$PORT_SOCKS_A" 1 12001 "UDP_FORWARD_1=127.0.0.1:$PORT_FWD=127.0.0.1:$PORT_TGT\nBUSINESS_IDLE_MS=600000\nREKEY_MS=300000\nPROBE_MAX_KBPS=150000\n"
 write_conf "$DEST/profiles/b" "$PORT_SOCKS_B" 0 12002
 
 dry() { GA_DRY_RUN=1 "$DEST/run.sh" "$1" 2>&1; }
@@ -118,6 +118,9 @@ if grep -qE -- '--fec( |$)' <<<"$OUT_B"; then
 else
   ok "profile b 没开 FEC"
 fi
+grep -q -- "--business-idle-ms 600000 --rekey-ms 300000 --probe-max-kbps 150000" <<<"$OUT_A" &&
+  ok "profile a 透传 BUSINESS_IDLE_MS / REKEY_MS / PROBE_MAX_KBPS" ||
+  bad "profile a 透传 BUSINESS_IDLE_MS / REKEY_MS / PROBE_MAX_KBPS" "$OUT_A"
 
 # 负例: 名字非法, 目录不存在, 没有 profile 又没有单实例配置, 都必须明确失败.
 if dry "Bad_Name" >/dev/null 2>&1; then

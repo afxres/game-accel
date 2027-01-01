@@ -81,6 +81,17 @@ ARGS=()
 if [[ -n "$(get STATS_MS)" ]]; then ARGS+=(--stats-ms "$(get STATS_MS)"); fi
 if [[ -n "$(get LOG_MS)" ]]; then ARGS+=(--log-ms "$(get LOG_MS)"); fi
 if [[ -n "$(get IDLE_MS)" ]]; then ARGS+=(--idle-ms "$(get IDLE_MS)"); fi
+# 业务闲时断连: 没有业务帧超过这个时长就结束会话 (0 = 关闭). 与 IDLE_MS 不同,
+# PING/PONG 不会延长它; 客户端到点断开, 本地入口再有包时按需重连.
+if [[ -n "$(get BUSINESS_IDLE_MS)" ]]; then
+  ARGS+=(--business-idle-ms "$(get BUSINESS_IDLE_MS)")
+fi
+# 无缝 rekey 周期 (ms), 0 = 关闭; 非 0 时至少 1000.
+if [[ -n "$(get REKEY_MS)" ]]; then ARGS+=(--rekey-ms "$(get REKEY_MS)"); fi
+# 路径探测速率上限 (kbps), 0 = 不设上限; UDP stream 与 TCP 共用, 两端需同值.
+if [[ -n "$(get PROBE_MAX_KBPS)" ]]; then
+  ARGS+=(--probe-max-kbps "$(get PROBE_MAX_KBPS)")
+fi
 if [[ -n "$(get UDP_MAX_FLOWS)" ]]; then ARGS+=(--udp-max-flows "$(get UDP_MAX_FLOWS)"); fi
 if [[ -n "$(get FLOW_TTL_MS)" ]]; then ARGS+=(--flow-ttl-ms "$(get FLOW_TTL_MS)"); fi
 # TCP 流代理 (两端都开; 服务端还需 RELAY=1). TCP_FORWARD_N 只在客户端出现,
