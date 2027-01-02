@@ -266,6 +266,20 @@ test("emoji favicon helpers pick a glyph and build an SVG data URI", () => {
   assert.equal(core.applyRandomEmojiFavicon(null), "");
 });
 
+test("resolveActiveWorker keeps an active preference and falls back to another active slot", () => {
+  const slots = [{ active: 0 }, { active: 0 }, { active: 1 }, { active: 0 }, { active: 1 }];
+  assert.equal(core.resolveActiveWorker(slots, 4), 4);
+  assert.equal(core.resolveActiveWorker(slots, 2), 2);
+  assert.equal(core.resolveActiveWorker(slots, 0), 2);
+  assert.equal(core.resolveActiveWorker(slots, 9), 2);
+  assert.equal(core.resolveActiveWorker(slots, "3"), 2);
+  assert.equal(core.resolveActiveWorker([{ active: 0 }, { active: 0 }], 1), 1);
+  assert.equal(core.resolveActiveWorker([{ active: 0 }, { active: 0 }], 9), 0);
+  assert.equal(core.resolveActiveWorker([{ active: 1 }], undefined), 0);
+  assert.equal(core.resolveActiveWorker([], 3), 0);
+  assert.equal(core.resolveActiveWorker(null, 2), 0);
+});
+
 test("linkBudgetSegments splits exclusive, shared overlap and unused capacity", () => {
   const overlap = core.linkBudgetSegments(500, 350, 450);
   assert.equal(overlap.capacity, 500);

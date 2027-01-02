@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -256,6 +257,8 @@ int main(int argc, char** argv) {
   std::string selected_id;
   std::size_t sel_idx = 0;
   std::size_t sel_worker = 0;
+  std::unordered_map<std::string, std::size_t> worker_memory;
+  bool pending_worker_resolve = true;
   int metric = 0;
   bool paused = false;
   SseSubscription sse;
@@ -265,10 +268,17 @@ int main(int argc, char** argv) {
   const std::int64_t chart_window_ns =
       static_cast<std::int64_t>(opts.chart_window_s) * 1'000'000'000LL;
 
+  auto remembered_worker = [&](const std::string& id) {
+    const auto it = worker_memory.find(id);
+    return it == worker_memory.end() ? std::size_t{0} : it->second;
+  };
   auto clamp_worker = [&]() {
     if (!conns.empty() && sel_idx < conns.size() && conns[sel_idx].have &&
         !conns[sel_idx].snap.slots.empty()) {
       sel_worker = std::min(sel_worker, conns[sel_idx].snap.slots.size() - 1);
+      if (!selected_id.empty()) {
+        worker_memory[selected_id] = sel_worker;
+      }
     } else {
       sel_worker = 0;
     }
@@ -278,6 +288,7 @@ int main(int argc, char** argv) {
       sel_idx = 0;
       selected_id.clear();
       sel_worker = 0;
+      pending_worker_resolve = true;
       return;
     }
     if (!selected_id.empty()) {
@@ -291,7 +302,22 @@ int main(int argc, char** argv) {
     if (sel_idx >= conns.size()) {
       sel_idx = conns.size() - 1;
     }
-    selected_id = conns[sel_idx].path;
+    if (conns[sel_idx].path != selected_id) {
+      selected_id = conns[sel_idx].path;
+      pending_worker_resolve = true;
+    }
+    if (!conns[sel_idx].have || conns[sel_idx].snap.slots.empty()) {
+      pending_worker_resolve = true;
+      clamp_worker();
+      return;
+    }
+    if (pending_worker_resolve) {
+      sel_worker = resolve_active_worker(conns[sel_idx].snap.slots,
+                                         remembered_worker(selected_id));
+      worker_memory[selected_id] = sel_worker;
+      pending_worker_resolve = false;
+      return;
+    }
     clamp_worker();
   };
   auto cycle_instance = [&](int delta) {
@@ -302,8 +328,9 @@ int main(int argc, char** argv) {
     const int cur = static_cast<int>(sel_idx);
     const int next = ((cur + delta) % n + n) % n;
     sel_idx = static_cast<std::size_t>(next);
-    selected_id = conns[sel_idx].path;
-    sel_worker = 0;
+    selected_id.clear();
+    pending_worker_resolve = true;
+    resolve_selection();
   };
 
   g_quit = 0;

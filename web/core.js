@@ -256,6 +256,17 @@
     return emoji;
   }
 
+  function resolveActiveWorker(slots, preferred) {
+    const list = Array.isArray(slots) ? slots : [];
+    if (!list.length) return 0;
+    const pref = Number.isInteger(preferred) && preferred >= 0 ? preferred : -1;
+    if (pref >= 0 && pref < list.length && list[pref] && list[pref].active) return pref;
+    for (let i = 0; i < list.length; i += 1) {
+      if (list[i] && list[i].active) return i;
+    }
+    return pref >= 0 && pref < list.length ? pref : 0;
+  }
+
   function linkBudgetSegments(linkMbps, udpCapMbps, tcpBudgetMbps) {
     const clean = (v) => (typeof v === "number" && isFinite(v) && v > 0 ? v : 0);
     const link = clean(linkMbps);
@@ -529,6 +540,7 @@
     pickFaviconEmoji,
     emojiFaviconHref,
     applyRandomEmojiFavicon,
+    resolveActiveWorker,
     linkBudgetSegments,
     fmtRateMbps,
     fmtBps,

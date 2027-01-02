@@ -622,6 +622,22 @@ int active_slots(const Conn& c) {
   return n;
 }
 
+std::size_t resolve_active_worker(
+    const std::vector<monitor::SlotSnapshot>& slots, std::size_t preferred) {
+  if (slots.empty()) {
+    return 0;
+  }
+  if (preferred < slots.size() && slots[preferred].active != 0) {
+    return preferred;
+  }
+  for (std::size_t i = 0; i < slots.size(); ++i) {
+    if (slots[i].active != 0) {
+      return i;
+    }
+  }
+  return preferred < slots.size() ? preferred : 0;
+}
+
 std::size_t display_slot(const Conn& c, bool selected, std::size_t sel_worker) {
   if (!c.have || c.snap.slots.empty()) {
     return 0;

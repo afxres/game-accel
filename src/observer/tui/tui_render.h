@@ -157,6 +157,11 @@ struct RenderCtx {
 // 显示宽度: UTF-8 码点数 (本面板所有字形均为单列宽).
 int text_cols(std::string_view s);
 
+// 选择 worker: preferred 活跃则保留, 否则回落到首个活跃 worker; 全部空闲时
+// 保留 preferred (越界则 0).
+std::size_t resolve_active_worker(
+    const std::vector<monitor::SlotSnapshot>& slots, std::size_t preferred);
+
 std::vector<std::string> render_tui(const RenderCtx& ctx);
 std::vector<std::string> render_once_lines(const std::vector<Conn>& conns,
                                            bool recent_average = false);

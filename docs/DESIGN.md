@@ -1187,6 +1187,8 @@ JSON 快照, `ga-observer` 作为独立常驻进程采集指标/日志并提供�
   都可配置并存 localStorage; 统一 UTF-8, 不再有 ASCII/Unicode 两套输出. 图表用 Canvas 绘制,
   日志面板支持回溯/过滤/暂停/跟随. 链路预算卡片把 UDP cap 与 TCP bud 之和超过 probe R 的重叠
   部分画成双色斜纹共用段, 图例单列共用速率; 主页面与术语表页每次刷新随机选一个 emoji 作为 favicon.
+  Web 面板按实例在 localStorage 记住上次选中的 worker, 切换实例或刷新后恢复; 首次拿到快照时若该
+  worker 不活跃则自动回落到另一个活跃 worker, 手动点选 worker 也会更新记忆.
   界面文案在 `web/i18n.json` (zh-CN/en), 终端日志字段, 离线工具
   字段与 Web 面板指标统一收录在 `web/glossary.json` v2: `groups` 存分组 kind/order/双语标题与面板级
   notes, `terms` 按稳定 ID 索引, 每条带 `groups` 数组与双语 name/full/help, 可选 abbr/unit, 同一
@@ -1205,6 +1207,8 @@ JSON 快照, `ga-observer` 作为独立常驻进程采集指标/日志并提供�
   DETAIL 渲染层 (放在 `src/observer/tui/`, 去掉 peer loss 图表与字段, 历史曲线按 observer
   12 列口径). 选中远端实例时打开 `/api/instances/<id>/stream` SSE 订阅保持 observer 按需
   拉取, 其余数据轮询 HTTP; 启动时校验 `/api/meta` 的 proto/build id, 不匹配直接报错.
+  会话内按实例记住上次选中的 worker, 切换实例或首份快照到达时若该 worker 不活跃则回落到
+  首个活跃 worker, 手动 j/k/方向键/数字键也会更新记忆.
   ga-tui 本身不读配置文件 (保持纯 HTTP 客户端); 部署层用 `deploy/run-tui.sh` 读
   `observer.conf` 的 `OBSERVER_LISTEN`/`OBSERVER_TOKEN` 并转成 `--url`/`--token`.
 - **服务端日志过隧道**: 服务端 observer 只监听回环, 采集本机 `ga-server` 的 monitor.sock 与

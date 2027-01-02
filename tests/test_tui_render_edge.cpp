@@ -180,6 +180,19 @@ TEST_CASE("tui edge: format helpers and metric selectors") {
   c.have = true;
   c.snap.slots.resize(2);
   CHECK(ga::tui::display_slot(c, false, 0) == 0);
+
+  std::vector<SlotSnapshot> slots(5);
+  slots[2].active = 1;
+  slots[4].active = 1;
+  CHECK(ga::tui::resolve_active_worker(slots, 4) == 4);
+  CHECK(ga::tui::resolve_active_worker(slots, 2) == 2);
+  CHECK(ga::tui::resolve_active_worker(slots, 0) == 2);
+  CHECK(ga::tui::resolve_active_worker(slots, 9) == 2);
+  slots[2].active = 0;
+  slots[4].active = 0;
+  CHECK(ga::tui::resolve_active_worker(slots, 3) == 3);
+  CHECK(ga::tui::resolve_active_worker(slots, 9) == 0);
+  CHECK(ga::tui::resolve_active_worker({}, 2) == 0);
   Styles st = ga::tui::make_styles(Theme{});
   const ga::tui::Style rs = ga::tui::rtt_style(-1.0, 10.0, st);
   CHECK(rs.fg == st.placeholder.fg);

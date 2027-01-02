@@ -27,10 +27,12 @@
     bootChanged,
     pointFromSnapshot,
     applyRandomEmojiFavicon,
+    resolveActiveWorker,
     linkBudgetSegments,
   } = core;
 
   const TOKEN = new URLSearchParams(window.location.search).get("token") || "";
+  const WORKER_STORE_KEY = "ga-observer-selected-workers";
   let glossaryCtl = null;
 
   const state = {
@@ -42,6 +44,7 @@
     instances: [],
     selectedId: null,
     selectedWorker: 0,
+    workerMemory: {},
     snap: null,
     snapJson: "",
     status: {},
@@ -288,6 +291,39 @@
     try {
       window.localStorage.setItem("ga-observer-settings", JSON.stringify(state.settings));
     } catch (_) {}
+  }
+
+  function loadWorkerMemory() {
+    try {
+      const raw = window.localStorage.getItem(WORKER_STORE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      for (const id of Object.keys(parsed)) {
+        const worker = Number(parsed[id]);
+        if (Number.isInteger(worker) && worker >= 0) {
+          state.workerMemory[id] = worker;
+        }
+      }
+    } catch (_) {}
+  }
+
+  function saveWorkerMemory() {
+    try {
+      window.localStorage.setItem(WORKER_STORE_KEY, JSON.stringify(state.workerMemory));
+    } catch (_) {}
+  }
+
+  function rememberedWorker(id) {
+    const worker = state.workerMemory[id];
+    return Number.isInteger(worker) && worker >= 0 ? worker : 0;
+  }
+
+  function rememberWorker(id, worker) {
+    if (!id || !Number.isInteger(worker) || worker < 0) return;
+    if (state.workerMemory[id] === worker) return;
+    state.workerMemory[id] = worker;
+    saveWorkerMemory();
   }
 
   function applyTheme() {
@@ -616,7 +652,7 @@
     clearChartHover();
     hideChartTooltip();
     state.selectedId = id;
-    state.selectedWorker = 0;
+    state.selectedWorker = rememberedWorker(id);
     state.snap = null;
     state.snapJson = "";
     state.history = [];
@@ -701,10 +737,17 @@
           header: raw,
           slots: Array.isArray(raw.slots) ? raw.slots : [],
         };
+        const hadSlots = !!(state.snap && Array.isArray(state.snap.slots) && state.snap.slots.length);
         state.snap = snap;
         state.snapJson = ev.data;
-        if (snap.slots.length && state.selectedWorker >= snap.slots.length) {
-          state.selectedWorker = 0;
+        if (snap.slots.length) {
+          if (!hadSlots) {
+            state.selectedWorker = resolveActiveWorker(snap.slots, state.selectedWorker);
+            rememberWorker(id, state.selectedWorker);
+          } else if (state.selectedWorker >= snap.slots.length) {
+            state.selectedWorker = resolveActiveWorker(snap.slots, 0);
+            rememberWorker(id, state.selectedWorker);
+          }
         }
         appendLivePoint(snap);
         scheduleSnapshotRender();
@@ -1134,6 +1177,7 @@
     el.querySelectorAll(".worker-tab").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.selectedWorker = Number(btn.getAttribute("data-worker")) || 0;
+        rememberWorker(state.selectedId, state.selectedWorker);
         renderWorkerTabs();
         renderSummary();
         renderFocus();
@@ -2234,6 +2278,7 @@
 
   function init() {
     applyRandomEmojiFavicon(document);
+    loadWorkerMemory();
     loadSettings();
     bindSettings();
     bindControls();
