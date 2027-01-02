@@ -1053,6 +1053,7 @@ input[type="search"] {
 .kv-row {
   display: flex;
   justify-content: space-between;
+  align-items: baseline;
   gap: 10px;
   border-bottom: 1px dashed var(--border);
   padding: 2px 0;
@@ -1060,6 +1061,7 @@ input[type="search"] {
 }
 
 .kv-key {
+  flex: 1 1 auto;
   color: var(--muted);
   display: flex;
   flex-wrap: wrap;
@@ -1069,10 +1071,16 @@ input[type="search"] {
 }
 
 .kv-key .kv-name {
-  overflow-wrap: anywhere;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .kv-raw {
+  min-width: 0;
+  max-width: 100%;
   color: var(--muted);
   font-family: var(--font-mono);
   font-size: 0.78em;
@@ -1103,8 +1111,9 @@ input[type="search"] {
 }
 
 .kv-val {
+  flex: 0 0 auto;
   text-align: right;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
 }
 
 .worker-bar {

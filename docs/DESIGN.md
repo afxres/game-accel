@@ -1194,7 +1194,8 @@ JSON 快照, `ga-observer` 作为独立常驻进程采集指标/日志并提供�
   notes, `terms` 按稳定 ID 索引, 每条带 `groups` 数组与双语 name/full/help, 可选 abbr/unit, 同一
   概念可跨组共享; 默认语言跟随浏览器 `navigator.language` 并回落英文, Settings 可切换并存
   localStorage; 日志搜索支持子串与正则开关 (无效正则提示错误), 日志时间格式可选跟随浏览器/24 小时制/
-  12 小时制. 指标卡片与图例用缩写, DETAIL 以本地化名称为主副显 raw key; 术语帮助在悬浮/聚焦/点击时
+  12 小时制. 指标卡片与图例用缩写, DETAIL 以本地化名称为主副显 raw key, 值连同单位保持单行不截断;
+  本地化名称放不下用省略号, raw key 放不下换到下一行. 术语帮助在悬浮/聚焦/点击时
   以 tooltip 弹出. 术语表渲染抽成共享控件 `web/glossary.js` (`window.GAGlossary.mount`), 顶栏
   Glossary 弹层与独立页面 `web/glossary.html` 复用同一控件与数据; 独立页面支持搜索, 分组折叠,
   范围筛选 (全部/面板指标/日志字段/离线工具) 与语言/主题切换, 由生成物 `web/glossary-data.js` 内联

@@ -246,6 +246,14 @@ if os.path.isfile(os.path.join(web_root, "index.html")):
     assert "font-mono" in css and "data-theme" in css and ".glossary-page" in css
     assert "overscroll-behavior: contain" in css and "html.glossary-open" in css
     assert ".worker-tabs:empty" in css and ".worker-bar .panel-head.compact" in css
+    kv_row = re.search(r"\.kv-row\s*\{([^}]*)\}", css)
+    kv_key = re.search(r"\.kv-key\s*\{([^}]*)\}", css)
+    kv_name = re.search(r"\.kv-key\s+\.kv-name\s*\{([^}]*)\}", css)
+    kv_val = re.search(r"\.kv-val\s*\{([^}]*)\}", css)
+    assert kv_row and "align-items: baseline" in kv_row.group(1)
+    assert kv_key and "flex-wrap: wrap" in kv_key.group(1)
+    assert kv_name and "text-overflow: ellipsis" in kv_name.group(1) and "white-space: nowrap" in kv_name.group(1)
+    assert kv_val and "flex: 0 0 auto" in kv_val.group(1) and "white-space: nowrap" in kv_val.group(1)
 
     # i18n and glossary JSON are served by the observer with JSON MIME.
     def get_web_json(path):
