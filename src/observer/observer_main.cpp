@@ -4,10 +4,7 @@
 
 #include "monitor/monitor.h"
 #include "observer/observer.h"
-
-#ifndef GA_BUILD_ID
-#define GA_BUILD_ID "unknown"
-#endif
+#include "util/version.h"
 
 namespace ga::observer {
 
@@ -135,35 +132,35 @@ int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--help" || a == "-h") {
-      std::printf(
-          "usage: ga-observer [options]\n"
-          "  --listen <ip:port>     HTTP listen address (default "
-          "0.0.0.0:8080)\n"
-          "  --socket <path>        monitor socket (repeatable; default "
-          "auto-discover)\n"
-          "  --run-dir <dir>        root scanned for ga-*/monitor.sock "
-          "(default /run)\n"
-          "  --log-file <id>=<path> tail this file instead of journald "
-          "(repeatable)\n"
-          "  --history-s <s>        chart cache retention seconds "
-          "(default 600)\n"
-          "  --log-lines <n>        per-instance log ring lines (default "
-          "2000)\n"
-          "  --remote-port <port>   server observer loopback port via tunnel "
-          "(default 4043)\n"
-          "  --remote-token <token> token sent to server observer "
-          "(OBSERVER_TOKEN)\n"
-          "  --web-root <dir>       static web assets directory "
-          "(default /opt/ga/web)\n"
-          "  --token <token>        optional API token\n"
-          "  --scan-interval-ms <ms> discovery scan period (default 1000)\n"
-          "  --version              print version and build id\n");
+      const auto row = [](const char* left, const char* right) {
+        std::printf("  %-23s  %s\n", left, right);
+      };
+      std::printf("usage: ga-observer [options]\n");
+      row("--listen <ip:port>", "HTTP listen address (default 0.0.0.0:8080)");
+      row("--socket <path>",
+          "monitor socket (repeatable; default auto-discover)");
+      row("--run-dir <dir>",
+          "root scanned for ga-*/monitor.sock (default /run)");
+      row("--log-file <id>=<path>",
+          "tail this file instead of journald (repeatable)");
+      row("--history-s <s>", "chart cache retention seconds (default 600)");
+      row("--log-lines <n>", "per-instance log ring lines (default 2000)");
+      row("--remote-port <port>",
+          "server observer loopback port via tunnel (default 4043)");
+      row("--remote-token <token>",
+          "token sent to server observer (OBSERVER_TOKEN)");
+      row("--web-root <dir>",
+          "static web assets directory (default /opt/ga/web)");
+      row("--token <token>", "optional API token");
+      row("--scan-interval-ms <ms>", "discovery scan period (default 1000)");
+      row("--help, -h", "show this help");
+      row("--version, -v", "print version, commit, build time");
       return 0;
     }
-    if (a == "--version") {
-      std::printf("ga-observer proto %u build %s\n",
-                  static_cast<unsigned>(ga::monitor::kProtoVersion),
-                  ga::observer::build_id());
+    if (a == "--version" || a == "-v") {
+      ga::version::print_header("ga-observer");
+      std::printf("protocol monitor/%u\n",
+                  static_cast<unsigned>(ga::monitor::kProtoVersion));
       return 0;
     }
   }

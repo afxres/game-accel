@@ -33,14 +33,30 @@ expect_status() {
   [ "$got" -eq "$want" ] || fail "expected exit $want, got $got: $*"
 }
 
+check_version_output() {
+  local name=$1 file=$2
+  grep -qE "^${name} [^[:space:]]+$" "$file" ||
+    fail "version output has no $name version line"
+  grep -qE '^commit   [^[:space:]]+$' "$file" ||
+    fail "version output has no commit line"
+  grep -qE '^built    [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' \
+    "$file" || fail "version output has no ISO build time"
+}
+
+expect_status 0 "$BIN" --help
+grep -q '^usage: ga ' "$TMP/out" || fail "ga --help usage line mismatch"
+grep -qE '^  ga --help, -h$' "$TMP/out" || fail "ga --help omits --help row"
+grep -qE '^  ga --version, -v$' "$TMP/out" || fail "ga --help omits --version row"
 expect_status 0 "$BIN" version
-"$BIN" version >"$TMP/ver" || fail "version output"
-grep -qE '^commit   [^[:space:]]+$' "$TMP/ver" ||
-  fail "version output has no commit line"
-grep -qE '^built    [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' \
-  "$TMP/ver" || fail "version output has no ISO build time"
+cp "$TMP/out" "$TMP/ver"
+check_version_output ga "$TMP/ver"
+grep -qE '^openssl  ' "$TMP/ver" || fail "version output has no openssl line"
+grep -qE '^protocol ga/[0-9]+ .*, monitor/[0-9]+$' "$TMP/ver" ||
+  fail "version output has no ga/monitor protocol line"
 expect_status 0 "$BIN" --version
+cmp -s "$TMP/ver" "$TMP/out" || fail "ga --version output differs from version"
 expect_status 0 "$BIN" -v
+cmp -s "$TMP/ver" "$TMP/out" || fail "ga -v output differs from version"
 expect_status 2 "$BIN"
 expect_status 2 "$BIN" no-such-command
 
@@ -205,10 +221,33 @@ expect_status 2 "$BIN" watch --socket "$TMP/missing.sock"
 OBS_BIN="$(dirname "$BIN")/ga-observer"
 if [ -x "$OBS_BIN" ]; then
   expect_status 0 "$OBS_BIN" --help
+  grep -q '^usage: ga-observer ' "$TMP/out" || fail "ga-observer --help usage line mismatch"
+  grep -qE '^  --help, -h +show this help$' "$TMP/out" || fail "ga-observer --help omits --help row"
+  grep -qE '^  --version, -v +print version' "$TMP/out" || fail "ga-observer --help omits --version row"
   expect_status 0 "$OBS_BIN" --version
+  cp "$TMP/out" "$TMP/obsver"
+  check_version_output ga-observer "$TMP/obsver"
+  grep -qE '^protocol monitor/[0-9]+$' "$TMP/obsver" ||
+    fail "ga-observer version output has no monitor protocol line"
+  expect_status 0 "$OBS_BIN" -v
+  cmp -s "$TMP/obsver" "$TMP/out" || fail "ga-observer -v output differs from --version"
   expect_status 2 "$OBS_BIN" --bogus
   expect_status 2 "$OBS_BIN" --listen
   expect_status 2 "$OBS_BIN" --remote-token
+fi
+TUI_BIN="$(dirname "$BIN")/ga-tui"
+if [ -x "$TUI_BIN" ]; then
+  expect_status 0 "$TUI_BIN" --help
+  grep -q '^usage: ga-tui ' "$TMP/out" || fail "ga-tui --help usage line mismatch"
+  grep -qE '^  --help, -h +show this help$' "$TMP/out" || fail "ga-tui --help omits --help row"
+  grep -qE '^  --version, -v +print version' "$TMP/out" || fail "ga-tui --help omits --version row"
+  expect_status 0 "$TUI_BIN" --version
+  cp "$TMP/out" "$TMP/tuiver"
+  check_version_output ga-tui "$TMP/tuiver"
+  grep -qE '^protocol monitor/[0-9]+$' "$TMP/tuiver" ||
+    fail "ga-tui version output has no monitor protocol line"
+  expect_status 0 "$TUI_BIN" -v
+  cmp -s "$TMP/tuiver" "$TMP/out" || fail "ga-tui -v output differs from --version"
 fi
 
 if [ -n "$SERVER_PID" ]; then

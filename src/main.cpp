@@ -19,6 +19,7 @@
 #include "tools/watch.h"
 #include "tunnel/client.h"
 #include "tunnel/server.h"
+#include "util/version.h"
 
 namespace {
 
@@ -27,12 +28,13 @@ static_assert(sizeof(GA_BUILD_ID) <= ga::monitor::kBuildMax,
 constexpr char kBuildId[] = GA_BUILD_ID;
 
 int cmd_version() {
-  std::printf("ga 0.0.4\n");
-  std::printf("commit   %s\n", GA_GIT_REV);
-  std::printf("built    %s\n", GA_BUILD_TIME);
+  ga::version::print_header("ga");
   std::printf("openssl  %s\n", OpenSSL_version(OPENSSL_VERSION));
-  std::printf("protocol ga/%u (psk + ephemeral x25519, chacha20-poly1305)\n",
-              static_cast<unsigned>(ga::crypto::kHandshakeVersion));
+  std::printf(
+      "protocol ga/%u (psk + ephemeral x25519, chacha20-poly1305), "
+      "monitor/%u\n",
+      static_cast<unsigned>(ga::crypto::kHandshakeVersion),
+      static_cast<unsigned>(ga::monitor::kProtoVersion));
   std::printf(
       "carriers udp, raw-faketcp (handshake + seq/ack, no retransmit)\n");
   return 0;
@@ -43,8 +45,9 @@ void usage() {
   // `#` 永远在第 5 列. 以前说明跟在命令后面, 短命令的 `#` 落在 43/44, 另起
   // 一行的落在 40/41, 读起来像没对齐.
   std::printf(
-      "usage:\n"
+      "usage: ga <command> [options]\n"
       "  ga version\n"
+      "    # alias of --version\n"
       "  ga selftest\n"
       "    # header/seq arithmetic checks\n"
       "  ga udp-echo --listen <port>\n"
@@ -89,6 +92,10 @@ void usage() {
       "  ga fec-sim --layered [--k n] [--m m] [--loss p] [--crit-hz n] "
       "[--seconds n]\n"
       "    # layered: 4 copies for crit vs stream block code, same loss\n"
+      "  ga --help, -h\n"
+      "    # show this help\n"
+      "  ga --version, -v\n"
+      "    # print version, commit, build time\n"
       "\n"
       "raw-*, tcp-* need CAP_NET_RAW (root, or setcap cap_net_raw+ep).\n"
       "\ntunnel options (tunnel-server / tunnel-client):\n");
@@ -134,6 +141,10 @@ int main(int argc, char** argv) {
     return 2;
   }
   const std::string cmd = argv[1];
+  if (cmd == "--help" || cmd == "-h") {
+    usage();
+    return 0;
+  }
   if (cmd == "version" || cmd == "--version" || cmd == "-v") {
     return cmd_version();
   }

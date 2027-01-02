@@ -13,7 +13,7 @@
 sudo apt-get install -y libssl-dev libc-ares-dev nlohmann-json3-dev cmake ninja-build
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build
-./build/ga version
+./build/ga --version
 ./build/ga-observer --version
 ctest --test-dir build --output-on-failure
 ```
@@ -181,12 +181,12 @@ scp build-trixie/ga build-trixie/ga-observer build-trixie/ga-tui node-b:/tmp/
 ssh node-b 'sudo install -m755 /tmp/ga /opt/ga/bin/ga && sudo install -m755 /tmp/ga-observer /opt/ga/bin/ga-observer && sudo install -m755 /tmp/ga-tui /opt/ga/bin/ga-tui && sudo systemctl restart ga-client@<profile> ga-observer'
 # 再从 node-b 把同一批二进制送到 node-a, 装好后 restart ga-server ga-observer
 sha256sum /opt/ga/bin/ga /opt/ga/bin/ga-observer /opt/ga/bin/ga-tui  # 各宿主必须一致
-/opt/ga/bin/ga version    # commit 与 built (ISO 构建时间) 各宿主应一致
+/opt/ga/bin/ga --version  # commit 与 built (ISO 构建时间) 各宿主应一致
 /opt/ga/bin/ga-observer --version
 /opt/ga/bin/ga-tui --version
 ```
 
-`ga version` 会输出编译进二进制的 git 提交 hash 与 ISO 构建时间: 提交之后线上二进制报的仍是旧提交 (工作区有改动时带 `-dirty` 后缀). 监控 JSON 协议同样用 proto + build id 做严格校验 (observer, `ga-tui` 与 `ga` 共享同一次构建的 `GA_BUILD_ID`), 不一致时显式报错; 每次重编后 `ga`, `ga-observer` 与 `ga-tui` 要一起部署, 别让线上停在旧构建上.
+`ga --version` / `ga-observer --version` / `ga-tui --version` (以及 `-v`, `ga` 另有等价的 `version` 子命令) 输出统一风格: 版本行, `commit`, `built` 与协议; 提交之后线上二进制报的仍是旧提交 (工作区有改动时 `commit` 带 `-dirty` 后缀). 监控 JSON 协议同样用 proto + build id 做严格校验 (observer, `ga-tui` 与 `ga` 共享同一次构建的 `GA_BUILD_ID`), 不一致时显式报错; 每次重编后 `ga`, `ga-observer` 与 `ga-tui` 要一起部署, 别让线上停在旧构建上.
 
 客户端有几个 profile 就重启几个 (`ga-client@<profile-a>`, `ga-client@<profile-b>`, ...); 二进制是共享的,
 所以升级必须让所有实例都重启, 否则一半新一半旧. `ga-observer` 每台宿主只有一个, 但同样必须跟

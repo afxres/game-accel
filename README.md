@@ -24,7 +24,7 @@ Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-
 
 | 命令 | 需要 root | 说明 |
 |---|---|---|
-| `ga version` | | 版本, 编译时的 git 修订与 ISO 构建时间, 协议 |
+| `ga --version` | | 版本, 编译时的 git 修订 (带 `-dirty` 后缀), ISO 构建时间, 协议 (`ga version` / `-v` 等价) |
 | `ga selftest` | | 纯函数检查, 不开 socket, 不碰网络 (项数现算, 末尾必须是 `selftest: 0 failure(s)`) |
 | `ga keygen [--out <path>]` | | 生成 32 字节 PSK; 写文件时权限 0600 |
 | `ga tunnel-server --listen <port> --psk-file <p> [--cable udp\|faketcp]` | ✅ faketcp | 握手 + 记录层 echo; 默认 fakeTCP. 块层按客户端握手协商, 服务端没有 FEC 参数 (收 `--fec` 报错) |

@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(game_accel CXX C)
 
+set(GA_VERSION "0.0.4")
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -127,20 +128,20 @@ message(STATUS "git revision: ${GA_GIT_REV} (built ${GA_BUILD_TIME})")
 target_compile_definitions(
   ga
   PRIVATE
-    GA_GIT_REV="${GA_GIT_REV}" GA_BUILD_TIME="${GA_BUILD_TIME}"
-    GA_BUILD_ID="${GA_BUILD_ID}"
+    GA_VERSION="${GA_VERSION}" GA_GIT_REV="${GA_GIT_REV}"
+    GA_BUILD_TIME="${GA_BUILD_TIME}" GA_BUILD_ID="${GA_BUILD_ID}"
 )
 target_compile_definitions(
   ga-observer
   PRIVATE
-    GA_GIT_REV="${GA_GIT_REV}" GA_BUILD_TIME="${GA_BUILD_TIME}"
-    GA_BUILD_ID="${GA_BUILD_ID}"
+    GA_VERSION="${GA_VERSION}" GA_GIT_REV="${GA_GIT_REV}"
+    GA_BUILD_TIME="${GA_BUILD_TIME}" GA_BUILD_ID="${GA_BUILD_ID}"
 )
 target_compile_definitions(
   ga-tui
   PRIVATE
-    GA_GIT_REV="${GA_GIT_REV}" GA_BUILD_TIME="${GA_BUILD_TIME}"
-    GA_BUILD_ID="${GA_BUILD_ID}"
+    GA_VERSION="${GA_VERSION}" GA_GIT_REV="${GA_GIT_REV}"
+    GA_BUILD_TIME="${GA_BUILD_TIME}" GA_BUILD_ID="${GA_BUILD_ID}"
 )
 target_compile_options(
   ga

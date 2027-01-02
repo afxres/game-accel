@@ -446,7 +446,7 @@ const OptDef kOptions[] = {
      [](const TunnelArgs& a) { return std::to_string(a.log_ms); }, apply_log,
      OptScope::kBoth},
     {"--watch-socket", "<path>",
-     "local monitor socket for ga-observer / ga watch --once (default off)",
+     "local monitor socket for ga-observer / ga watch --once",
      [](const TunnelArgs& a) {
        return a.watch_socket.empty() ? std::string("off") : a.watch_socket;
      },

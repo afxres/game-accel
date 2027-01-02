@@ -17,10 +17,7 @@
 #include "observer/tui/tui_client.h"
 #include "observer/tui/tui_render.h"
 #include "util/clock.h"
-
-#ifndef GA_BUILD_ID
-#define GA_BUILD_ID "unknown"
-#endif
+#include "util/version.h"
 
 namespace ga::tui {
 namespace {
@@ -91,23 +88,20 @@ void term_size(int* cols, int* rows) {
 }
 
 void usage() {
-  std::printf(
-      "usage: ga-tui [--url <http://host:port>] [--token <token>]\n"
-      "              [--refresh-ms <ms>] [--chart-window <s>] [--ascii]\n"
-      "              [--once]\n"
-      "  --url <url>       ga-observer base URL (default "
-      "http://127.0.0.1:8080;\n"
-      "                    host must be an IPv4/IPv6 literal or localhost)\n"
-      "  --token <token>   read-only API token (same as ga-observer --token)\n"
-      "  --refresh-ms <ms> redraw and poll period in 100..5000 (default 500)\n"
-      "  --chart-window <s> chart time window in 10..600 seconds (default "
-      "300)\n"
-      "  --ascii           use ASCII glyphs instead of UTF-8 box drawing\n"
-      "  --once            print one plain-text snapshot from observer and "
-      "exit\n"
-      "  --version         print version and build id\n"
-      "Keys: q quit, Tab/h/l instance, j/k/1-8 worker, c chart, p pause,\n"
-      "      r reload history.\n");
+  const auto row = [](const char* left, const char* right) {
+    std::printf("  %-18s  %s\n", left, right);
+  };
+  std::printf("usage: ga-tui [options]\n");
+  row("--url <url>", "ga-observer base URL (default http://127.0.0.1:8080;");
+  row("", "host must be an IPv4/IPv6 literal or localhost)");
+  row("--token <token>", "read-only API token (same as ga-observer --token)");
+  row("--refresh-ms <ms>", "redraw and poll period in 100..5000 (default 500)");
+  row("--chart-window <s>",
+      "chart time window in 10..600 seconds (default 300)");
+  row("--ascii", "use ASCII glyphs instead of UTF-8 box drawing");
+  row("--once", "print one plain-text snapshot from observer and exit");
+  row("--help, -h", "show this help");
+  row("--version, -v", "print version, commit, build time");
 }
 
 struct Options {
@@ -198,10 +192,10 @@ int main(int argc, char** argv) {
       usage();
       return 0;
     }
-    if (a == "--version") {
-      std::printf("ga-tui proto %u build %s\n",
-                  static_cast<unsigned>(ga::monitor::kProtoVersion),
-                  GA_BUILD_ID);
+    if (a == "--version" || a == "-v") {
+      ga::version::print_header("ga-tui");
+      std::printf("protocol monitor/%u\n",
+                  static_cast<unsigned>(ga::monitor::kProtoVersion));
       return 0;
     }
   }
