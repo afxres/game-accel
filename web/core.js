@@ -263,6 +263,33 @@
     return String(value);
   }
 
+  function upsertChartPoint(points, point, keepMs, maxPoints) {
+    if (!Array.isArray(points) || !Array.isArray(point) || !point.length) return false;
+    if (points.length) {
+      const lastT = points[points.length - 1][0];
+      if (point[0] + 2000 < lastT) return false;
+      if (point[0] === lastT) {
+        points[points.length - 1] = point;
+        return true;
+      }
+    }
+    points.push(point);
+    if (keepMs > 0) {
+      const cutoff = point[0] - keepMs;
+      while (points.length && points[0][0] < cutoff) points.shift();
+    }
+    if (maxPoints > 0) {
+      while (points.length > maxPoints) points.shift();
+    }
+    return true;
+  }
+
+  function bootChanged(prevBoot, nextBoot) {
+    const prev = Number(prevBoot);
+    const next = Number(nextBoot);
+    return Number.isFinite(prev) && Number.isFinite(next) && prev > 0 && next > 0 && prev !== next;
+  }
+
   function pointFromSnapshot(header, slot, fallbackMs) {
     const isClient = header.role === "client";
     return [
@@ -305,6 +332,8 @@
     formatLogTime,
     compileLogFilter,
     formatDetailValue,
+    upsertChartPoint,
+    bootChanged,
     pointFromSnapshot,
   };
 });

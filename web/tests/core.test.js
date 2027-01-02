@@ -197,6 +197,41 @@ test("formatDetailValue formats fields by key suffix and type", () => {
   assert.equal(core.formatDetailValue("rtt_ms", undefined), "-");
 });
 
+test("upsertChartPoint dedups same timestamp and trims by window/cap", () => {
+  const points = [];
+  assert.equal(core.upsertChartPoint(points, [1000, 1], 10000, 3), true);
+  assert.equal(core.upsertChartPoint(points, [1000, 2], 10000, 3), true);
+  assert.deepEqual(points, [[1000, 2]]);
+
+  assert.equal(core.upsertChartPoint(points, [5000, 5], 10000, 3), true);
+  assert.equal(core.upsertChartPoint(points, [2000, 9], 10000, 3), false);
+  assert.deepEqual(points, [
+    [1000, 2],
+    [5000, 5],
+  ]);
+
+  assert.equal(core.upsertChartPoint(points, [20000, 7], 10000, 3), true);
+  assert.deepEqual(points, [[20000, 7]]);
+  core.upsertChartPoint(points, [21000, 8], 10000, 2);
+  core.upsertChartPoint(points, [22000, 9], 10000, 2);
+  core.upsertChartPoint(points, [23000, 10], 10000, 2);
+  assert.deepEqual(points, [
+    [22000, 9],
+    [23000, 10],
+  ]);
+  assert.equal(core.upsertChartPoint(null, [1, 2], 0, 0), false);
+  assert.equal(core.upsertChartPoint(points, [], 0, 0), false);
+});
+
+test("bootChanged detects observer restart boot ids", () => {
+  assert.equal(core.bootChanged(0, 123), false);
+  assert.equal(core.bootChanged(123, 0), false);
+  assert.equal(core.bootChanged(123, 123), false);
+  assert.equal(core.bootChanged(123, 456), true);
+  assert.equal(core.bootChanged("123", 456), true);
+  assert.equal(core.bootChanged(undefined, 456), false);
+});
+
 test("pointFromSnapshot maps client and server slots to chart columns", () => {
   const slot = {
     link_rate_bps: 4000000,

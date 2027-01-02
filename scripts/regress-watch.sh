@@ -208,6 +208,12 @@ if os.path.isfile(os.path.join(web_root, "index.html")):
     assert "/core.js" in html and html.index("/core.js") < html.index("/app.js")
     assert "setting-language" in html and "glossary-panel" in html and "term-tooltip" in html
     assert "chart-overlay" in html and "chart-modal-canvas" in html and "chart-tooltip" in html
+    win_a = re.search(r'<select id="setting-window">(.*?)</select>', html, re.S)
+    win_b = re.search(r'<select id="chart-window">(.*?)</select>', html, re.S)
+    assert win_a and win_b, "window select missing"
+    assert re.findall(r'value="(\d+)"', win_a.group(1)) == re.findall(
+        r'value="(\d+)"', win_b.group(1)
+    ), "window select options differ"
     with urllib.request.urlopen("http://127.0.0.1:%d/core.js" % cli_port, timeout=4) as r:
         core_js = r.read().decode("utf-8")
     assert "GAObserverCore" in core_js and "fmtRateMbps" in core_js
@@ -249,6 +255,8 @@ if os.path.isfile(os.path.join(web_root, "index.html")):
         ), key
     for key in re.findall(r'data-i18n(?:-placeholder)?="([^"]+)"', html):
         assert key in keys_en, "HTML i18n key missing: %s" % key
+    for key in ("value.connecting", "value.idle"):
+        assert key in keys_en, "dynamic status i18n key missing: %s" % key
 
     assert glossary.get("version") == 1 and glossary.get("terms"), glossary.get("version")
     terms = glossary["terms"]

@@ -24,6 +24,8 @@
     pickMessage,
     glossarySearchText,
     formatDetailValue,
+    upsertChartPoint,
+    bootChanged,
     pointFromSnapshot,
   } = core;
 
@@ -33,6 +35,7 @@
   const state = {
     build: "",
     proto: 0,
+    boot: 0,
     historyS: 600,
     logLines: 2000,
     instances: [],
@@ -512,6 +515,12 @@
     el.textContent = msg;
   }
 
+  function resetLogCursor() {
+    state.logs = [];
+    state.pendingLogs = [];
+    state.logSeq = 0;
+  }
+
   function refreshInstances() {
     return fetchJson("/api/instances")
       .then((data) => {
@@ -519,6 +528,14 @@
         state.proto = data.proto || 0;
         state.historyS = data.history_s || 600;
         state.logLines = data.log_lines || 2000;
+        const boot = Number(data.boot || 0);
+        if (bootChanged(state.boot, boot)) {
+          resetLogCursor();
+          renderLogs();
+        }
+        if (boot) {
+          state.boot = boot;
+        }
         $("build-info").textContent = t("build.info", { build: state.build, proto: state.proto });
         state.instances = data.instances || [];
         if (!state.selectedId || !state.instances.some((i) => i.id === state.selectedId)) {
@@ -557,6 +574,8 @@
         if (sig !== state.instancesSig) {
           state.instancesSig = sig;
           renderInstanceList();
+          renderSummary();
+          renderFocus();
         }
         if (state.assetError) {
           showBanner(t("banner.data_error", { err: state.assetError }, "Failed to load UI data: " + state.assetError));
@@ -629,12 +648,7 @@
       const slot = snap.slots[w];
       if (!slot || !slot.active) continue;
       const p = pointFromSnapshot(snap.header, slot, nowMs());
-      const pts = state.history[w].points;
-      if (pts.length && p[0] + 2000 < pts[pts.length - 1][0]) continue;
-      pts.push(p);
-      const cutoff = p[0] - keepMs;
-      while (pts.length && pts[0][0] < cutoff) pts.shift();
-      while (pts.length > 7200) pts.shift();
+      upsertChartPoint(state.history[w].points, p, keepMs, 7200);
     }
   }
 
@@ -702,6 +716,8 @@
           inst.status = st.status;
           inst.error = st.error || "";
           renderInstanceList();
+          renderSummary();
+          renderFocus();
         }
       } catch (_) {}
     });
@@ -715,6 +731,11 @@
       if (state.selectedId !== id) return;
       try {
         const item = JSON.parse(ev.data);
+        if (item.boot && bootChanged(state.boot, item.boot)) {
+          resetLogCursor();
+          renderLogs();
+        }
+        if (item.boot) state.boot = item.boot;
         if (item.seq && item.seq <= state.logSeq) return;
         if (item.seq) state.logSeq = item.seq;
         state.logs.push(item);
