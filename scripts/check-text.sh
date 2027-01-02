@@ -16,6 +16,8 @@
 #
 # Exempt on purpose: fenced code blocks (ASCII tables keep their columns) and
 # inline code spans (`code` is data, not prose). Everything else is checked.
+# Web sources are structural: JSON is checked through decoded strings, JS/CSS
+# through comments (plus CJK string literals), HTML through text/attributes.
 # Exit 1 on any finding.
 
 set -uo pipefail
@@ -23,6 +25,11 @@ set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 
 fail=0
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "python3 not found: cannot check web text" >&2
+  exit 2
+fi
 
 report() {
   printf '%s\n' "$*"
@@ -48,6 +55,8 @@ RULES_WHY=(
 # Print "line: text" for the prose part of a file:
 #   *.md          drop fenced blocks and inline code spans
 #   *.cpp *.h     keep only the // comment, strings and code dropped
+#   web sources   JSON decoded strings, JS/CSS comments + CJK strings,
+#                 HTML text/attributes/comments
 #   everything else (shell, units, CMake, conf) is prose already
 emit() {
   case "$1" in
@@ -79,6 +88,114 @@ emit() {
           printf "%d:%s\n", NR, out
         }
       ' "$1"
+      ;;
+    *.js | *.css | *.json | *.html)
+      python3 - "$1" <<'PY'
+import json
+import re
+import sys
+from html.parser import HTMLParser
+
+path = sys.argv[1]
+with open(path, encoding="utf-8") as f:
+    text = f.read()
+CJK = re.compile(r"[\u4e00-\u9fff]")
+
+
+def emit(parts, first_line):
+    for off, part in enumerate(parts):
+        if part.strip():
+            print(f"{first_line + off}:{part}")
+
+
+if path.endswith(".json"):
+    for m in re.finditer(r'"(?:\\.|[^"\\])*"', text):
+        try:
+            value = json.loads(m.group(0))
+        except Exception:
+            continue
+        if isinstance(value, str) and CJK.search(value):
+            line = text.count("\n", 0, m.start()) + 1
+            emit(value.split("\n"), line)
+elif path.endswith(".html"):
+
+    class TextParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.skip = 0
+
+        def handle_starttag(self, tag, attrs):
+            if tag in ("script", "style"):
+                self.skip += 1
+            for _, value in attrs:
+                if value and CJK.search(value):
+                    emit([value], self.getpos()[0])
+
+        def handle_endtag(self, tag):
+            if tag in ("script", "style") and self.skip > 0:
+                self.skip -= 1
+
+        def handle_data(self, data):
+            if self.skip == 0 and data.strip():
+                emit(data.split("\n"), self.getpos()[0])
+
+        def handle_comment(self, data):
+            if data.strip():
+                emit(data.split("\n"), self.getpos()[0])
+
+    TextParser().feed(text)
+else:
+    # JS/CSS: comments, plus JS strings that contain CJK prose.
+    i = 0
+    line = 1
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c == "\n":
+            line += 1
+            i += 1
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "/":
+            end = text.find("\n", i)
+            if end == -1:
+                end = n
+            emit([text[i + 2:end]], line)
+            i = end
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            if end == -1:
+                end = n
+            body = text[i + 2:end]
+            emit(body.split("\n"), line)
+            line += body.count("\n")
+            i = min(n, end + 2)
+            continue
+        if c in ('"', "'", "`"):
+            quote = c
+            j = i + 1
+            while j < n:
+                ch = text[j]
+                if ch == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if ch == quote:
+                    break
+                j += 1
+            raw = text[i + 1:j]
+            if quote == "`" or CJK.search(raw):
+                value = (
+                    raw.replace("\\n", "\n")
+                    .replace("\\t", "\t")
+                    .replace('\\"', '"')
+                    .replace("\\'", "'")
+                )
+                emit(value.split("\n"), line)
+            line += text.count("\n", i, min(n, j + 1))
+            i = min(n, j + 1)
+            continue
+        i += 1
+PY
       ;;
     *.sh)
       awk '
@@ -188,6 +305,8 @@ FILES=(
   tests/support/*.h
   scripts/*.sh
   deploy/*.sh deploy/*.service deploy/*.conf deploy/*.example
+  web/*.js web/*.html web/*.css web/*.json
+  web/tests/*.js web/tools/*.js
 )
 shopt -u nullglob
 

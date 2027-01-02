@@ -40,7 +40,7 @@ esac
 mapfile -t FILES < <(
   git ls-files |
     grep -vxF "$SELF" |
-    grep -E '\.(md|sh|cpp|h|conf|example|service|txt|cmake|in|yml|yaml|toml)$|^CMakeLists\.txt$'
+    grep -E '\.(md|sh|cpp|h|conf|example|service|txt|cmake|in|yml|yaml|toml|js|html|css|json)$|^CMakeLists\.txt$'
 )
 
 # Addresses that are safe by construction: loopback, wildcard, the RFC 5737
