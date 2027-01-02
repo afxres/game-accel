@@ -130,34 +130,42 @@ if "$BIN" watch --socket "$SOCK_S" >/dev/null 2>&1; then
   fail=1
 fi
 
+SRV_TOKEN="srv-remote-token"
 stdbuf -oL "$OBS" --listen "127.0.0.1:$OBS_SRV_PORT" --run-dir "$SRV_RUN" \
   --log-file "ga-srv=$TMP/srv.log" --web-root "$PWD/web" \
+  --token "$SRV_TOKEN" \
   >"$TMP/obs-srv.log" 2>&1 &
 OBS_SRV_PID=$!
 stdbuf -oL "$OBS" --listen "127.0.0.1:$OBS_CLI_PORT" --run-dir "$RUN_DIR" \
   --log-file "ga-cli=$TMP/cli.log" --log-file "ga-cli2=$TMP/cli.log" \
-  --remote-port "$OBS_SRV_PORT" --web-root "$PWD/web" \
+  --remote-port "$OBS_SRV_PORT" --remote-token "$SRV_TOKEN" \
+  --web-root "$PWD/web" \
   >"$TMP/obs-cli.log" 2>&1 &
 OBS_CLI_PID=$!
 sleep 1.0
 
-python3 - "$OBS_CLI_PORT" "$OBS_SRV_PORT" "$PWD/web" >"$TMP/check.log" 2>&1 <<'PY'
+python3 - "$OBS_CLI_PORT" "$OBS_SRV_PORT" "$PWD/web" "$SRV_TOKEN" >"$TMP/check.log" 2>&1 <<'PY'
 import json
 import os
 import re
 import socket
 import sys
 import time
+import urllib.error
 import urllib.request
 
 cli_port = int(sys.argv[1])
 srv_port = int(sys.argv[2])
 web_root = sys.argv[3]
+srv_token = sys.argv[4]
 
 
-def get_json(port, path, timeout=4.0):
+def get_json(port, path, timeout=4.0, token=""):
     url = "http://127.0.0.1:%d%s" % (port, path)
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
+    req = urllib.request.Request(url)
+    if token:
+        req.add_header("X-Ga-Token", token)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -297,7 +305,7 @@ assert inst["ga-cli"]["log_source"] == "file"
 
 
 def server_instances():
-    data = get_json(srv_port, "/api/instances")
+    data = get_json(srv_port, "/api/instances", token=srv_token)
     return {i["id"]: i for i in data["instances"]}
 
 
@@ -342,11 +350,17 @@ assert rhist["seeded"] is True and len(rpts) >= 2, rhist
 
 rbuf = read_sse(cli_port, "/api/instances/%s/logs/stream?after=0" % remote_id, "tunnel server")
 assert "event: log" in rbuf, rbuf[:400]
+assert '"boot":' in rbuf, rbuf[:400]
 
 # Server observer itself only needs loopback; verify it answers directly and
 # reports its own build/proto.
-meta = get_json(srv_port, "/api/meta")
+meta = get_json(srv_port, "/api/meta", token=srv_token)
 assert meta["proto"] == 18 and meta["build"], meta
+try:
+    get_json(srv_port, "/api/meta")
+    raise AssertionError("server observer should require token")
+except urllib.error.HTTPError as exc:
+    assert exc.code == 401, exc.code
 print("observer ok")
 PY
 if [ $? -ne 0 ]; then

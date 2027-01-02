@@ -121,6 +121,13 @@ TEST_CASE("observer util: chart points, history window and ordering") {
   REQUIRE(hist.size() == 2);
   CHECK(hist.front().t_ms == 20'000);
   CHECK(hist.back().t_ms == 25'000);
+  ChartPoint repeat;
+  repeat.t_ms = 25'000;
+  repeat.rtt_ms = 9.5;
+  append_history(&hist, repeat, 10'000);
+  REQUIRE(hist.size() == 2);
+  CHECK(hist.back().t_ms == 25'000);
+  CHECK(hist.back().rtt_ms == doctest::Approx(9.5));
 
   const std::vector<std::deque<ChartPoint>> workers = {hist, {}};
   const auto j = history_response_json("ga-cli", workers, 10, 30'000);

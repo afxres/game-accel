@@ -195,7 +195,7 @@ json slot_to_json(const SlotSnapshot& s) {
 
 SlotSnapshot slot_from_json(const json& j) {
   SlotSnapshot s{};
-#define GA_FROM_JSON(name) s.name = j.value(#name, s.name);
+#define GA_FROM_JSON(name) s.name = j.at(#name).get<decltype(s.name)>();
   GA_SLOT_FIELDS(GA_FROM_JSON)
 #undef GA_FROM_JSON
   return s;
@@ -260,6 +260,29 @@ bool decode_snapshot(std::string_view line, Snapshot* out, std::string* err) {
     const json j = json::parse(line.begin(), line.end());
     if (!j.is_object()) {
       return fail(err, "decode: not a JSON object");
+    }
+    static constexpr const char* kHeaderFields[] = {"build",
+                                                    "instance",
+                                                    "pid",
+                                                    "epoch",
+                                                    "sample_ms",
+                                                    "start_ns",
+                                                    "sampled_ns",
+                                                    "start_wall_ms",
+                                                    "sampled_wall_ms",
+                                                    "cpu_pct",
+                                                    "cpu_log_avg_pct",
+                                                    "rss_bytes",
+                                                    "rss_log_avg_bytes",
+                                                    "tcp_enabled",
+                                                    "socks5_bind",
+                                                    "socks5_port",
+                                                    "peer",
+                                                    "listen_port"};
+    for (const char* key : kHeaderFields) {
+      if (!j.contains(key)) {
+        return fail(err, std::string("decode: missing header field ") + key);
+      }
     }
     const auto magic_it = j.find("magic");
     if (magic_it == j.end() || !magic_it->is_number_unsigned()) {

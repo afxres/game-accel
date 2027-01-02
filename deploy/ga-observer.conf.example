@@ -6,6 +6,10 @@ OBSERVER_LISTEN=0.0.0.0:8080
 # (TCP=1 + SOCKS5) 访问它; 这个端口两端要一致 (服务端 OBSERVER_LISTEN 的端口).
 OBSERVER_REMOTE_PORT=4043
 
+# 服务端 observer 设了 OBSERVER_TOKEN 时, 这里填同一个值 (经隧道拉取远端时
+# 放进 X-Ga-Token); 否则服务端会返回 401.
+# OBSERVER_REMOTE_TOKEN=
+
 # 曲线历史缓存时长 (秒), 默认 600, 决定页面打开时最多能回看多久.
 OBSERVER_HISTORY_S=600
 # 每个实例保留的日志行数.

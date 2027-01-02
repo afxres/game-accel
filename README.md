@@ -344,7 +344,9 @@ sudo systemctl enable --now ga-observer   # 客户端宿主: Web 服务, 默认 
 - **只读 HTTP API**: `GET /api/instances`, `/api/instances/<id>/snapshot`,
   `/history?window=10..600`, `/logs?after=&limit=`, SSE `/stream` 与 `/logs/stream`.
   客户端默认监听 `0.0.0.0:8080`, 只读无鉴权, 可用 `OBSERVER_TOKEN` / `--token` 开启只读
-  token 校验; 服务端默认只监听 `127.0.0.1:4043`.
+  token 校验; 服务端默认只监听 `127.0.0.1:4043`. 服务端 observer 设了 `OBSERVER_TOKEN` 时,
+  客户端 observer 的 `OBSERVER_REMOTE_TOKEN` (`--remote-token`) 要填同值, 远端拉取会带上
+  `X-Ga-Token`.
 - **服务端日志过隧道**: 服务端 observer 只监听回环, 采集本机 `ga-server` 的统计和 `ga-server`
   journald 日志; 客户端 observer 对每个启用 `TCP=1` 且配置了 `SOCKS5` 的 client profile,
   在浏览器订阅远端实例时经该 profile 的 ga 隧道发 SOCKS5 CONNECT 到服务端

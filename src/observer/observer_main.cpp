@@ -90,6 +90,12 @@ bool parse_options(int argc, char** argv, Options* out, std::string* err) {
         return false;
       }
       o.remote_port = static_cast<int>(n);
+    } else if (a == "--remote-token") {
+      const char* v = need("--remote-token");
+      if (v == nullptr) {
+        return false;
+      }
+      o.remote_token = v;
     } else if (a == "--web-root") {
       const char* v = need("--web-root");
       if (v == nullptr) {
@@ -145,6 +151,8 @@ int main(int argc, char** argv) {
           "2000)\n"
           "  --remote-port <port>   server observer loopback port via tunnel "
           "(default 4043)\n"
+          "  --remote-token <token> token sent to server observer "
+          "(OBSERVER_TOKEN)\n"
           "  --web-root <dir>       static web assets directory "
           "(default /opt/ga/web)\n"
           "  --token <token>        optional API token\n"

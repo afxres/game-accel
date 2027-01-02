@@ -646,6 +646,7 @@ void Daemon::push_local_logs(LocalInstance* inst, std::uint64_t from_seq) {
       continue;
     }
     json j;
+    j["boot"] = start_wall_ms_;
     j["seq"] = item.seq;
     j["t_ms"] = item.t_ms;
     j["line"] = item.line;
@@ -670,6 +671,7 @@ void Daemon::push_remote_logs(const RemoteView& r,
                               const std::vector<LogItem>& items) {
   for (const LogItem& item : items) {
     json j;
+    j["boot"] = start_wall_ms_;
     j["seq"] = item.seq;
     j["t_ms"] = item.t_ms;
     j["line"] = item.line;
@@ -736,10 +738,11 @@ bool Daemon::start_fetch(const RemoteView& r, FetchTask::Kind kind,
   auto task = std::make_unique<FetchTask>();
   task->remote_id = r.id;
   task->kind = kind;
-  const bool started = task->http.start(
-      li.snap.header.socks5_bind,
-      static_cast<std::uint16_t>(li.snap.header.socks5_port),
-      static_cast<std::uint16_t>(opts_.remote_port), path, now_ms);
+  const bool started =
+      task->http.start(li.snap.header.socks5_bind,
+                       static_cast<std::uint16_t>(li.snap.header.socks5_port),
+                       static_cast<std::uint16_t>(opts_.remote_port), path,
+                       now_ms, opts_.remote_token);
   fetches_.push_back(std::move(task));
   return started;
 }
@@ -1429,6 +1432,7 @@ void Daemon::begin_sse(HttpConn* c, const std::string& instance, bool logs,
         continue;
       }
       json j;
+      j["boot"] = start_wall_ms_;
       j["seq"] = item.seq;
       j["t_ms"] = item.t_ms;
       j["line"] = item.line;
@@ -1444,6 +1448,7 @@ void Daemon::begin_sse(HttpConn* c, const std::string& instance, bool logs,
         continue;
       }
       json j;
+      j["boot"] = start_wall_ms_;
       j["seq"] = item.seq;
       j["t_ms"] = item.t_ms;
       j["line"] = item.line;

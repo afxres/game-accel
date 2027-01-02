@@ -122,6 +122,12 @@ void append_history(std::deque<ChartPoint>* h, const ChartPoint& p,
   if (!h->empty() && p.t_ms + 2000 < h->back().t_ms) {
     return;  // out-of-order sample from another source; keep monotonic.
   }
+  if (!h->empty() && p.t_ms == h->back().t_ms) {
+    // 远端快照 1s 轮询一次而 daemon 默认 2s 才更新: 同一采样时间戳反复
+    // 到达时用最新值覆盖队尾, 不追加重复点.
+    h->back() = p;
+    return;
+  }
   h->push_back(p);
   const std::int64_t cutoff = p.t_ms - keep_ms;
   while (!h->empty() && h->front().t_ms < cutoff) {

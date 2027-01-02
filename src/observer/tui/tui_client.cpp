@@ -529,8 +529,8 @@ bool parse_instances(const std::string& body, std::vector<Conn>* conns,
         !j["instances"].is_array()) {
       return fail(err, "observer /api/instances missing instances array");
     }
-    std::vector<Conn> old = std::move(*conns);
     std::vector<Conn> next;
+    next.reserve(j["instances"].size());
     for (const json& e : j["instances"]) {
       if (!e.is_object() || !e.contains("id") || !e["id"].is_string()) {
         return fail(err, "observer /api/instances entry missing id");
@@ -544,11 +544,20 @@ bool parse_instances(const std::string& body, std::vector<Conn>* conns,
       c.name = e.value("name", id);
       c.remote = e.value("remote", false);
       const std::string status = e.value("status", std::string("unknown"));
-      c.fd = (status == "error" || status == "disabled") ? -1 : 1;
+      // observer 在实例离线/重连/出错时仍保留最后一份快照 (have=true), 但 TUI
+      // 只有 online 才把快照当作有效数据; connecting 只表示等待新快照.
+      const bool connecting = status == "connecting";
+      const bool online = status == "online";
+      c.fd = (online || connecting) ? 1 : -1;
       c.err = e.value("error", std::string(""));
-      c.have = e.value("have", false);
+      c.have = e.value("have", false) && online;
+      next.push_back(std::move(c));
+    }
+    // 全部条目校验通过后才消费旧状态; 解析失败时调用方仍保有其原来的 conns.
+    std::vector<Conn> old = std::move(*conns);
+    for (Conn& c : next) {
       for (Conn& prev : old) {
-        if (prev.path != id) {
+        if (prev.path != c.path) {
           continue;
         }
         c.snap = std::move(prev.snap);
@@ -566,7 +575,6 @@ bool parse_instances(const std::string& body, std::vector<Conn>* conns,
         }
         c.last_rx_ns = 0;
       }
-      next.push_back(std::move(c));
     }
     *conns = std::move(next);
     return true;

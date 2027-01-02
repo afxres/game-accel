@@ -48,12 +48,18 @@ void Socks5HttpGet::fail(const std::string& why) {
 
 bool Socks5HttpGet::start(const std::string& socks_ip, std::uint16_t socks_port,
                           std::uint16_t target_port,
-                          const std::string& target_path, std::int64_t now_ms) {
+                          const std::string& target_path, std::int64_t now_ms,
+                          const std::string& token) {
   close();
   error_.clear();
   body_.clear();
   deadline_ms_ = now_ms + 6000;
+  if (token.find_first_of("\r\n") != std::string::npos) {
+    fail("bad remote token");
+    return false;
+  }
   target_path_ = target_path;
+  token_ = token;
   target_port_ = target_port;
   std::string ip = socks_ip;
   if (ip.empty() || ip == "0.0.0.0") {
@@ -255,8 +261,11 @@ void Socks5HttpGet::pump(std::int64_t now_ms) {
           return;
         }
         in_.erase(0, need);
-        out_ = "GET " + target_path_ +
-               " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        out_ = "GET " + target_path_ + " HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+        if (!token_.empty()) {
+          out_ += "X-Ga-Token: " + token_ + "\r\n";
+        }
+        out_ += "Connection: close\r\n\r\n";
         out_off_ = 0;
         state_ = State::kHttpWrite;
         break;

@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -73,6 +74,11 @@ class FakeSocksHttpServer {
 
   std::uint16_t port() const { return port_; }
 
+  std::string last_http() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return last_http_;
+  }
+
   void stop() {
     stop_.store(true);
     if (th_.joinable()) {
@@ -130,6 +136,10 @@ class FakeSocksHttpServer {
         }
       }
       if (ok) {
+        {
+          std::lock_guard<std::mutex> lock(mu_);
+          last_http_ = http;
+        }
         (void)send_all(cfd, response_);
       }
       ::close(cfd);
@@ -137,6 +147,8 @@ class FakeSocksHttpServer {
   }
 
   std::string response_;
+  std::mutex mu_;
+  std::string last_http_;
   int lfd_ = -1;
   std::uint16_t port_ = 0;
   std::atomic<bool> stop_{false};
@@ -195,6 +207,36 @@ TEST_CASE("observer remote: SOCKS5 + HTTP GET success and HTTP errors") {
     CHECK(http.body() == "ok");
     srv.stop();
   }
+}
+
+TEST_CASE("observer remote: forwards remote token as X-Ga-Token") {
+  FakeSocksHttpServer srv(
+      "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+  Socks5HttpGet with_token;
+  REQUIRE(with_token.start("127.0.0.1", srv.port(), 4043, "/api/instances",
+                           now_ms(), "remote-secret"));
+  REQUIRE(drive(&with_token, 2000));
+  CHECK(with_token.ok());
+  CHECK(srv.last_http().find("X-Ga-Token: remote-secret\r\n") !=
+        std::string::npos);
+  CHECK(srv.last_http().find("GET /api/instances HTTP/1.1\r\n") == 0);
+  srv.stop();
+
+  FakeSocksHttpServer no_token_srv(
+      "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+  Socks5HttpGet without_token;
+  REQUIRE(without_token.start("127.0.0.1", no_token_srv.port(), 4043,
+                              "/api/instances", now_ms()));
+  REQUIRE(drive(&without_token, 2000));
+  CHECK(without_token.ok());
+  CHECK(no_token_srv.last_http().find("X-Ga-Token:") == std::string::npos);
+  no_token_srv.stop();
+
+  Socks5HttpGet bad_token;
+  CHECK_FALSE(bad_token.start("127.0.0.1", 1080, 4043, "/", now_ms(),
+                              "bad\r\ntoken"));
+  CHECK(bad_token.finished());
+  CHECK(bad_token.error().find("token") != std::string::npos);
 }
 
 TEST_CASE("observer remote: invalid target/start failures") {

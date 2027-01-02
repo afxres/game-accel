@@ -134,6 +134,80 @@ TEST_CASE("tui client: meta and instances parsing") {
   CHECK_FALSE(parse_instances("{}", &conns, &err));
 }
 
+TEST_CASE("tui client: parse_instances keeps old state on malformed response") {
+  std::vector<Conn> conns;
+  Conn old;
+  old.path = "ga-cli";
+  old.name = "old";
+  old.have = true;
+  old.fd = 1;
+  old.last_rx_ns = 123;
+  old.snap.slots.resize(1);
+  old.snap.slots[0].active = 1;
+  old.history[0].push_back(ga::tui::ChartSample{});
+  conns.push_back(old);
+
+  std::string err;
+  CHECK_FALSE(parse_instances(
+      "{\"instances\":[{\"id\":\"ga-cli\",\"status\":\"online\"},"
+      "{\"name\":\"missing-id\"}]}",
+      &conns, &err));
+  REQUIRE(conns.size() == 1);
+  CHECK(conns[0].path == "ga-cli");
+  CHECK(conns[0].have);
+  CHECK(conns[0].snap.slots.size() == 1);
+  CHECK(conns[0].history[0].size() == 1);
+  CHECK(conns[0].last_rx_ns == 123);
+
+  CHECK_FALSE(parse_instances(
+      "{\"instances\":[{\"id\":\"ga-cli\",\"name\":5}]}", &conns, &err));
+  REQUIRE(conns.size() == 1);
+  CHECK(conns[0].path == "ga-cli");
+  CHECK(conns[0].have);
+}
+
+TEST_CASE("tui client: offline status clears stale snapshot state") {
+  std::vector<Conn> conns;
+  Conn old;
+  old.path = "ga-cli";
+  old.name = "ga-cli";
+  old.have = true;
+  old.fd = 1;
+  old.last_rx_ns = 123;
+  old.snap.header.pid = 4321;
+  old.snap.slots.resize(1);
+  old.snap.slots[0].active = 1;
+  old.history[0].push_back(ga::tui::ChartSample{});
+  conns.push_back(old);
+
+  std::string err;
+  REQUIRE(parse_instances(
+      "{\"instances\":[{\"id\":\"ga-cli\",\"name\":\"ga-cli\","
+      "\"status\":\"offline\",\"have\":true,"
+      "\"error\":\"daemon closed monitor socket\"}]}",
+      &conns, &err));
+  REQUIRE(conns.size() == 1);
+  CHECK(conns[0].fd == -1);
+  CHECK_FALSE(conns[0].have);
+  CHECK(conns[0].snap.slots.empty());
+  CHECK(conns[0].history[0].empty());
+  CHECK(conns[0].last_rx_ns == 0);
+  CHECK(conns[0].err == "daemon closed monitor socket");
+
+  conns[0].have = true;
+  conns[0].snap.slots.resize(1);
+  conns[0].snap.slots[0].active = 1;
+  conns[0].history[0].push_back(ga::tui::ChartSample{});
+  REQUIRE(parse_instances(
+      "{\"instances\":[{\"id\":\"ga-cli\",\"name\":\"ga-cli\","
+      "\"status\":\"connecting\",\"have\":true}]}",
+      &conns, &err));
+  CHECK(conns[0].fd == 1);
+  CHECK_FALSE(conns[0].have);
+  CHECK(conns[0].snap.slots.empty());
+  CHECK(conns[0].history[0].empty());
+}
+
 TEST_CASE("tui client: snapshot and history parsing") {
   Snapshot snap;
   snap.header.role = static_cast<std::uint32_t>(Role::kClient);

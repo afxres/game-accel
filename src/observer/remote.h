@@ -11,7 +11,7 @@ class Socks5HttpGet {
  public:
   bool start(const std::string& socks_ip, std::uint16_t socks_port,
              std::uint16_t target_port, const std::string& target_path,
-             std::int64_t now_ms);
+             std::int64_t now_ms, const std::string& token = "");
   void close();
   bool finished() const {
     return state_ == State::kDone || state_ == State::kFailed;
@@ -47,6 +47,7 @@ class Socks5HttpGet {
   State state_ = State::kIdle;
   int fd_ = -1;
   std::string target_path_;
+  std::string token_;
   std::uint16_t target_port_ = 0;
   std::string out_;
   std::size_t out_off_ = 0;

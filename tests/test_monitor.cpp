@@ -223,6 +223,16 @@ TEST_CASE("monitor: JSON snapshot encode/decode roundtrip and validation") {
       replace_once(compact, "\"role\":\"server\"", "\"role\":\"bogus\""), &out, &err));
   CHECK(err.find("role") != std::string::npos);
 
+  // 所有 header/slot 字段都是必填项, 缺字段不能被静默填默认值.
+  err.clear();
+  CHECK_FALSE(ga::monitor::decode_snapshot(
+      replace_once(compact, "\"build\":\"abc123\",", ""), &out, &err));
+  CHECK(err.find("build") != std::string::npos);
+  err.clear();
+  CHECK_FALSE(ga::monitor::decode_snapshot(
+      replace_once(compact, "\"seq\":0,", ""), &out, &err));
+  CHECK_FALSE(err.empty());
+
   // Version check: magic / proto / build strict equality.
   SnapshotHeader h = out.header;
   CHECK(ga::monitor::check_snapshot_version(h, "abc123", &err));

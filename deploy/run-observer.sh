@@ -20,6 +20,9 @@ ARGS=(--listen "$(need OBSERVER_LISTEN)")
 if [[ -n "$(get OBSERVER_REMOTE_PORT)" ]]; then
   ARGS+=(--remote-port "$(get OBSERVER_REMOTE_PORT)")
 fi
+if [[ -n "$(get OBSERVER_REMOTE_TOKEN)" ]]; then
+  ARGS+=(--remote-token "$(get OBSERVER_REMOTE_TOKEN)")
+fi
 if [[ -n "$(get OBSERVER_HISTORY_S)" ]]; then
   ARGS+=(--history-s "$(get OBSERVER_HISTORY_S)")
 fi

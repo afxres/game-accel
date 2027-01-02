@@ -201,6 +201,13 @@ if grep -q -- " --token readonly --once" <<<"$TUI_TOKEN"; then
 else
   bad "run-tui.sh 透传 OBSERVER_TOKEN" "$TUI_TOKEN"
 fi
+echo "OBSERVER_REMOTE_TOKEN=remote-readonly" >>"$INST/observer.conf"
+OBS_REMOTE=$(GA_DRY_RUN=1 "$INST/run-observer.sh" 2>&1 || true)
+if grep -q -- " --remote-token remote-readonly" <<<"$OBS_REMOTE"; then
+  ok "run-observer.sh 透传 OBSERVER_REMOTE_TOKEN"
+else
+  bad "run-observer.sh 透传 OBSERVER_REMOTE_TOKEN" "$OBS_REMOTE"
+fi
 
 # ── B. 数据面 ───────────────────────────────────────────────────────────────
 

@@ -15,6 +15,7 @@ struct Options {
   int history_s = 600;
   int log_lines = 2000;
   int remote_port = 4043;
+  std::string remote_token;
   std::string web_root = "/opt/ga/web";
   std::string token;
   int scan_interval_ms = 1000;
