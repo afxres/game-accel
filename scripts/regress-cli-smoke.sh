@@ -194,6 +194,9 @@ done
 
 # watch / observer 的纯参数路径不需要真实 socket.
 expect_status 0 "$BIN" watch --help
+if ! "$BIN" watch --help | grep -q "ga-tui"; then
+  fail "watch --help should point interactive users to ga-tui"
+fi
 expect_status 2 "$BIN" watch --bogus
 expect_status 2 "$BIN" watch --recent-average --socket "$TMP/missing.sock"
 expect_status 1 "$BIN" watch --once --socket "$TMP/missing.sock"
@@ -205,6 +208,7 @@ if [ -x "$OBS_BIN" ]; then
   expect_status 0 "$OBS_BIN" --version
   expect_status 2 "$OBS_BIN" --bogus
   expect_status 2 "$OBS_BIN" --listen
+  expect_status 2 "$OBS_BIN" --remote-token
 fi
 
 if [ -n "$SERVER_PID" ]; then

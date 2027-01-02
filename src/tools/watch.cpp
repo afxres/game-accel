@@ -23,7 +23,8 @@ void usage() {
       "  --socket <path>  monitor socket to connect (repeatable)\n"
       "  --once           print one plain-text snapshot and exit\n"
       "  --recent-average with --once, use --log-ms window averages\n"
-      "The interactive TUI was replaced by ga-observer's web UI.\n");
+      "The interactive front-end is ga-tui (reading ga-observer); this command "
+      "only prints snapshots.\n");
 }
 
 std::string fmt_rate(double mbps, bool space) {
@@ -363,8 +364,8 @@ int cmd_watch(int argc, char** argv, const char* build) {
   }
   if (!once) {
     std::fprintf(stderr,
-                 "watch: interactive TUI removed; use ga-observer web UI or "
-                 "--once\n");
+                 "watch: interactive mode removed from ga; use ga-tui (via "
+                 "ga-observer) or --once\n");
     return 2;
   }
   return run_once(sockets, build, recent_average);

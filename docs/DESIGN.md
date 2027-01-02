@@ -144,7 +144,7 @@ src/tools/cli.*              隧道两端的参数表: 解析、角色过滤 (cl
 src/tools/format.*           速率文本自动单位 (Kbps/Mbps), 累计流量单位 (B..PB), 日志与 watch 共用
 src/monitor/monitor.*        本地监控快照结构, JSON (NDJSON) 线格式、编解码与严格版本校验
 src/monitor/hub.*            进程内槽位快照 hub + 只读 Unix socket 推送线程
-src/tools/watch.*            `ga watch --once/--recent-average` 轻量纯文本快照客户端 (TUI 已移除)
+src/tools/watch.*            `ga watch --once/--recent-average` 轻量纯文本快照客户端 (交互界面见 `src/observer/tui/*`)
 src/tools/watch_conn.*       watch 的连接行读写与发现 (单测用 socketpair 覆盖 framing 错误)
 src/observer/observer_main.cpp  ga-observer 入口与参数解析
 src/observer/observer.*      ga-observer 主循环: 实例发现、曲线缓存、HTTP/SSE、服务端远端代理
@@ -1204,7 +1204,9 @@ JSON 快照, `ga-observer` 作为独立常驻进程采集指标/日志并提供�
   `ga-server` journald 日志. 客户端 observer 对每个启用了 TCP (`--tcp`, 含 tcp-forward) 且配置了
   SOCKS5 的 client profile, 仅在浏览器订阅远端实例时才经该 profile 的 ga 隧道发 SOCKS5 CONNECT
   到服务端 `127.0.0.1:<remote-port>`, 按需拉取元信息/历史/快照/日志; 没有订阅时不保持隧道流,
-  避免破坏 `--business-idle-ms` 的业务空闲断连. 远端响应的 build/proto 同样做严格校验.
+  避免破坏 `--business-idle-ms` 的业务空闲断连. 服务端 observer 设 `OBSERVER_TOKEN` 时,
+  客户端 observer 用 `OBSERVER_REMOTE_TOKEN` (`--remote-token`) 发同值 `X-Ga-Token`.
+  远端响应的 build/proto 同样做严格校验.
 - **失败边界**: 监控是旁路观测, `--watch-socket` 绑定失败时打印 `[monitor] disabled: ...`
   后继续服务隧道; observer 绑定失败或崩溃不影响隧道数据面. `ga watch --once` 连不上/版本不符
   明确报错并非 0 退出; 版本不符的实例在 observer 中单独显示错误并定期重试.
