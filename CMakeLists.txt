@@ -62,6 +62,22 @@ add_executable(
   ga-observer src/observer/observer_main.cpp src/monitor/monitor.cpp
 )
 target_link_libraries(ga-observer PRIVATE ga_observer_core)
+
+# ga-tui: 独立终端界面客户端, 只读 ga-observer HTTP API; 渲染层与单测共用.
+file(GLOB GA_TUI_SOURCES CONFIGURE_DEPENDS "src/observer/tui/*.cpp")
+list(REMOVE_ITEM GA_TUI_SOURCES
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/observer/tui/tui_main.cpp"
+)
+add_library(ga_tui_core STATIC ${GA_TUI_SOURCES} src/tools/format.cpp)
+target_include_directories(ga_tui_core PUBLIC src)
+target_link_libraries(ga_tui_core PUBLIC nlohmann_json::nlohmann_json)
+target_compile_options(
+  ga_tui_core
+  PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror
+)
+add_executable(ga-tui src/observer/tui/tui_main.cpp src/monitor/monitor.cpp)
+target_link_libraries(ga-tui PRIVATE ga_tui_core)
+
 # 版本信息里嵌构建时的 git 修订与 ISO 构建时间. 发布容器内没有 git, 由
 # build-trixie.sh 在宿主机算出后经 GA_GIT_REV / GA_BUILD_TIME / GA_BUILD_ID 传入;
 # 本地构建直接从仓库读, 读不到就写 unknown. 监控校验用的 build id 由短 commit
@@ -120,12 +136,22 @@ target_compile_definitions(
     GA_GIT_REV="${GA_GIT_REV}" GA_BUILD_TIME="${GA_BUILD_TIME}"
     GA_BUILD_ID="${GA_BUILD_ID}"
 )
+target_compile_definitions(
+  ga-tui
+  PRIVATE
+    GA_GIT_REV="${GA_GIT_REV}" GA_BUILD_TIME="${GA_BUILD_TIME}"
+    GA_BUILD_ID="${GA_BUILD_ID}"
+)
 target_compile_options(
   ga
   PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror
 )
 target_compile_options(
   ga-observer
+  PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror
+)
+target_compile_options(
+  ga-tui
   PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror
 )
 
@@ -150,7 +176,7 @@ option(GA_BUILD_TESTS "build tests/ (vendored doctest)" ON)
 if(GA_BUILD_TESTS)
   file(GLOB GA_TEST_SOURCES CONFIGURE_DEPENDS "tests/*.cpp")
   add_executable(ga_tests ${GA_TEST_SOURCES})
-  target_link_libraries(ga_tests PRIVATE ga_core ga_observer_core)
+  target_link_libraries(ga_tests PRIVATE ga_core ga_observer_core ga_tui_core)
   target_include_directories(ga_tests PRIVATE tests)
   # doctest 是 vendored 的第三方单头. SYSTEM 只挡它自己的实现, tests/ 下的代码
   # 仍然吃 -Werror — 否则一个"从框架里漏出来的警告"会把我们的基线弄脏.

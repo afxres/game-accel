@@ -9,7 +9,7 @@
 # scripts/build-trixie.sh [输出目录] # 默认 build-trixie/
 # PODMAN="sudo podman" scripts/build-trixie.sh
 #
-# 产物: <输出目录>/ga 与 <输出目录>/ga-observer (同一 build id; 容器内已跑过 selftest)
+# 产物: <输出目录>/ga, ga-observer 与 ga-tui (同一 build id; 容器内已跑过 selftest)
 set -euo pipefail
 
 SRC=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -47,7 +47,8 @@ echo "building ga in $IMAGE (rev $GIT_REV, built $BUILD_TIME) ..."
     /tmp/build/ga selftest | tail -1
     cp /tmp/build/ga /out/ga
     cp /tmp/build/ga-observer /out/ga-observer
+    cp /tmp/build/ga-tui /out/ga-tui
   '
 
-echo "built: $OUT/ga $OUT/ga-observer"
-sha256sum "$OUT/ga" "$OUT/ga-observer"
+echo "built: $OUT/ga $OUT/ga-observer $OUT/ga-tui"
+sha256sum "$OUT/ga" "$OUT/ga-observer" "$OUT/ga-tui"

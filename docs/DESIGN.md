@@ -19,7 +19,7 @@
    `fakeTCP 载体加固`).
 2. **配置文件永不 `source`** (`AGENTS.md` 的"代码纪律"一节): 给 conf 加一行不该等于给代码执行权.
 3. **只在本地提交, 推送要用户明确同意** (`AGENTS.md` 的"提交纪律"一节).
-4. **`ga` 的外部依赖只有 OpenSSL 的 `libcrypto`, c-ares (`libcares`) 和 `nlohmann/json`** (header-only, 只做本地监控快照 JSON; `AGENTS.md` 的"代码纪律"一节): 不要引 `libssl`, 不要引其它第三方网络/异步库.
+4. **`ga` 的外部依赖只有 OpenSSL 的 `libcrypto`, c-ares (`libcares`) 和 `nlohmann/json`** (header-only, 只做本地监控快照 JSON 与 ga-tui 观察者数据解析; `AGENTS.md` 的"代码纪律"一节): 不要引 `libssl`, 不要引其它第三方网络/异步库.
 5. **文档不写易漂移的数字** (`AGENTS.md` 的"文档纪律"一节): 引用代码用符号名, `scripts/check-docs.sh` 会拦.
 
 ## 1. 分层与边界
@@ -151,6 +151,7 @@ src/observer/observer.*      ga-observer 主循环: 实例发现、曲线缓存�
 src/observer/observer_util.* 观察者共用纯函数: HTTP 解析, URL/host 解析, 曲线点与历史窗
 src/observer/logs.*          日志源: journalctl 子进程 / 本地文件 tail + 环形缓冲
 src/observer/remote.*        经本机 SOCKS5 入口访问服务端 observer 的非阻塞 HTTP 状态机
+src/observer/tui/*           ga-tui 独立终端前端: observer HTTP/SSE 数据层与四面板渲染
 web/*                        只读 Web 前端 (原生 HTML/CSS/JS)
 src/proxy/socks5.*           SOCKS5 控制状态机 (UDP ASSOCIATE + CONNECT 移交) + 隧道载荷信封
 src/proxy/tcp_protocol.*     TCP 流代理帧编解码与收发窗口/乱序/FIN 纯状态机
@@ -1192,6 +1193,13 @@ JSON 快照, `ga-observer` 作为独立常驻进程采集指标/日志并提供�
   Glossary 打开可搜索, 可按组展开的术语面板. 趋势图点击或右上角按钮打开大图, 悬浮在常规/大图
   画布上显示十字线, 时间与各序列详细值. 纯函数抽在 `web/core.js` 供浏览器与 Node 共用;
   开发期在 `web/` 内用 Node >= 20 + Prettier 格式与 `node:test` 单测, 只作用于 `web/` 且不部署.
+- **ga-tui**: 独立终端前端可执行, 只通过 `ga-observer` HTTP API 取 `/api/instances` /
+  `snapshot` / `history`, 不直接读 monitor.sock; 恢复旧 TUI 的 OVERVIEW / FOCUS / CHART /
+  DETAIL 渲染层 (放在 `src/observer/tui/`, 去掉 peer loss 图表与字段, 历史曲线按 observer
+  12 列口径). 选中远端实例时打开 `/api/instances/<id>/stream` SSE 订阅保持 observer 按需
+  拉取, 其余数据轮询 HTTP; 启动时校验 `/api/meta` 的 proto/build id, 不匹配直接报错.
+  ga-tui 本身不读配置文件 (保持纯 HTTP 客户端); 部署层用 `deploy/run-tui.sh` 读
+  `observer.conf` 的 `OBSERVER_LISTEN`/`OBSERVER_TOKEN` 并转成 `--url`/`--token`.
 - **服务端日志过隧道**: 服务端 observer 只监听回环, 采集本机 `ga-server` 的 monitor.sock 与
   `ga-server` journald 日志. 客户端 observer 对每个启用了 TCP (`--tcp`, 含 tcp-forward) 且配置了
   SOCKS5 的 client profile, 仅在浏览器订阅远端实例时才经该 profile 的 ga 隧道发 SOCKS5 CONNECT

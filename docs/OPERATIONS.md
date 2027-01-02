@@ -21,8 +21,8 @@ ctest --test-dir build --output-on-failure
 外部依赖: OpenSSL ≥ 3.5 (只链接 `OpenSSL::Crypto` — **不需要 libssl**, 因为整个
 项目里没有任何一行代码做证书验证), c-ares (`libcares`, 异步 DNS; Debian 构建需要
 `libc-ares-dev`, 运行需要 `libc-ares2`) 和 `nlohmann/json` (header-only, 构建需要
-`nlohmann-json3-dev`, 运行时不增加动态库). `ga-observer` 只链接 libc/libstdc++ 与
-nlohmann/json, 不链接数据面库.
+`nlohmann-json3-dev`, 运行时不增加动态库). `ga-observer` 与 `ga-tui` 只链接 libc/libstdc++
+与 nlohmann/json, 不链接数据面库.
 
 `ctest` 跑三条: `selftest` 是整机冒烟 (跑的是 `ga` 本体), `unit` 是 `tests/` 下的单测
 (vendored 的 doctest 单头, 只链接 `ga_core`, 不参与 `ga` 的链接), `cli_smoke` 从可执行
@@ -41,6 +41,11 @@ CONNECT) 取服务端 observer 的指标和日志. 前端为 `web/` 下的原生
 跳过静态页面断言, 仍覆盖全部后端接口), 提供后回归覆盖 `/core.js` / `/app.js` / `/style.css`
 可访问, `i18n.json` / `glossary.json` 的 JSON MIME 与结构 (双语文案 key/占位符对齐, DETAIL
 字段全部有术语条目) 以及页面关键配置/主题/字体标记.
+
+`tests/test_tui_render*.cpp` 覆盖从旧 TUI 恢复并移除 peer loss 后的渲染层,
+`tests/test_tui_client.cpp` 覆盖 `ga-tui` 的 URL/HTTP/观察者 JSON 解析; `regress-watch`
+额外用 `ga-tui --once --url http://127.0.0.1:<port>` 从 observer HTTP 拉一次快照并断言
+关键字段.
 
 `web/` 的格式化与 JS 单测用 Node >= 20 (不参与 `ga`/`ga-observer` 构建, 运行和部署也不需要
 Node, 且 Node 只作用于 `web/` 目录): 首次或 `web/package-lock.json` 变化后执行
@@ -190,20 +195,21 @@ sudo apt-get install -y libc-ares2
 
 ```bash
 scripts/build-trixie.sh
-scp build-trixie/ga build-trixie/ga-observer node-b:/tmp/
-ssh node-b 'sudo install -m755 /tmp/ga /opt/ga/bin/ga && sudo install -m755 /tmp/ga-observer /opt/ga/bin/ga-observer && sudo systemctl restart ga-client@<profile> ga-observer'
+scp build-trixie/ga build-trixie/ga-observer build-trixie/ga-tui node-b:/tmp/
+ssh node-b 'sudo install -m755 /tmp/ga /opt/ga/bin/ga && sudo install -m755 /tmp/ga-observer /opt/ga/bin/ga-observer && sudo install -m755 /tmp/ga-tui /opt/ga/bin/ga-tui && sudo systemctl restart ga-client@<profile> ga-observer'
 # 再从 node-b 把同一批二进制送到 node-a, 装好后 restart ga-server ga-observer
-sha256sum /opt/ga/bin/ga /opt/ga/bin/ga-observer  # 两端必须一致
-/opt/ga/bin/ga version    # commit 与 built (ISO 构建时间) 两端应一致
+sha256sum /opt/ga/bin/ga /opt/ga/bin/ga-observer /opt/ga/bin/ga-tui  # 各宿主必须一致
+/opt/ga/bin/ga version    # commit 与 built (ISO 构建时间) 各宿主应一致
 /opt/ga/bin/ga-observer --version
+/opt/ga/bin/ga-tui --version
 ```
 
-`ga version` 会输出编译进二进制的 git 提交 hash 与 ISO 构建时间: 提交之后线上二进制报的仍是旧提交 (工作区有改动时带 `-dirty` 后缀). 监控 JSON 协议同样用 proto + build id 做严格校验 (observer 与 `ga` 共享同一次构建的 `GA_BUILD_ID`), 不一致时显式报错; 每次重编后 `ga` 与 `ga-observer` 要一起部署, 别让线上停在旧构建上.
+`ga version` 会输出编译进二进制的 git 提交 hash 与 ISO 构建时间: 提交之后线上二进制报的仍是旧提交 (工作区有改动时带 `-dirty` 后缀). 监控 JSON 协议同样用 proto + build id 做严格校验 (observer, `ga-tui` 与 `ga` 共享同一次构建的 `GA_BUILD_ID`), 不一致时显式报错; 每次重编后 `ga`, `ga-observer` 与 `ga-tui` 要一起部署, 别让线上停在旧构建上.
 
 客户端有几个 profile 就重启几个 (`ga-client@<profile-a>`, `ga-client@<profile-b>`, ...); 二进制是共享的,
 所以升级必须让所有实例都重启, 否则一半新一半旧. `ga-observer` 每台宿主只有一个, 但同样必须跟
 `ga` 同一 build id 一起更新并重启 (`systemctl restart ga-observer`); 只替换 `/opt/ga/web` 静态
-前端资源不用重启任何进程.
+前端资源不用重启任何进程; `ga-tui` 是交互工具, 替换二进制后重新运行即可.
 
 装之前先把旧二进制留一份, 后缀用时间而不是原因 — 原因名每换一次就得改文档里的示例,
 时间后缀用占位符就够了:

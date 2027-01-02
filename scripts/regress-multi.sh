@@ -167,6 +167,7 @@ fi
 # 客户端只有模板单元一种形态: 不带 --profile 必须被拒绝, 而不是退回"单实例口径".
 SRC=$TMP/src
 OBS_BIN=${GA_OBS:-$(dirname "$BIN")/ga-observer}
+TUI_BIN=${GA_TUI:-$(dirname "$BIN")/ga-tui}
 mkdir -p "$SRC/build"
 cp -r deploy "$SRC/deploy"
 if [[ -d web ]]; then
@@ -174,6 +175,7 @@ if [[ -d web ]]; then
 fi
 cp "$BIN" "$SRC/build/ga"
 cp "$OBS_BIN" "$SRC/build/ga-observer"
+cp "$TUI_BIN" "$SRC/build/ga-tui"
 INST=$TMP/inst
 if bash "$SRC/deploy/install.sh" "$INST" client >/dev/null 2>&1; then
   bad "客户端不带 --profile 被拒绝" "exit 0"
@@ -182,9 +184,23 @@ else
 fi
 bash "$SRC/deploy/install.sh" --profile a "$INST" client >/dev/null 2>&1 || true
 [ -f "$INST/profiles/a/ga.conf" ] && [ -x "$INST/bin/ga-observer" ] &&
+  [ -x "$INST/bin/ga-tui" ] && [ -x "$INST/run-tui.sh" ] &&
   [ -f "$INST/observer.conf" ] &&
   ok "install --profile 建出了 profile 目录与配置" ||
   bad "install --profile 建出了 profile 目录与配置"
+TUI_DRY=$(GA_DRY_RUN=1 "$INST/run-tui.sh" --once 2>&1 || true)
+if grep -q -- "bin/ga-tui --url http://127.0.0.1:8080 --once" <<<"$TUI_DRY"; then
+  ok "run-tui.sh 从 observer.conf 映射 OBSERVER_LISTEN 并透传参数"
+else
+  bad "run-tui.sh 从 observer.conf 映射 OBSERVER_LISTEN 并透传参数" "$TUI_DRY"
+fi
+echo "OBSERVER_TOKEN=readonly" >>"$INST/observer.conf"
+TUI_TOKEN=$(GA_DRY_RUN=1 "$INST/run-tui.sh" --once 2>&1 || true)
+if grep -q -- " --token readonly --once" <<<"$TUI_TOKEN"; then
+  ok "run-tui.sh 透传 OBSERVER_TOKEN"
+else
+  bad "run-tui.sh 透传 OBSERVER_TOKEN" "$TUI_TOKEN"
+fi
 
 # ── B. 数据面 ───────────────────────────────────────────────────────────────
 

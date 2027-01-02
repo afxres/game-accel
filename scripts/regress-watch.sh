@@ -16,12 +16,17 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 
 BIN=${GA_BIN:-${1:-./build/ga}}
 OBS=${GA_OBS:-$(dirname "$BIN")/ga-observer}
+TUI=${GA_TUI:-$(dirname "$BIN")/ga-tui}
 [ -x "$BIN" ] || {
   echo "regress-watch: $BIN missing, build first" >&2
   exit 2
 }
 [ -x "$OBS" ] || {
   echo "regress-watch: $OBS missing, build ga-observer first" >&2
+  exit 2
+}
+[ -x "$TUI" ] || {
+  echo "regress-watch: $TUI missing, build ga-tui first" >&2
   exit 2
 }
 command -v python3 >/dev/null || {
@@ -350,6 +355,21 @@ if [ $? -ne 0 ]; then
   fail=1
 else
   tail -1 "$TMP/check.log"
+fi
+
+if [ "$fail" -eq 0 ]; then
+  if ! "$TUI" --url "http://127.0.0.1:$OBS_CLI_PORT" --once \
+    >"$TMP/tui.log" 2>&1; then
+    cat "$TMP/tui.log" >&2
+    echo "regress-watch: ga-tui --once failed" >&2
+    fail=1
+  elif ! grep -q "GA TUI once" "$TMP/tui.log" ||
+    ! grep -q "ga-cli" "$TMP/tui.log" ||
+    ! grep -q "HBLOSS" "$TMP/tui.log"; then
+    cat "$TMP/tui.log" >&2
+    echo "regress-watch: ga-tui --once output missing expected fields" >&2
+    fail=1
+  fi
 fi
 
 if [ "$fail" -ne 0 ]; then

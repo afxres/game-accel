@@ -37,7 +37,8 @@ Linux 单平台游戏加速器. 自有记录层 (PSK + 临时 X25519 + ChaCha20-
 | `ga tcp-connect --peer <ip:port> [--count n] [--payload s]` | ✅ | 主动方: 三次握手 + 发载荷等回显 |
 | `ga socks-probe probe --proxy <ip:port> --target <ip:port> [--count n] [--interval s] [--payload n]` | | 真走一遍 SOCKS5 UDP ASSOCIATE, 逐个校验回程地址与载荷, 末行 `RESULT OK\|FAIL` |
 | `ga socks-probe echo --port <n> [--bind 127.0.0.1] [--seconds n]` | | 对端临时回显: `udp-echo` 空闲 5 秒就退, 当不了跨机验证的对端 |
-| `ga watch --once [--recent-average] [--socket <path>]...` | | 读本机 `monitor.sock` 的 JSON 快照打一次纯文本快照后退出; `--recent-average` 改打 `--log-ms` 窗口平均值 (与周期日志同口径); 交互 TUI 已移除, 实时页面用 `ga-observer` Web UI (见"实时面板"一节) |
+| `ga watch --once [--recent-average] [--socket <path>]...` | | 读本机 `monitor.sock` 的 JSON 快照打一次纯文本快照后退出; `--recent-average` 改打 `--log-ms` 窗口平均值 (与周期日志同口径); 交互界面用 `ga-tui` 或 `ga-observer` Web UI (见"实时面板"一节) |
+| `ga-tui [--url http://127.0.0.1:8080] [--token t] [--refresh-ms n] [--chart-window s] [--ascii] [--once]` | | 独立终端前端: 只经 HTTP 读取 `ga-observer` (含远端实例与历史缓存), 恢复 OVERVIEW / FOCUS / CHART / DETAIL 四面板 (4 张图, 无 peer loss); 选中远端实例时用 SSE 保持 observer 按需拉取; `--once` 打一次纯文本快照后退出 |
 | `ga stats-sim --table [--rate-kbps n] [--loss p]` | | 算 k → 冗余 → 块延迟 → 失块率的表 |
 | `ga stats-sim --trace [--seconds n] [--loss p] [--burst n] [--k n]` | | 在合成丢包轨迹 (Gilbert-Elliott) 上跑倍率控制环 |
 | `ga fec-sim [--k n] [--m hi] [--loss p] [--burst n] [--seconds n] [--interleave d]` | | 真编码→真丢包→真重组→真解密, 量出实测失块率与倍率 |
@@ -306,8 +307,8 @@ socket; 部署脚本 `deploy/run.sh` 默认按实例传入 `/run/ga-<role>[-<pro
 立刻收到当前快照; 只传实时统计, 事件日志和周期文本日志仍由 journald 收集.
 
 Web 面板由独立常驻进程 `ga-observer` 提供 (单独 systemd unit, 与隧道进程生命周期解耦),
-安装脚本会装好 `bin/ga-observer`, `web/`, `observer.conf`, `run-observer.sh` 和
-`ga-observer.service`:
+安装脚本会装好 `bin/ga-observer`, `bin/ga-tui`, `web/`, `observer.conf`, `run-observer.sh`,
+`run-tui.sh` 和 `ga-observer.service`:
 
 ```bash
 sudo systemctl enable --now ga-observer   # 客户端宿主: Web 服务, 默认 0.0.0.0:8080
@@ -332,6 +333,14 @@ sudo systemctl enable --now ga-observer   # 客户端宿主: Web 服务, 默认 
   趋势图支持点击或右上角按钮打开大图, 鼠标悬浮显示时间与各序列详细值 (名称, key, 单位值).
   前端开发工具链 (Prettier + `node:test`) 只用 Node >= 20 且仅作用于 `web/`, 不参与构建与部署;
   用法见 `docs/OPERATIONS.md` 的"构建与测试"一节.
+- **终端前端 (`ga-tui`)**: 独立可执行, 只读 `ga-observer` HTTP API (默认 `http://127.0.0.1:8080`,
+  同一份 `--token`), 启动时严格校验 `/api/meta` 的 proto/build id. 恢复 OVERVIEW / FOCUS /
+  CHART (link+TX/RX, budgets, loss, RTT 四张图) / DETAIL 面板, 无 peer loss 面板; 选中远端
+  实例时维持 `/api/instances/<id>/stream` SSE 订阅让 observer 按需经隧道拉取. 键位: `q` 退出,
+  `Tab`/`h`/`l` 切实例, `j`/`k`/`1-8` 切 worker, `c`/`C` 切图, `p` 暂停, `r` 重载历史.
+  部署后的包装脚本 `run-tui.sh` 会读同一个 `observer.conf` 的 `OBSERVER_LISTEN` 与
+  `OBSERVER_TOKEN` (通配地址映射到回环) 转成 `--url`/`--token`, 其余参数原样透传; `ga-tui`
+  本身仍是纯 HTTP 客户端, 不直接读配置文件.
 - **只读 HTTP API**: `GET /api/instances`, `/api/instances/<id>/snapshot`,
   `/history?window=10..600`, `/logs?after=&limit=`, SSE `/stream` 与 `/logs/stream`.
   客户端默认监听 `0.0.0.0:8080`, 只读无鉴权, 可用 `OBSERVER_TOKEN` / `--token` 开启只读
@@ -345,7 +354,7 @@ sudo systemctl enable --now ga-observer   # 客户端宿主: Web 服务, 默认 
   精确一致; 主程序与 observer 必须同一次构建一起升级, 不匹配时显式报错. 只替换
   `/opt/ga/web` 静态资源不影响运行中的进程.
 
-`ga watch` 只保留纯文本一次快照 (`--once`), 交互 TUI 已移除:
+`ga watch` 只保留纯文本一次快照 (`--once`), 交互界面由 `ga-tui` (读 `ga-observer`) 或 Web UI 提供:
 
 ```bash
 ga watch --once --socket /tmp/ga.sock                   # 一次实时纯文本快照, 适合脚本
@@ -366,12 +375,14 @@ ga watch --once --socket /run/ga-client-lab/monitor.sock
 /opt/ga/
   bin/ga          动态链接的二进制 (ABI 由 trixie 容器钉住)
   bin/ga-observer 独立观察者/Web 服务二进制 (与 ga 同一 build id)
+  bin/ga-tui      独立终端前端二进制 (只读 ga-observer HTTP API, 与 ga 同一 build id)
   ga.conf         KEY=VALUE, 值不含空格
   observer.conf   ga-observer 配置, KEY=VALUE (监听地址/端口/历史/日志行数)
   psk             32 字节, 0600 (组/其他人有权限时进程拒绝启动)
   nftables.conf   RST 抑制模板, 表名与端口由 run.sh 注入
   run.sh          读 ga.conf → 装 RST 抑制规则 (nft / iptables) → exec bin/ga
   run-observer.sh 读 observer.conf → exec bin/ga-observer
+  run-tui.sh      读 observer.conf 的 OBSERVER_LISTEN/TOKEN → exec bin/ga-tui
   lib.sh          配置解析与防火墙后端选择
   teardown.sh     撤掉 RST 抑制规则 (ExecStopPost)
   web/            静态前端

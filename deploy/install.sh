@@ -47,6 +47,8 @@ ROLE="${2:-server}"
 [[ -x "$ROOT/build/ga" ]] || die "build/ga 不存在, 先跑 cmake --build build"
 [[ -x "$ROOT/build/ga-observer" ]] ||
   die "build/ga-observer 不存在, 先跑 cmake --build build"
+[[ -x "$ROOT/build/ga-tui" ]] ||
+  die "build/ga-tui 不存在, 先跑 cmake --build build"
 [[ "$ROLE" == server || "$ROLE" == client ]] || die "ROLE 必须是 server 或 client"
 if [[ "$ROLE" == client ]]; then
   [[ -n "$PROFILE" ]] ||
@@ -65,11 +67,13 @@ fi
 install -d -m755 "$DEST" "$DEST/bin"
 install -m755 "$ROOT/build/ga" "$DEST/bin/ga"
 install -m755 "$ROOT/build/ga-observer" "$DEST/bin/ga-observer"
+install -m755 "$ROOT/build/ga-tui" "$DEST/bin/ga-tui"
 install -m644 "$SELF_DIR/lib.sh" "$DEST/lib.sh"
 install -m644 "$SELF_DIR/nftables.conf" "$DEST/nftables.conf"
 install -m755 "$SELF_DIR/run.sh" "$DEST/run.sh"
 install -m755 "$SELF_DIR/teardown.sh" "$DEST/teardown.sh"
 install -m755 "$SELF_DIR/run-observer.sh" "$DEST/run-observer.sh"
+install -m755 "$SELF_DIR/run-tui.sh" "$DEST/run-tui.sh"
 install -m644 "$SELF_DIR/ga-observer.service" "$DEST/ga-observer.service"
 install -d -m755 "$DEST/web"
 if [[ -f "$ROOT/web/index.html" ]]; then
