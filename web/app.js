@@ -26,6 +26,8 @@
     upsertChartPoint,
     bootChanged,
     pointFromSnapshot,
+    applyRandomEmojiFavicon,
+    linkBudgetSegments,
   } = core;
 
   const TOKEN = new URLSearchParams(window.location.search).get("token") || "";
@@ -1019,19 +1021,16 @@
     const linkMbps = (s.link_rate_bps || 0) / 1e6;
     const udpCap = (s.udp_cap_bps || 0) / 1e6;
     const tcpBud = (s.tcp_budget_bps || 0) / 1e6;
-    const alloc = udpCap + tcpBud;
-    const budgetScale = Math.max(linkMbps, alloc, 1e-9);
-    const udpShare = Math.max(0, Math.min(100, (udpCap / budgetScale) * 100));
-    const tcpShare = Math.max(0, Math.min(100, (tcpBud / budgetScale) * 100));
-    const unusedShare = Math.max(0, 100 - udpShare - tcpShare);
-    const unusedMbps = Math.max(0, linkMbps - alloc);
+    const budgetSeg = linkBudgetSegments(linkMbps, udpCap, tcpBud);
     const budgetBar =
       '<div class="budget-bar" aria-hidden="true"><span class="budget-seg udp" style="width:' +
-      udpShare.toFixed(1) +
+      budgetSeg.udpPct.toFixed(2) +
+      '%"></span><span class="budget-seg shared" style="width:' +
+      budgetSeg.sharedPct.toFixed(2) +
       '%"></span><span class="budget-seg tcp" style="width:' +
-      tcpShare.toFixed(1) +
+      budgetSeg.tcpPct.toFixed(2) +
       '%"></span><span class="budget-seg unused" style="width:' +
-      unusedShare.toFixed(1) +
+      budgetSeg.unusedPct.toFixed(2) +
       '%"></span></div>';
     const budgetLegend =
       '<div class="budget-legend">' +
@@ -1045,10 +1044,15 @@
       " <b>" +
       escapeHtml(fmtRateMbps(tcpBud)) +
       "</b></span>" +
+      '<span class="budget-legend-item"><span class="budget-dot shared"></span>' +
+      escapeHtml(t("focus.shared")) +
+      " <b>" +
+      escapeHtml(fmtRateMbps(budgetSeg.sharedMbps)) +
+      "</b></span>" +
       '<span class="budget-legend-item"><span class="budget-dot unused"></span>' +
       escapeHtml(t("focus.unallocated")) +
       " <b>" +
-      escapeHtml(fmtRateMbps(unusedMbps)) +
+      escapeHtml(fmtRateMbps(budgetSeg.unusedMbps)) +
       "</b></span></div>";
     const recentItems = [
       ["udp_recent_bps", s.udp_recent_bps],
@@ -2229,6 +2233,7 @@
   }
 
   function init() {
+    applyRandomEmojiFavicon(document);
     loadSettings();
     bindSettings();
     bindControls();

@@ -1185,7 +1185,9 @@ JSON 快照, `ga-observer` 作为独立常驻进程采集指标/日志并提供�
 - **前端**: 原生 HTML/CSS/JS (无构建步骤/框架, 无外链 CDN), 静态文件安装到 `/opt/ga/web`, 直接读盘
   所以改前端无需重启 observer. 默认等宽字体, 字体族/字号, 亮暗/跟随系统主题, 宽度响应式布局
   都可配置并存 localStorage; 统一 UTF-8, 不再有 ASCII/Unicode 两套输出. 图表用 Canvas 绘制,
-  日志面板支持回溯/过滤/暂停/跟随. 界面文案在 `web/i18n.json` (zh-CN/en), 终端日志字段, 离线工具
+  日志面板支持回溯/过滤/暂停/跟随. 链路预算卡片把 UDP cap 与 TCP bud 之和超过 probe R 的重叠
+  部分画成双色斜纹共用段, 图例单列共用速率; 主页面与术语表页每次刷新随机选一个 emoji 作为 favicon.
+  界面文案在 `web/i18n.json` (zh-CN/en), 终端日志字段, 离线工具
   字段与 Web 面板指标统一收录在 `web/glossary.json` v2: `groups` 存分组 kind/order/双语标题与面板级
   notes, `terms` 按稳定 ID 索引, 每条带 `groups` 数组与双语 name/full/help, 可选 abbr/unit, 同一
   概念可跨组共享; 默认语言跟随浏览器 `navigator.language` 并回落英文, Settings 可切换并存

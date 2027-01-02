@@ -890,12 +890,17 @@ input[type="search"] {
 }
 
 .budget-seg {
+  flex: 0 0 auto;
   height: 100%;
   min-width: 0;
 }
 
 .budget-seg.udp {
   background: var(--series-2);
+}
+
+.budget-seg.shared {
+  background: repeating-linear-gradient(135deg, var(--series-2) 0 3px, var(--series-3) 3px 6px);
 }
 
 .budget-seg.tcp {
@@ -948,6 +953,10 @@ input[type="search"] {
 
 .budget-dot.udp {
   background: var(--series-2);
+}
+
+.budget-dot.shared {
+  background: repeating-linear-gradient(135deg, var(--series-2) 0 2px, var(--series-3) 2px 4px);
 }
 
 .budget-dot.tcp {

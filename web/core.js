@@ -183,6 +183,117 @@
     return { groups: view, matched: matched, total: total };
   }
 
+  const FAVICON_EMOJIS = [
+    "🚀",
+    "🌊",
+    "🔥",
+    "⚡",
+    "🌙",
+    "🎯",
+    "🎲",
+    "🧭",
+    "🛸",
+    "🪐",
+    "🔭",
+    "🧪",
+    "📦",
+    "💡",
+    "🧩",
+    "🎮",
+    "🎨",
+    "🎧",
+    "📊",
+    "📈",
+    "🌵",
+    "🍀",
+    "🍉",
+    "☕",
+    "🐙",
+    "🦊",
+    "🐳",
+    "🐧",
+    "🦄",
+    "🌈",
+    "🍕",
+    "🌟",
+  ];
+
+  function pickFaviconEmoji(random) {
+    const value = typeof random === "function" ? Number(random()) : Math.random();
+    if (!isFinite(value)) return FAVICON_EMOJIS[0];
+    const idx = Math.min(FAVICON_EMOJIS.length - 1, Math.max(0, Math.floor(value * FAVICON_EMOJIS.length)));
+    return FAVICON_EMOJIS[idx];
+  }
+
+  function emojiFaviconHref(emoji) {
+    const glyph = String(emoji || FAVICON_EMOJIS[0]);
+    const svg =
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text y=".9em" font-size="90">' +
+      escapeHtml(glyph) +
+      "</text></svg>";
+    return "data:image/svg+xml," + encodeURIComponent(svg);
+  }
+
+  function applyRandomEmojiFavicon(doc, random) {
+    const target = doc || (typeof document !== "undefined" ? document : null);
+    if (!target || !target.head || typeof target.createElement !== "function") return "";
+    const emoji = pickFaviconEmoji(random);
+    const href = emojiFaviconHref(emoji);
+    if (typeof target.querySelectorAll === "function") {
+      const existing = target.querySelectorAll('link[rel~="icon"]');
+      for (let i = 0; i < existing.length; i += 1) {
+        const node = existing[i];
+        if (node && node.parentNode && typeof node.parentNode.removeChild === "function") {
+          node.parentNode.removeChild(node);
+        }
+      }
+    }
+    const link = target.createElement("link");
+    link.setAttribute("rel", "icon");
+    link.setAttribute("type", "image/svg+xml");
+    link.setAttribute("href", href);
+    target.head.appendChild(link);
+    return emoji;
+  }
+
+  function linkBudgetSegments(linkMbps, udpCapMbps, tcpBudgetMbps) {
+    const clean = (v) => (typeof v === "number" && isFinite(v) && v > 0 ? v : 0);
+    const link = clean(linkMbps);
+    const udp = clean(udpCapMbps);
+    const tcp = clean(tcpBudgetMbps);
+    const capacity = link > 0 ? link : udp + tcp;
+    if (capacity <= 0) {
+      return {
+        capacity: 0,
+        udpOnlyMbps: 0,
+        sharedMbps: 0,
+        tcpOnlyMbps: 0,
+        unusedMbps: 0,
+        udpPct: 0,
+        sharedPct: 0,
+        tcpPct: 0,
+        unusedPct: 100,
+      };
+    }
+    const udpClamped = Math.min(udp, capacity);
+    const tcpClamped = Math.min(tcp, capacity);
+    const shared = Math.max(0, udpClamped + tcpClamped - capacity);
+    const udpOnly = udpClamped - shared;
+    const tcpOnly = tcpClamped - shared;
+    const unused = Math.max(0, capacity - udpClamped - tcpClamped + shared);
+    return {
+      capacity: capacity,
+      udpOnlyMbps: udpOnly,
+      sharedMbps: shared,
+      tcpOnlyMbps: tcpOnly,
+      unusedMbps: unused,
+      udpPct: (udpOnly / capacity) * 100,
+      sharedPct: (shared / capacity) * 100,
+      tcpPct: (tcpOnly / capacity) * 100,
+      unusedPct: (unused / capacity) * 100,
+    };
+  }
+
   function fmtRateMbps(mbps) {
     if (mbps === null || mbps === undefined || !isFinite(mbps) || mbps < 0) {
       return "-";
@@ -415,6 +526,10 @@
     glossaryGroupTitle,
     glossaryGroupNotes,
     buildGlossaryView,
+    pickFaviconEmoji,
+    emojiFaviconHref,
+    applyRandomEmojiFavicon,
+    linkBudgetSegments,
     fmtRateMbps,
     fmtBps,
     fmtPct,

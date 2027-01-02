@@ -4,6 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>GA Glossary</title>
+    <link rel="icon" href="data:," />
     <link rel="stylesheet" href="style.css" />
   </head>
   <body class="glossary-page-body">
@@ -16,6 +17,7 @@
         "use strict";
         const core = window.GAObserverCore;
         const data = window.GA_GLOSSARY_DATA;
+        if (core) core.applyRandomEmojiFavicon(document);
         if (!core || !data || !data.glossary || !data.i18n) {
           document.getElementById("glossary-root").innerHTML =
             '<div class="empty-state">Failed to load glossary data (glossary-data.js). Run: cd web && npm run glossary:generate</div>';

@@ -221,6 +221,97 @@ test("formatting helpers cover units, invalid values and durations", () => {
   assert.equal(core.fmtUptime(Infinity), "-");
 });
 
+test("emoji favicon helpers pick a glyph and build an SVG data URI", () => {
+  const first = core.pickFaviconEmoji(() => 0);
+  const last = core.pickFaviconEmoji(() => 1);
+  assert.equal(typeof first, "string");
+  assert.ok(first.length > 0);
+  assert.ok(last.length > 0);
+  assert.notEqual(first, last);
+  assert.equal(
+    core.pickFaviconEmoji(() => -1),
+    first
+  );
+  assert.equal(
+    core.pickFaviconEmoji(() => NaN),
+    first
+  );
+  const href = core.emojiFaviconHref("🚀");
+  assert.ok(href.startsWith("data:image/svg+xml,"));
+  const svg = decodeURIComponent(href.slice("data:image/svg+xml,".length));
+  assert.ok(svg.includes("<svg"));
+  assert.ok(svg.includes("🚀"));
+
+  const appended = [];
+  const removed = [];
+  const fakeDoc = {
+    head: {
+      appendChild: (node) => appended.push(node),
+    },
+    querySelectorAll: () => [{ parentNode: { removeChild: (node) => removed.push(node) } }],
+    createElement: () => ({
+      attrs: {},
+      setAttribute(key, value) {
+        this.attrs[key] = value;
+      },
+    }),
+  };
+  const picked = core.applyRandomEmojiFavicon(fakeDoc, () => 0);
+  assert.equal(picked, first);
+  assert.equal(removed.length, 1);
+  assert.equal(appended.length, 1);
+  assert.equal(appended[0].attrs.rel, "icon");
+  assert.equal(appended[0].attrs.type, "image/svg+xml");
+  assert.ok(appended[0].attrs.href.startsWith("data:image/svg+xml,"));
+  assert.equal(core.applyRandomEmojiFavicon(null), "");
+});
+
+test("linkBudgetSegments splits exclusive, shared overlap and unused capacity", () => {
+  const overlap = core.linkBudgetSegments(500, 350, 450);
+  assert.equal(overlap.capacity, 500);
+  assert.equal(overlap.udpOnlyMbps, 50);
+  assert.equal(overlap.sharedMbps, 300);
+  assert.equal(overlap.tcpOnlyMbps, 150);
+  assert.equal(overlap.unusedMbps, 0);
+  assert.equal(overlap.udpPct, 10);
+  assert.equal(overlap.sharedPct, 60);
+  assert.equal(overlap.tcpPct, 30);
+  assert.equal(overlap.unusedPct, 0);
+
+  const split = core.linkBudgetSegments(500, 225, 225);
+  assert.equal(split.sharedMbps, 0);
+  assert.equal(split.udpOnlyMbps, 225);
+  assert.equal(split.tcpOnlyMbps, 225);
+  assert.equal(split.unusedMbps, 50);
+  assert.equal(split.udpPct, 45);
+  assert.equal(split.sharedPct, 0);
+  assert.equal(split.tcpPct, 45);
+  assert.equal(split.unusedPct, 10);
+
+  const slack = core.linkBudgetSegments(100, 20, 30);
+  assert.equal(slack.sharedMbps, 0);
+  assert.equal(slack.unusedMbps, 50);
+  assert.equal(slack.unusedPct, 50);
+
+  const clamped = core.linkBudgetSegments(100, 200, 50);
+  assert.equal(clamped.udpOnlyMbps, 50);
+  assert.equal(clamped.sharedMbps, 50);
+  assert.equal(clamped.tcpOnlyMbps, 0);
+  assert.equal(clamped.unusedMbps, 0);
+
+  const noLink = core.linkBudgetSegments(0, 20, 30);
+  assert.equal(noLink.capacity, 50);
+  assert.equal(noLink.sharedMbps, 0);
+  assert.equal(noLink.udpPct, 40);
+  assert.equal(noLink.tcpPct, 60);
+  assert.equal(noLink.unusedPct, 0);
+
+  const empty = core.linkBudgetSegments(0, -1, NaN);
+  assert.equal(empty.capacity, 0);
+  assert.equal(empty.unusedPct, 100);
+  assert.equal(empty.sharedPct, 0);
+});
+
 test("chart helpers format time/value and pick nearest point", () => {
   const local = new Date(2026, 0, 2, 3, 4, 5).getTime();
   assert.equal(core.formatChartTime(local), "2026-01-02 03:04:05");
