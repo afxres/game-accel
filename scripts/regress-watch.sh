@@ -139,6 +139,7 @@ sleep 1.0
 python3 - "$OBS_CLI_PORT" "$OBS_SRV_PORT" "$PWD/web" >"$TMP/check.log" 2>&1 <<'PY'
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -191,12 +192,78 @@ if os.path.isfile(os.path.join(web_root, "index.html")):
     with urllib.request.urlopen("http://127.0.0.1:%d/" % cli_port, timeout=4) as r:
         html = r.read().decode("utf-8")
     assert "GA Observer" in html and "/app.js" in html and "/style.css" in html
+    assert "/core.js" in html and html.index("/core.js") < html.index("/app.js")
+    assert "setting-language" in html and "glossary-panel" in html and "term-tooltip" in html
+    assert "chart-overlay" in html and "chart-modal-canvas" in html and "chart-tooltip" in html
+    with urllib.request.urlopen("http://127.0.0.1:%d/core.js" % cli_port, timeout=4) as r:
+        core_js = r.read().decode("utf-8")
+    assert "GAObserverCore" in core_js and "fmtRateMbps" in core_js
+    assert "formatChartTime" in core_js and "nearestPointIndex" in core_js
     with urllib.request.urlopen("http://127.0.0.1:%d/app.js" % cli_port, timeout=4) as r:
         js = r.read().decode("utf-8")
     assert "EventSource" in js and "prefers-color-scheme" in js
+    assert "GAObserverCore" in js and "i18n.json" in js and "glossary.json" in js
+    assert "openChartModal" in js and "updateChartTooltip" in js
     with urllib.request.urlopen("http://127.0.0.1:%d/style.css" % cli_port, timeout=4) as r:
         css = r.read().decode("utf-8")
     assert "font-mono" in css and "data-theme" in css
+
+    # i18n and glossary JSON are served by the observer with JSON MIME.
+    def get_web_json(path):
+        with urllib.request.urlopen("http://127.0.0.1:%d%s" % (cli_port, path), timeout=4) as r:
+            assert "application/json" in r.headers.get("Content-Type", ""), r.headers
+            return json.loads(r.read().decode("utf-8"))
+
+    i18n = get_web_json("/i18n.json")
+    glossary = get_web_json("/glossary.json")
+    locales = ("zh-CN", "en")
+    assert i18n.get("version") == 1 and i18n.get("default") == "en", i18n
+    assert set(locales) <= set(i18n.get("locales", [])), i18n.get("locales")
+    messages = i18n.get("messages", {})
+    for loc in locales:
+        assert isinstance(messages.get(loc), dict) and messages[loc], loc
+    keys_en = set(messages["en"])
+    assert set(messages["zh-CN"]) == keys_en, (
+        sorted(keys_en ^ set(messages["zh-CN"]))
+    )
+    placeholders = re.compile(r"\{(\w+)\}")
+    for loc in locales:
+        for key, val in messages[loc].items():
+            assert isinstance(val, str) and val.strip(), (loc, key)
+    for key in keys_en:
+        assert set(placeholders.findall(messages["en"][key])) == set(
+            placeholders.findall(messages["zh-CN"][key])
+        ), key
+    for key in re.findall(r'data-i18n(?:-placeholder)?="([^"]+)"', html):
+        assert key in keys_en, "HTML i18n key missing: %s" % key
+
+    assert glossary.get("version") == 1 and glossary.get("terms"), glossary.get("version")
+    terms = glossary["terms"]
+    valid_groups = {"ui", "carrier", "link", "tcp", "relay", "fec", "other"}
+    for key, term in terms.items():
+        assert term.get("group") in valid_groups, key
+        for field in ("name", "full", "help"):
+            obj = term.get(field)
+            assert isinstance(obj, dict), (key, field)
+            for loc in locales:
+                assert isinstance(obj.get(loc), str) and obj[loc].strip(), (key, field, loc)
+        for field in ("abbr", "unit"):
+            if field in term:
+                assert isinstance(term[field], str) and term[field].strip(), (key, field)
+    detail_keys = []
+    for block in re.findall(r"keys:\s*\[(.*?)\]", js, re.S):
+        detail_keys += re.findall(r'"([a-z0-9_]+)"', block)
+    assert detail_keys, "no DETAIL key lists found in app.js"
+    missing_terms = [key for key in detail_keys if key not in terms]
+    assert not missing_terms, "DETAIL keys missing from glossary: %r" % missing_terms[:10]
+    for key in (
+        "hbloss_pct", "rtt_ms", "link_rate_bps", "tcp_budget_bps", "udp_cap_bps",
+        "ploss_pct", "closs_pct", "rtt_base_ms", "rtt_thr_ms", "tx_mbps", "rx_mbps",
+        "cpu_pct", "rss_bytes", "flows",
+    ):
+        assert key in terms, "glossary missing key: %s" % key
+    for key in re.findall(r'\bt\("([A-Za-z0-9_.]+)"(?:,|\))', js):
+        assert key in keys_en, "app.js i18n key missing: %s" % key
 
 # Auto-discovery: two client profiles plus their remote server entries.
 def all_instances():

@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title data-i18n="app.title">GA Observer</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <div id="app">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark">GA</span>
+          <span class="brand-name">Observer</span>
+          <span id="build-info" class="muted small"></span>
+        </div>
+        <div class="top-actions">
+          <button id="glossary-toggle" class="btn" type="button" data-i18n="top.glossary">Glossary</button>
+          <button id="theme-toggle" class="btn" type="button">Theme: Auto</button>
+          <button id="settings-toggle" class="btn" type="button" data-i18n="top.settings">Settings</button>
+        </div>
+      </header>
+
+      <div id="banner" class="banner hidden"></div>
+
+      <div class="layout">
+        <aside class="sidebar">
+          <div class="sidebar-head">
+            <h1 data-i18n="nav.instances">Instances</h1>
+            <span id="instance-count" class="muted small"></span>
+          </div>
+          <ul id="instance-list" class="instance-list"></ul>
+          <div id="instance-meta" class="instance-meta muted small"></div>
+        </aside>
+
+        <main class="main">
+          <section id="settings-panel" class="panel settings hidden">
+            <div class="panel-head">
+              <h2 data-i18n="settings.title">Display settings</h2>
+              <span class="muted small" data-i18n="settings.saved">Saved in this browser</span>
+            </div>
+            <div class="settings-grid">
+              <label>
+                <span data-i18n="settings.theme">Theme</span>
+                <select id="setting-theme">
+                  <option value="auto" data-i18n="theme.auto">Auto</option>
+                  <option value="light" data-i18n="theme.light">Light</option>
+                  <option value="dark" data-i18n="theme.dark">Dark</option>
+                </select>
+              </label>
+              <label>
+                <span data-i18n="settings.language">Language</span>
+                <select id="setting-language">
+                  <option value="auto" data-i18n="settings.language.auto">Auto (browser)</option>
+                  <option value="zh-CN" data-i18n="settings.language.zh-CN">中文</option>
+                  <option value="en" data-i18n="settings.language.en">English</option>
+                </select>
+              </label>
+              <label>
+                <span data-i18n="settings.time_format">Log time format</span>
+                <select id="setting-time-format">
+                  <option value="auto" data-i18n="settings.time_format.auto">Auto (locale)</option>
+                  <option value="24h" data-i18n="settings.time_format.24h">24-hour</option>
+                  <option value="12h" data-i18n="settings.time_format.12h">12-hour</option>
+                </select>
+              </label>
+              <label>
+                <span data-i18n="settings.font">Font family</span>
+                <select id="setting-font">
+                  <option value="mono" data-i18n="settings.font.mono">Monospace (default)</option>
+                  <option value="system" data-i18n="settings.font.system">System UI</option>
+                  <option value="serif" data-i18n="settings.font.serif">Serif</option>
+                  <option value="custom" data-i18n="settings.font.custom">Custom</option>
+                </select>
+              </label>
+              <label id="custom-font-wrap" class="hidden">
+                <span data-i18n="settings.custom_font">Custom font-family</span>
+                <input
+                  id="setting-font-custom"
+                  type="text"
+                  data-i18n-placeholder="settings.custom_font_placeholder"
+                  placeholder="e.g. Iosevka, monospace"
+                />
+              </label>
+              <label>
+                <span
+                  ><span data-i18n="settings.font_size">Font size</span>
+                  <strong id="font-size-value">14px</strong></span
+                >
+                <input id="setting-font-size" type="range" min="11" max="20" step="1" value="14" />
+              </label>
+              <label>
+                <span data-i18n="settings.chart_window">Chart window</span>
+                <select id="setting-window">
+                  <option value="60">60 s</option>
+                  <option value="300" selected>300 s</option>
+                  <option value="600">600 s</option>
+                </select>
+              </label>
+            </div>
+          </section>
+
+          <section id="summary"></section>
+
+          <section class="focus-grid" id="focus"></section>
+
+          <section class="worker-bar">
+            <div class="panel-head compact">
+              <h2 data-i18n="charts.title">Charts</h2>
+              <div class="controls">
+                <label class="inline">
+                  <span data-i18n="charts.window">Window</span>
+                  <select id="chart-window">
+                    <option value="10">10 s</option>
+                    <option value="30">30 s</option>
+                    <option value="60">60 s</option>
+                    <option value="120">120 s</option>
+                    <option value="300" selected>300 s</option>
+                    <option value="600">600 s</option>
+                  </select>
+                </label>
+                <label class="inline">
+                  <input id="follow-toggle" type="checkbox" checked />
+                  <span data-i18n="charts.follow">Follow</span>
+                </label>
+              </div>
+            </div>
+            <div id="worker-tabs" class="worker-tabs"></div>
+          </section>
+
+          <section class="charts" id="charts"></section>
+
+          <section class="panel detail-panel">
+            <div class="panel-head">
+              <h2 data-i18n="detail.title">Detail</h2>
+              <span id="detail-title" class="muted small"></span>
+            </div>
+            <div id="detail" class="detail-grid"></div>
+          </section>
+
+          <section class="panel logs-panel">
+            <div class="panel-head">
+              <h2 data-i18n="logs.title">Logs</h2>
+              <div class="controls">
+                <input
+                  id="log-filter"
+                  type="search"
+                  data-i18n-placeholder="logs.filter_placeholder"
+                  placeholder="filter lines"
+                />
+                <label class="inline">
+                  <input id="log-regex" type="checkbox" />
+                  <span data-i18n="logs.regex">Regex</span>
+                </label>
+                <label class="inline">
+                  <input id="log-auto-scroll" type="checkbox" checked />
+                  <span data-i18n="logs.scroll">Scroll</span>
+                </label>
+                <button id="log-pause" class="btn small-btn" type="button">Pause</button>
+                <button id="log-clear" class="btn small-btn" type="button" data-i18n="logs.clear">Clear</button>
+              </div>
+            </div>
+            <div id="log-source-note" class="muted small"></div>
+            <pre id="log-lines" class="log-lines"></pre>
+          </section>
+        </main>
+      </div>
+
+      <div id="glossary-overlay" class="glossary-overlay hidden">
+        <section
+          id="glossary-panel"
+          class="panel glossary-panel"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="glossary-heading"
+        >
+          <div class="panel-head glossary-head">
+            <h2 id="glossary-heading" data-i18n="glossary.title">Glossary</h2>
+            <span id="glossary-count" class="muted small"></span>
+            <div class="controls">
+              <input
+                id="glossary-search"
+                type="search"
+                data-i18n-placeholder="glossary.search_placeholder"
+                placeholder="Filter terms"
+              />
+              <button id="glossary-close" class="btn small-btn" type="button" data-i18n="glossary.close">Close</button>
+            </div>
+          </div>
+          <div id="glossary-list" class="glossary-list"></div>
+        </section>
+      </div>
+
+      <div id="chart-overlay" class="chart-overlay hidden">
+        <section
+          id="chart-modal"
+          class="panel chart-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="chart-modal-title"
+        >
+          <div class="panel-head chart-modal-head">
+            <h2 id="chart-modal-title"></h2>
+            <button id="chart-modal-close" class="btn small-btn" type="button" data-i18n="chart.close">Close</button>
+          </div>
+          <div id="chart-modal-legend" class="chart-legend chart-modal-legend"></div>
+          <div class="chart-canvas-wrap chart-modal-wrap">
+            <canvas id="chart-modal-canvas" data-chart=""></canvas>
+            <div id="chart-modal-empty" class="chart-empty hidden"></div>
+          </div>
+        </section>
+      </div>
+
+      <div id="term-tooltip" class="term-tooltip hidden" role="tooltip">
+        <div class="term-tooltip-title">
+          <strong id="term-tooltip-abbr"></strong><span id="term-tooltip-name"></span>
+        </div>
+        <div id="term-tooltip-full" class="term-tooltip-full"></div>
+        <div id="term-tooltip-help" class="term-tooltip-help"></div>
+      </div>
+
+      <div id="chart-tooltip" class="chart-tooltip hidden" role="tooltip">
+        <div id="chart-tooltip-time" class="chart-tooltip-time"></div>
+        <div id="chart-tooltip-rows" class="chart-tooltip-rows"></div>
+      </div>
+    </div>
+    <script src="/core.js"></script>
+    <script src="/app.js"></script>
+  </body>
+</html>

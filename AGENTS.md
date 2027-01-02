@@ -30,6 +30,7 @@
 | `bash scripts/check-secrets.sh` | 真实 IP, 真实主机名, 邮箱, 家目录, 私钥 | 换代号或文档保留段, 见"脱敏"一节; `--report-only` 只在脱敏进行中临时用 |
 | `bash scripts/check-text.sh` | 全角标点, `——`, 中英接缝与 `)` 后缺空格, `)(` 相邻, 同级列表项之间的空行与 marker 不一致 (散文, 注释, `ga --help` 输出; 代码块与行内代码豁免) | 换半角标点, 接缝处补一个空格, 列表收紧 |
 | `bash scripts/check-dns.sh` | `src/` 内出现 glibc `getaddrinfo` | 域名解析统一走 `net/dns_resolver` 的 c-ares (`ares_getaddrinfo` 不算) |
+| `bash scripts/check-web.sh` | `web/` 下 JS/HTML/CSS/JSON 的 Prettier 格式, JS 语法 (`node --check`) 与 `node:test` 单测; Node 只服务 `web/`, 缺 Node/npm 或 `web/node_modules` 退出 2 | 跑 `bash scripts/check-web.sh --fix`; 首次先装 Node >= 20 并 `cd web && npm ci` |
 
 ### 按改动面追加的回归
 
@@ -53,7 +54,7 @@
 | 可选 TCP CONNECT 流代理 (`proxy/tcp_protocol.*`, `proxy/tcp_stream.*`, `socks5.*`, 主循环流帧接入) | `sudo scripts/regress-tcp-proxy.sh build/ga` | netns fakeTCP 双向 5% 丢包 + 20ms 下: 单流 4 KiB 回显与半关闭; 双子流并发; 目标拒绝回 0x05; 表满拒绝新流且活跃流持续数据续命; 无数据超 `--tcp-idle-ms` 回收并释放容量; 全程两端存活 | 是 |
 | 静态 TCP 端口映射 (`net/tcp_listener.*`, `net/forward_spec.*`, `--tcp-forward`, `TcpStreamManager` 的本地 fd 应答路径) | `sudo scripts/regress-tcp-forward.sh build/ga` | netns fakeTCP 双向 5% 丢包 + 20ms 下, 客户端不写 `--tcp`: 本地裸 TCP 连接原样回显且无 SOCKS 应答字节; 半关闭; 双流并发; 目标拒绝只关闭连接; 满员拒绝新流且活跃流续命; 无数据超 `--tcp-idle-ms` 回收并释放容量后重建; 监听端口冲突时启动即失败并报出映射; 业务闲时断连后空载不重连, 首个本地连接触发重连并回显; `[tcp-forward]` 计数与 `[tcp]` 面板无 bad/txsfail, 两端存活 | 是 |
 | 静态 TCP 端口映射压测 (`proxy/tcp_stream.*`, `wire/rate_probe.*`, `wire/link_budget.*`, 主循环 listener accept) | `sudo scripts/stress-tcp-forward.sh build/ga` | 默认自动探测下: 0 丢包 500 顺序 + 160 并发建毁, 混合立即关闭/无数据关闭/中止关闭与目标拒绝, 打满 64 流并拒绝第 65 条后仍能建连, 面板 rate 为探测值 g 的 90% 且 bo=0; 10% 双向丢包 + 20ms 下大块与并发小包回显, 20% 双向丢包 + 20ms 下并发小包回显, 丢包轮 rate 明显低于 0.9*g; 业务闲时断连后多轮按需重连每轮回显; 每轮两端 streams 归零, `[tcp-forward] accepted` 与 open/fail/full 对账, timeout/bad/txsfail 为 0, fd/RSS 不增长, 两端存活 | 是 |
-| 本地监控 / Web 面板 (`monitor/*`, `tools/watch.*`, `observer/*`, `web/`, `--watch-socket`) | `ctest --test-dir build -R unit`, `bash scripts/regress-watch.sh build/ga` | 单测覆盖 JSON 快照编解码与严格 proto/build 校验, hub/NDJSON 推送, `--once`/`--recent-average` 文本快照与错误路径, observer HTTP/URL/history 解析, journald JSON 与文件日志 tail, 假 SOCKS5/HTTP 服务下的远端拉取状态机; 回归跑 UDP 回环隧道两端并挂 watch socket: `--once` 输出字段, 缺 socket 非 0, 交互 TUI 已移除; `ga-observer` 自动发现两个 client 实例, `/api/instances` / `snapshot` / `history` (含缓存) / `logs`, 本地与远端 SSE, 以及服务端 observer 仅回环监听时客户端经 ga TCP 流 (SOCKS5 CONNECT) 拉取远端指标和历史/日志; 日志源用 `--log-file`, 不依赖 systemd; 静态前端断言在 `web/` 存在时执行 | 否 |
+| 本地监控 / Web 面板 (`monitor/*`, `tools/watch.*`, `observer/*`, `web/`, `--watch-socket`) | `ctest --test-dir build -R unit`, `bash scripts/regress-watch.sh build/ga` | 单测覆盖 JSON 快照编解码与严格 proto/build 校验, hub/NDJSON 推送, `--once`/`--recent-average` 文本快照与错误路径, observer HTTP/URL/history 解析, journald JSON 与文件日志 tail, 假 SOCKS5/HTTP 服务下的远端拉取状态机; 回归跑 UDP 回环隧道两端并挂 watch socket: `--once` 输出字段, 缺 socket 非 0, 交互 TUI 已移除; `ga-observer` 自动发现两个 client 实例, `/api/instances` / `snapshot` / `history` (含缓存) / `logs`, 本地与远端 SSE, 以及服务端 observer 仅回环监听时客户端经 ga TCP 流 (SOCKS5 CONNECT) 拉取远端指标和历史/日志; 日志源用 `--log-file`, 不依赖 systemd; 静态前端断言在 `web/` 存在时执行 (`core.js` / `i18n.json` / `glossary.json` 与 DETAIL 字段覆盖) | 否 |
 | 周期日志收敛 (`--log-ms`, `--stats-ms`, 日志窗口平均值) | `bash scripts/regress-log-period.sh build/ga` | `--log-ms 1000` 下周期 CABLE 面板按日志周期落行且 `rtt` 只输出窗口平均值 (无斜杠两段), `up/down` 仍自动单位; 默认 `log-ms` 10s + `stats-ms 200` 前 2.5 秒无周期日志但 watch 快照仍可用 | 否 |
 | TCP 流代理频繁建毁与高丢包压测 (`proxy/tcp_protocol.*`, `proxy/tcp_stream.*`, `wire/rate_probe.*`, `wire/link_budget.*`) | `sudo scripts/stress-tcp-proxy.sh build/ga` | 默认自动探测 (0 档) 下: 0 丢包 500 顺序 + 160 并发建毁, 混合无数据/中止关闭与目标拒绝, 打满 64 流并拒绝第 65 条后仍能建连, 面板 rate 为探测值 g 的 90% 且 bo=0; 10% 双向丢包 + 20ms: 大块与并发小包回显, 半关闭, 立即关闭与目标拒绝; 20% 双向丢包 + 20ms: 并发小包回显, 半关闭, 立即关闭与目标拒绝; 丢包轮按 0.75/0.50 温和折减 (rate 明显低于 0.9*g); 每轮两端 streams 归零, open/fail/full 与压测对账, timeout/bad/txsfail 为 0, fd/RSS 不增长, 两端存活 | 是 |
 | 业务闲时断连, 客户端按需重连 (`--business-idle-ms`) | `sudo scripts/regress-reconnect.sh build/ga` | 两端空载到点各自结束会话; 客户端进程不退出, 本地映射端口不动, 空载期间不主动重连; 第一个本地包触发新会话并原样走完来回, 且首包 ≤150ms, 握手 <80ms (防首个 SYN 被被动端读走, 延迟 ACK 拖后 PING) | 是 |
@@ -101,7 +102,9 @@ socks-udp 同时比对面板与 netem 设定, 两边都在骗人的时候才会�
   网络/异步库. 这条**只约束 `ga` 的依赖面**: 测试目标可以用 vendored 的单头 doctest
   (`tests/third_party/`, MIT), 它只被 `ga_tests` 链接, `ga` 一行都不沾. 纯函数的轻量断言
   仍优先写 `tools/selftest.cpp` 的 `check(名称, 条件)`; 需要构造对象, 喂畸形字节的,
-  写进 `tests/`, 别把 selftest 撑成第二个测试框架.
+  写进 `tests/`, 别把 selftest 撑成第二个测试框架. `web/` 的开发期工具链可以用 Node >= 20
+  (Prettier 格式与 `node:test` 单测), 但只作用于 `web/` 下的文件; 运行 `ga` / `ga-observer`
+  与部署包都不需要 Node.
 - **`src/` 内禁止调用 `getaddrinfo`.** 所有域名解析统一走 `net/dns_resolver` 的 c-ares
   (只读 `--dns-servers`, 不读系统 resolv.conf/hosts); `scripts/check-dns.sh` 会机械拦截.
   `tests/` 不受此限.

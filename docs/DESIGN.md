@@ -151,7 +151,7 @@ src/observer/observer.*      ga-observer 主循环: 实例发现、曲线缓存�
 src/observer/observer_util.* 观察者共用纯函数: HTTP 解析, URL/host 解析, 曲线点与历史窗
 src/observer/logs.*          日志源: journalctl 子进程 / 本地文件 tail + 环形缓冲
 src/observer/remote.*        经本机 SOCKS5 入口访问服务端 observer 的非阻塞 HTTP 状态机
-web/index.html, app.js, style.css  只读 Web 前端 (原生 HTML/CSS/JS, 无 npm)
+web/*                        只读 Web 前端 (原生 HTML/CSS/JS)
 src/proxy/socks5.*           SOCKS5 控制状态机 (UDP ASSOCIATE + CONNECT 移交) + 隧道载荷信封
 src/proxy/tcp_protocol.*     TCP 流代理帧编解码与收发窗口/乱序/FIN 纯状态机
 src/proxy/tcp_stream.*       TCP 流表: SOCKS CONNECT / 静态 TCP 映射 / 出口目标桥接, 流上限/空闲回收/令牌桶
@@ -1181,10 +1181,17 @@ JSON 快照, `ga-observer` 作为独立常驻进程采集指标/日志并提供�
   (默认 600s, 可配置), 对外提供静态前端 + `/api/instances` / `snapshot` / `history` / `logs` /
   SSE `stream`; 只读 GET, 无命令面. 客户端默认监听 `0.0.0.0:8080`, 服务端内部模式默认
   `127.0.0.1:4043`; 可选 `--token` 校验只读 API.
-- **前端**: 原生 HTML/CSS/JS (无 npm/框架, 无外链 CDN), 静态文件安装到 `/opt/ga/web`, 直接读盘
+- **前端**: 原生 HTML/CSS/JS (无构建步骤/框架, 无外链 CDN), 静态文件安装到 `/opt/ga/web`, 直接读盘
   所以改前端无需重启 observer. 默认等宽字体, 字体族/字号, 亮暗/跟随系统主题, 宽度响应式布局
   都可配置并存 localStorage; 统一 UTF-8, 不再有 ASCII/Unicode 两套输出. 图表用 Canvas 绘制,
-  日志面板支持回溯/过滤/暂停/跟随.
+  日志面板支持回溯/过滤/暂停/跟随. 界面文案在 `web/i18n.json` (zh-CN/en), 术语表在
+  `web/glossary.json` (按协议字段 key 索引 name/full/help/abbr/unit); 默认语言跟随浏览器
+  `navigator.language` 并回落英文, Settings 可切换并存 localStorage; 日志搜索支持子串与正则开关
+  (无效正则提示错误), 日志时间格式可选跟随浏览器/24 小时制/12 小时制. 指标卡片与图例用缩写,
+  DETAIL 以本地化名称为主副显 raw key; 术语帮助在悬浮/聚焦/点击时以 tooltip 弹出, 顶栏
+  Glossary 打开可搜索, 可按组展开的术语面板. 趋势图点击或右上角按钮打开大图, 悬浮在常规/大图
+  画布上显示十字线, 时间与各序列详细值. 纯函数抽在 `web/core.js` 供浏览器与 Node 共用;
+  开发期在 `web/` 内用 Node >= 20 + Prettier 格式与 `node:test` 单测, 只作用于 `web/` 且不部署.
 - **服务端日志过隧道**: 服务端 observer 只监听回环, 采集本机 `ga-server` 的 monitor.sock 与
   `ga-server` journald 日志. 客户端 observer 对每个启用了 TCP (`--tcp`, 含 tcp-forward) 且配置了
   SOCKS5 的 client profile, 仅在浏览器订阅远端实例时才经该 profile 的 ga 隧道发 SOCKS5 CONNECT

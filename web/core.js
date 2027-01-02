@@ -1,0 +1,310 @@
+/* Pure GA Observer web helpers shared by the browser UI and Node unit tests. */
+(function (root, factory) {
+  "use strict";
+  const api = factory();
+  if (typeof module === "object" && module.exports) {
+    module.exports = api;
+  }
+  if (root) {
+    root.GAObserverCore = api;
+  }
+})(typeof globalThis !== "undefined" ? globalThis : this, function () {
+  "use strict";
+
+  function interpolate(template, vars) {
+    if (typeof template !== "string") return "";
+    if (!vars) return template;
+    return template.replace(/\{(\w+)\}/g, (match, name) => (name in vars ? String(vars[name]) : match));
+  }
+
+  function pickMessage(messages, order, key) {
+    const tables = messages || {};
+    for (const loc of order || []) {
+      const table = tables[loc];
+      if (table && typeof table[key] === "string") {
+        return table[key];
+      }
+    }
+    return null;
+  }
+
+  function resolveLocale(pref, navLang, locales, defaultLocale, hasMessages) {
+    if (!hasMessages) return "en";
+    const list = Array.isArray(locales) && locales.length ? locales : ["zh-CN", "en"];
+    if (pref !== "auto" && list.indexOf(pref) >= 0) return pref;
+    const nav = String(navLang || "").toLowerCase();
+    const base = nav.split("-")[0];
+    if (base) {
+      for (const loc of list) {
+        const lower = String(loc).toLowerCase();
+        if (lower === nav || lower.split("-")[0] === base) return loc;
+      }
+    }
+    if (list.indexOf(defaultLocale) >= 0) return defaultLocale;
+    return list.indexOf("en") >= 0 ? "en" : list[0];
+  }
+
+  function locText(obj, order) {
+    if (!obj) return "";
+    if (typeof obj === "string") return obj;
+    for (const loc of order || []) {
+      if (loc && typeof obj[loc] === "string" && obj[loc]) return obj[loc];
+    }
+    for (const loc of Object.keys(obj)) {
+      if (typeof obj[loc] === "string" && obj[loc]) return obj[loc];
+    }
+    return "";
+  }
+
+  function termName(key, entry, order) {
+    if (!entry) return key;
+    return locText(entry.name, order) || entry.abbr || key;
+  }
+
+  function termAbbr(key, entry, order) {
+    if (entry && entry.abbr) return entry.abbr;
+    return termName(key, entry, order);
+  }
+
+  function termFull(key, entry, order) {
+    if (!entry) return key;
+    return locText(entry.full, order) || termName(key, entry, order);
+  }
+
+  function termHelp(key, entry, order) {
+    return entry ? locText(entry.help, order) : "";
+  }
+
+  function glossarySearchText(key, entry) {
+    const term = entry || {};
+    const parts = [key, term.abbr || "", term.unit || "", term.group || ""];
+    for (const field of ["name", "full", "help"]) {
+      const obj = term[field];
+      if (obj && typeof obj === "object") {
+        for (const loc of Object.keys(obj)) {
+          parts.push(String(obj[loc] || ""));
+        }
+      } else if (typeof obj === "string") {
+        parts.push(obj);
+      }
+    }
+    return parts.join(" ").trim().toLowerCase();
+  }
+
+  function fmtRateMbps(mbps) {
+    if (mbps === null || mbps === undefined || !isFinite(mbps) || mbps < 0) {
+      return "-";
+    }
+    if (mbps < 1) {
+      return (mbps * 1000).toFixed(2) + " Kbps";
+    }
+    return mbps.toFixed(2) + " Mbps";
+  }
+
+  function fmtBps(bps) {
+    if (!isFinite(bps) || bps < 0) {
+      return "-";
+    }
+    return fmtRateMbps(bps / 1e6);
+  }
+
+  function fmtPct(v) {
+    if (v === null || v === undefined || !isFinite(v) || v < 0) {
+      return "-";
+    }
+    return v.toFixed(2) + "%";
+  }
+
+  function fmtMs(v) {
+    if (v === null || v === undefined || !isFinite(v) || v < 0) {
+      return "-";
+    }
+    return v.toFixed(1) + " ms";
+  }
+
+  function fmtMs2(v) {
+    if (v === null || v === undefined || !isFinite(v) || v < 0) {
+      return "-";
+    }
+    return v.toFixed(2) + " ms";
+  }
+
+  function fmtBytes(n) {
+    if (!isFinite(n) || n < 0) {
+      return "-";
+    }
+    const units = ["B", "KB", "MB", "GB", "TB", "PB"];
+    let v = n;
+    let i = 0;
+    while (v >= 1024 && i < units.length - 1) {
+      v /= 1024;
+      i += 1;
+    }
+    return i === 0 ? Math.round(v) + " B" : v.toFixed(1) + " " + units[i];
+  }
+
+  function fmtCpu(v) {
+    if (v === null || v === undefined || !isFinite(v) || v < 0) {
+      return "-";
+    }
+    return v.toFixed(1) + "%";
+  }
+
+  function fmtUptime(ms) {
+    if (!isFinite(ms) || ms < 0) {
+      return "-";
+    }
+    const sec = Math.floor(ms / 1000);
+    const d = Math.floor(sec / 86400);
+    const h = Math.floor((sec % 86400) / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    if (d > 0) return d + "d " + h + "h " + m + "m";
+    if (h > 0) return h + "h " + m + "m";
+    if (m > 0) return m + "m " + s + "s";
+    return s + "s";
+  }
+
+  function formatChartTime(ms) {
+    if (!isFinite(ms)) return "-";
+    const d = new Date(ms);
+    const pad = (n) => String(n).padStart(2, "0");
+    return (
+      d.getFullYear() +
+      "-" +
+      pad(d.getMonth() + 1) +
+      "-" +
+      pad(d.getDate()) +
+      " " +
+      pad(d.getHours()) +
+      ":" +
+      pad(d.getMinutes()) +
+      ":" +
+      pad(d.getSeconds())
+    );
+  }
+
+  function formatChartValue(unit, v) {
+    if (v === null || v === undefined || !isFinite(v) || v < 0) return "-";
+    const n = Number(v);
+    const text = n > 0 && n < 0.1 ? n.toFixed(3) : n.toFixed(2);
+    if (unit === "%") return text + "%";
+    if (unit) return text + " " + unit;
+    return text;
+  }
+
+  function nearestPointIndex(points, time) {
+    if (!Array.isArray(points) || !points.length) return -1;
+    let best = -1;
+    let bestDist = Infinity;
+    for (let i = 0; i < points.length; i += 1) {
+      const dist = Math.abs(points[i][0] - time);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = i;
+      }
+    }
+    return best;
+  }
+
+  function formatLogTime(ms, format) {
+    if (!ms) return "";
+    const d = new Date(ms);
+    if (format !== "24h" && format !== "12h") {
+      return d.toLocaleTimeString();
+    }
+    const pad = (n) => String(n).padStart(2, "0");
+    const h24 = d.getHours();
+    const h = format === "12h" ? h24 % 12 || 12 : h24;
+    const suffix = format === "12h" ? (h24 < 12 ? " AM" : " PM") : "";
+    return pad(h) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds()) + suffix;
+  }
+
+  function compileLogFilter(query, useRegex) {
+    const text = String(query || "").trim();
+    if (!text) return { test: null, error: "" };
+    if (!useRegex) {
+      const needle = text.toLowerCase();
+      return {
+        test: (line) =>
+          String(line || "")
+            .toLowerCase()
+            .indexOf(needle) >= 0,
+        error: "",
+      };
+    }
+    try {
+      const re = new RegExp(text, "i");
+      return {
+        test: (line) => re.test(String(line || "")),
+        error: "",
+      };
+    } catch (err) {
+      return { test: null, error: String((err && err.message) || err) };
+    }
+  }
+
+  function formatDetailValue(key, value) {
+    if (value === null || value === undefined) return "-";
+    if (typeof value === "number") {
+      if (/_(mbps)$/.test(key)) return value.toFixed(2) + " Mbps";
+      if (/_(bps)$/.test(key)) return fmtBps(value);
+      if (/_(pct)$/.test(key)) return fmtPct(value);
+      if (key === "rtt_ms" || key === "rtt_base_ms" || key === "rtt_thr_ms") return fmtMs2(value);
+      if (key.indexOf("rtt_") === 0 && key.indexOf("mdev") >= 0) return fmtMs2(value);
+      if (key === "rtt_jitter_ms" || key === "rtt_long_sigma_ms") return fmtMs2(value);
+      if (key === "paused_ms" || key === "cong_ms" || key === "fec_hold_ms" || key === "fec_gap_ms") {
+        return value.toFixed(2) + " ms";
+      }
+      if (/bytes$/.test(key) && key !== "rss_log_avg_bytes") return fmtBytes(value);
+      if (Number.isInteger(value)) return String(value);
+      return value.toFixed(3);
+    }
+    return String(value);
+  }
+
+  function pointFromSnapshot(header, slot, fallbackMs) {
+    const isClient = header.role === "client";
+    return [
+      header.sampled_wall_ms > 0 ? header.sampled_wall_ms : fallbackMs,
+      (slot.link_rate_bps || 0) / 1e6,
+      (slot.tcp_budget_bps || 0) / 1e6,
+      (slot.udp_cap_bps || 0) / 1e6,
+      isClient ? slot.tx_mbps || 0 : slot.rx_mbps || 0,
+      isClient ? slot.rx_mbps || 0 : slot.tx_mbps || 0,
+      slot.rtt_ms === undefined ? -1 : slot.rtt_ms,
+      slot.rtt_base_ms === undefined ? -1 : slot.rtt_base_ms,
+      slot.rtt_thr_ms === undefined ? -1 : slot.rtt_thr_ms,
+      slot.ploss_pct === undefined ? -1 : slot.ploss_pct,
+      slot.closs_pct === undefined ? -1 : slot.closs_pct,
+      slot.hbloss_pct === undefined ? -1 : slot.hbloss_pct,
+    ];
+  }
+
+  return {
+    interpolate,
+    pickMessage,
+    resolveLocale,
+    locText,
+    termName,
+    termAbbr,
+    termFull,
+    termHelp,
+    glossarySearchText,
+    fmtRateMbps,
+    fmtBps,
+    fmtPct,
+    fmtMs,
+    fmtMs2,
+    fmtBytes,
+    fmtCpu,
+    fmtUptime,
+    formatChartTime,
+    formatChartValue,
+    nearestPointIndex,
+    formatLogTime,
+    compileLogFilter,
+    formatDetailValue,
+    pointFromSnapshot,
+  };
+});

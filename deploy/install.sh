@@ -73,7 +73,9 @@ install -m755 "$SELF_DIR/run-observer.sh" "$DEST/run-observer.sh"
 install -m644 "$SELF_DIR/ga-observer.service" "$DEST/ga-observer.service"
 install -d -m755 "$DEST/web"
 if [[ -f "$ROOT/web/index.html" ]]; then
-  install -m644 "$ROOT/web/index.html" "$ROOT/web/app.js" "$ROOT/web/style.css" "$DEST/web/"
+  install -m644 "$ROOT/web/index.html" "$ROOT/web/app.js" "$ROOT/web/core.js" \
+    "$ROOT/web/style.css" "$ROOT/web/glossary.json" "$ROOT/web/i18n.json" \
+    "$DEST/web/"
 else
   echo "install: 未找到 web/ 静态前端, 仅安装 observer 后端 (稍后可补拷到 $DEST/web)" >&2
 fi

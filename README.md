@@ -322,9 +322,16 @@ sudo systemctl enable --now ga-observer   # 客户端宿主: Web 服务, 默认 
 - **日志**: 按实例映射 unit 名 (`ga-client@<profile>`, `ga-server`) 用 `journalctl -o json`
   采集, 保留最近 `--log-lines` (默认 2000) 行; `--log-file <id>=<path>` 可用于手工运行和回归.
 - **Web UI**: 原生 HTML/CSS/JS, 静态文件在 `/opt/ga/web` (改前端无需重启 observer). 仪表盘
-  覆盖 OVERVIEW 指标卡 / 流量卡片 / 4 张趋势图 (link+TX/RX, budgets, loss, RTT) /
+  覆盖实例概览条 / 流量 / 链路健康 / 链路预算 / 4 张趋势图 (link+TX/RX, budgets, loss, RTT) /
   DETAIL 全字段 / 日志 (回溯, 过滤, 暂停, 跟随). 默认等宽字体, 可在 Settings 配置字体族与字号,
   支持亮色/暗色/跟随系统主题, 宽度自适应布局; 统一 UTF-8, 不再有 ASCII 开关.
+  界面文案在 `web/i18n.json`, 术语字典在 `web/glossary.json`: 支持中文/英文 (默认跟随浏览器,
+  匹配不到回落英文, Settings 可切换); 指标卡片/图例/DETAIL 标签悬浮或聚焦弹出全称与帮助,
+  DETAIL 以本地化展示名为主并副显原始字段 key; 顶栏 Glossary 打开可搜索, 分组展开的术语表.
+  日志搜索支持普通子串与正则开关 (无效正则显示错误提示), Settings 可选择日志时间格式 (跟随浏览器/24 小时制/12 小时制).
+  趋势图支持点击或右上角按钮打开大图, 鼠标悬浮显示时间与各序列详细值 (名称, key, 单位值).
+  前端开发工具链 (Prettier + `node:test`) 只用 Node >= 20 且仅作用于 `web/`, 不参与构建与部署;
+  用法见 `docs/OPERATIONS.md` 的"构建与测试"一节.
 - **只读 HTTP API**: `GET /api/instances`, `/api/instances/<id>/snapshot`,
   `/history?window=10..600`, `/logs?after=&limit=`, SSE `/stream` 与 `/logs/stream`.
   客户端默认监听 `0.0.0.0:8080`, 只读无鉴权, 可用 `OBSERVER_TOKEN` / `--token` 开启只读
@@ -367,7 +374,7 @@ ga watch --once --socket /run/ga-client-lab/monitor.sock
   run-observer.sh 读 observer.conf → exec bin/ga-observer
   lib.sh          配置解析与防火墙后端选择
   teardown.sh     撤掉 RST 抑制规则 (ExecStopPost)
-  web/            静态前端 (index.html, app.js, style.css)
+  web/            静态前端
   profiles/<name>/ga.conf, psk   客户端实例 (0700 目录, 0600 文件)
 ```
 

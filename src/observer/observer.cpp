@@ -1258,22 +1258,32 @@ void Daemon::handle_static(int fd, const std::string& path) {
     return;
   }
   HttpConn* c = &it->second;
-  std::string file;
-  std::string mime;
-  if (path == "/" || path == "/index.html") {
-    file = "index.html";
-    mime = "text/html; charset=utf-8";
-  } else if (path == "/app.js") {
-    file = "app.js";
-    mime = "application/javascript; charset=utf-8";
-  } else if (path == "/style.css") {
-    file = "style.css";
-    mime = "text/css; charset=utf-8";
-  } else {
+  struct StaticAsset {
+    const char* path;
+    const char* file;
+    const char* mime;
+  };
+  static constexpr StaticAsset kStaticAssets[] = {
+      {"/", "index.html", "text/html; charset=utf-8"},
+      {"/index.html", "index.html", "text/html; charset=utf-8"},
+      {"/app.js", "app.js", "application/javascript; charset=utf-8"},
+      {"/core.js", "core.js", "application/javascript; charset=utf-8"},
+      {"/style.css", "style.css", "text/css; charset=utf-8"},
+      {"/glossary.json", "glossary.json", "application/json; charset=utf-8"},
+      {"/i18n.json", "i18n.json", "application/json; charset=utf-8"},
+  };
+  const StaticAsset* asset = nullptr;
+  for (const StaticAsset& entry : kStaticAssets) {
+    if (path == entry.path) {
+      asset = &entry;
+      break;
+    }
+  }
+  if (asset == nullptr) {
     respond_error(c, 404, "not found");
     return;
   }
-  const std::string full = opts_.web_root + "/" + file;
+  const std::string full = opts_.web_root + "/" + asset->file;
   std::FILE* f = std::fopen(full.c_str(), "rb");
   if (f == nullptr) {
     respond_error(c, 500, "cannot open web asset: " + full);
@@ -1290,7 +1300,7 @@ void Daemon::handle_static(int fd, const std::string& path) {
     break;
   }
   std::fclose(f);
-  respond(c, 200, mime, body);
+  respond(c, 200, asset->mime, body);
 }
 
 json Daemon::instance_entry_json(const LocalInstance& inst) const {

@@ -1,0 +1,19 @@
+{
+  "name": "ga-observer-web",
+  "version": "0.0.0",
+  "private": true,
+  "description": "GA Observer static web UI and its dev-only format and unit-test tooling.",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "syntax": "node --check core.js && node --check app.js && node --check tests/core.test.js",
+    "test": "node --test tests/*.test.js",
+    "check": "npm run format:check && npm run syntax && npm test"
+  },
+  "devDependencies": {
+    "prettier": "3.10.3"
+  }
+}

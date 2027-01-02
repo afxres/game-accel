@@ -38,7 +38,15 @@ JSON 解析, 日志环与文件 tail, `tests/test_observer_remote.cpp` 用本地
 隧道两端, 跑 `ga watch --once` / `--recent-average`, 再起 `ga-observer` 验证两个 client
 实例自动发现, 曲线/日志缓存, HTTP/SSE API, 以及客户 observer 经 ga TCP 流 (SOCKS5
 CONNECT) 取服务端 observer 的指标和日志. 前端为 `web/` 下的原生静态文件 (缺失时回归
-跳过静态页面断言, 仍覆盖全部后端接口), 提供后回归覆盖页面可访问与关键配置/主题/字体标记.
+跳过静态页面断言, 仍覆盖全部后端接口), 提供后回归覆盖 `/core.js` / `/app.js` / `/style.css`
+可访问, `i18n.json` / `glossary.json` 的 JSON MIME 与结构 (双语文案 key/占位符对齐, DETAIL
+字段全部有术语条目) 以及页面关键配置/主题/字体标记.
+
+`web/` 的格式化与 JS 单测用 Node >= 20 (不参与 `ga`/`ga-observer` 构建, 运行和部署也不需要
+Node, 且 Node 只作用于 `web/` 目录): 首次或 `web/package-lock.json` 变化后执行
+`cd web && npm ci`, 然后 `cd web && npm run check`; 只格式化执行 `cd web && npm run format`
+或根目录 `bash scripts/check-web.sh --fix`. `scripts/check-web.sh` 已加入
+`scripts/regress-all.sh quick`, 缺 Node/npm 或 `web/node_modules` 会直接失败.
 
 ### 1.2 跨机构建 (钉 ABI)
 

@@ -174,7 +174,7 @@ if [ ! -x "$BIN" ]; then
 fi
 
 for check in check-shell check-format check-cmake-format check-docs \
-  check-secrets check-text check-dns; do
+  check-secrets check-text check-dns check-web; do
   run_cmd "$check" "$RUNDIR/$check.log" timeout "$TIMEOUT_S" \
     bash "$ROOT/scripts/$check.sh" || true
 done
