@@ -29,25 +29,8 @@ ctest --test-dir build --output-on-failure
 文件这一层点一遍子命令 (含本机 UDP 回环). 需要 root 或 netns 的检查不在这三条里, 见
 `AGENTS.md` 的"提交前检查"一节.
 
-监控协议与面板的测试: `tests/test_monitor.cpp` 覆盖 JSON 快照编解码与严格 proto/build
-校验, `tests/test_hub.cpp` / `tests/test_watch_conn.cpp` 用 socketpair 覆盖 NDJSON 推送,
-行读取与 `ga watch --once` 路径; `tests/test_observer_util.cpp` 覆盖 HTTP 请求解析, URL
-编解码, host:port 解析与曲线历史窗口/裁剪, `tests/test_observer_logs.cpp` 覆盖 journald
-JSON 解析, 日志环与文件 tail, `tests/test_observer_remote.cpp` 用本地假 SOCKS5/HTTP
-服务覆盖远端拉取状态机的成功与错误路径. `scripts/regress-watch.sh` 起 loopback UDP
-隧道两端, 跑 `ga watch --once` / `--recent-average`, 再起 `ga-observer` 验证两个 client
-实例自动发现, 曲线/日志缓存, HTTP/SSE API, 以及客户 observer 经 ga TCP 流 (SOCKS5
-CONNECT) 取服务端 observer 的指标和日志. 前端为 `web/` 下的原生静态文件 (缺失时回归
-跳过静态页面断言, 仍覆盖全部后端接口), 提供后回归覆盖 `/core.js` / `/app.js` / `/style.css`
-可访问, `i18n.json` / `glossary.json` 的 JSON MIME 与结构 (双语文案 key/占位符对齐, 统一术语表
-groups/terms schema, DETAIL 与日志/离线字段全部有术语条目), `glossary.html` / `glossary.js` /
-`glossary-data.js` 的静态访问与 MIME, `glossary-data.js` 与 `glossary.json`/`i18n.json` 同步, 以及
-页面关键配置/主题/字体标记.
-
-`tests/test_tui_render*.cpp` 覆盖从旧 TUI 恢复并移除 peer loss 后的渲染层,
-`tests/test_tui_client.cpp` 覆盖 `ga-tui` 的 URL/HTTP/观察者 JSON 解析; `regress-watch`
-额外用 `ga-tui --once --url http://127.0.0.1:<port>` 从 observer HTTP 拉一次快照并断言
-关键字段.
+监控, observer 与 `ga-tui` 的测试和回归清单见 `AGENTS.md` 的"提交前检查"一节与
+`scripts/regress-watch.sh` 脚本头部; 各单测的覆盖范围见 `tests/` 下的文件与脚本头部.
 
 `web/` 的格式化与 JS 单测用 Node >= 20 (不参与 `ga`/`ga-observer` 构建, 运行和部署也不需要
 Node, 且 Node 只作用于 `web/` 目录): 首次或 `web/package-lock.json` 变化后执行
@@ -76,15 +59,13 @@ ssh node-b 'sudo install -m755 /tmp/ga /opt/ga/bin/ga'
 两端的 glibc/libstdc++/OpenSSL/c-ares. 运行机还必须安装 `libc-ares2` (发布包新增动态依赖),
 升级和回滚都要查 `ldd /opt/ga/bin/ga`.
 
-发布是**动态链接** (在上面的 trixie 容器里构建, ABI 由容器钉住), 不是 `-static`. 二进制参数
-解析走 `inet_pton`, `--peer` 和出口中继的 SOCKS5 ATYP=3 都接受域名, 统一由 c-ares 按
-`--dns-servers` 指定的上游解析 (两端都支持该参数; 未指定时只查 `8.8.8.8,1.1.1.1`,
-不读系统 `resolv.conf` / hosts, 也不保留系统回退; 单次超时 2s, 重试 2 次). 出口侧取
-A/AAAA 候选并按 `--relay-dns-prefer` 排序; 细节见 `docs/DESIGN.md` 的"域名在出口侧解析"一节.
+发布是**动态链接** (在上面的 trixie 容器里构建, ABI 由容器钉住), 不是 `-static`.
+`--peer` 和出口中继的 SOCKS5 ATYP=3 都接受域名, 统一由 c-ares 按 `--dns-servers` 指定
+上游解析; 解析行为, 默认上游与出口侧选族见 `docs/DESIGN.md` 的"域名在出口侧解析, TTL 60s"一节.
 
-客户端的 `PEER` 可以写域名: `deploy/run.sh` 原样传给 `--peer`, 每次建链前都由 c-ares
-异步解析 (不阻塞主线程), **每次重连都重新解析** — 服务端换 IP 后不用重启客户端, 开机时
-DNS 未就绪的失败由程序的退避重试吸收, 不再依赖 systemd 的 `Restart=` 拉起.
+客户端的 `PEER` 可以写域名: `deploy/run.sh` 原样传给 `--peer`, 每次建链前异步解析并
+**每次重连重新解析** — 服务端换 IP 后不用重启客户端, 开机时 DNS 未就绪的失败由程序的
+退避重试吸收, 不依赖 systemd 的 `Restart=` 拉起.
 
 日常开发构建与 `selftest` 基线见本文"本地开发构建"一节与 `AGENTS.md` 的"提交前检查"一节.
 
@@ -111,11 +92,10 @@ sudo scripts/netns-lab.sh down          # 删 ns, veth/路由/表随之消失
 - 每次 `up` 之后都要确认 `rstdrop` 两端都挂; 漏一端, 内核会删掉对方半连接.
 - netns 里没有 `tcpdump`, Python 探针直接在 namespace 里起 socket.
 
-**不用 root 的那一半**: `scripts/regress-fec-pressure.sh` 用 `--cable udp` 和 `--sim-loss` 验证 stream 速率/队列压力下有效 m 被压到 0, 压力解除后恢复; `scripts/regress-relay.sh` 在 `127.0.0.1` 上用 `--cable udp` 和本地 mock DNS 跑完整链路
-(SOCKS5 → 隧道 → 出口中继 → 目标), 验 in-MTU 载荷双向通, 超长载荷丢弃并计 `trunc`,
-出口侧域名解析与 60s 缓存命中, TCP CONNECT 域名解析与失败码, 待解析队列满 `dnsdrop`,
-两端无认证失败. 约 10 秒, 不碰 netns, 不需要权限 — 改中继/信封/记录层之后先跑它, 再上 netns
-(脚本清单与断言见 `AGENTS.md` 的"提交前检查"一节).
+**不用 root 的那一半**: `scripts/regress-fec-pressure.sh` 与 `scripts/regress-relay.sh` 用
+`--cable udp` 在 `127.0.0.1` 上跑完整链路 (SOCKS5 → 隧道 → 出口中继 → 目标), 不碰 netns,
+不需要权限 — 改中继/信封/记录层之后先跑它们, 再上 netns. 脚本清单与各脚本断言见 `AGENTS.md`
+的"提交前检查"一节与脚本头部.
 
 ## 3. 在共享 IP 的 VPS 上的纪律
 
@@ -152,8 +132,7 @@ sudo scripts/netns-lab.sh down          # 删 ns, veth/路由/表随之消失
   RST, 不是入包.
 
 公网服务端还应给入向端口加一条初始 SYN 限速: 伪造 SYN 会占住一个 worker 直到三次握手
-超时 (程序已按源 IP 限制未认证并发槽位, 并把等最终 ACK 的超时压到 2s; 但分布式伪造源
-地址只能在包到达 worker 之前限掉). nft 示例 (端口换成实际 LISTEN):
+超时 (程序侧已有源 IP 与未认证并发槽位限制, 见 `docs/DESIGN.md` 的"fakeTCP 载体加固 (校验和 / 盲 RST / 窗口 / ISN / SYN 占位)"一节; 分布式伪造源地址只能在包到达 worker 之前限掉). nft 示例 (端口换成实际 LISTEN):
 
 ```
 table ip ga_syn_limit {
@@ -262,9 +241,8 @@ sudo ga watch --once --recent-average --socket /run/ga-server/monitor.sock  # --
 日志从 journald (`ga-client@<profile>` / `ga-server`) 读取; 观察者以 `ga` 用户运行并加入
 `systemd-journal` 组, 失败不影响隧道数据面.
 
-字段口径统一见 `web/glossary.json` (独立页面 `web/glossary.html`); `[socks5]` / `[forward]` / `[relay]` 行的 `trunc` 非 0
-说明有超长包被丢弃 (入口/回包超过 1500 B, 或直通记录层 `seal()` 拒绝明文 >1400 B 即应用载荷 >=1390 B);
-`[CABLE]` 行的 `trunc` 只在 UDP 分支出现, 统计线缆接收超长, 不是链路坏了.
+字段口径统一见 `web/glossary.json` (独立页面 `web/glossary.html`); `trunc` 非 0 表示有超长包
+被丢弃, 两道上限与计数口径见 `docs/DESIGN.md` 的"超长 datagram 一律丢弃并计数, 绝不截断转发"一节.
 
 ## 6. 部署前检查
 
@@ -302,11 +280,10 @@ journalctl -u ga-client@lab -f
 - **`FW_NAME` 默认已经按 profile 生成 `ga_<name>` (profile 里的 `-` 换成 `_`)**, 不要显式写成同一个名字. 两个实例都叫
   `ga` 时, 后启动的会先 `nft delete table ip ga` / `iptables -F ga`, 把前一个的 RST 抑制规则
   一起删掉 — 症状是"另一个 profile 突然不通", 两边日志都干净.
-- **FEC 是客户端的策略, 服务端跟随握手**: 服务端没有 FEC 参数 (配置里留着 `FEC`/`FEC_K`/
-  `FEC_M`/`FEC_TARGET`/`INTERLEAVE`/`FB_MS`/`CRIT_GAP_MS`/`RELAY_CLASS` 会直接拒启), 块层是否建立, k 与 m 的上限,
-  片长与校验片间隔全部来自客户端 (理由见 `docs/DESIGN.md` 的"块参数由客户端在握手里定, 服务端只跟随"一节).
-  所以同一台服务端可以同时服务开与关 FEC 的客户端. 但**二进制版本仍要两端一致**: 握手是
-  ga/7, 旧端连不上新端.
+- **FEC 是客户端的策略, 服务端跟随握手**: 服务端配置里留着 FEC 相关键
+  (`FEC`/`FEC_K`/`FEC_M`/`FEC_TARGET`/`INTERLEAVE`/`FB_MS`/`CRIT_GAP_MS`/`RELAY_CLASS`) 会直接拒启.
+  同一台服务端可以同时服务开与关 FEC 的客户端, 但**二进制版本仍要两端一致** (握手版本不兼容,
+  原因见 `docs/DESIGN.md` 的"块参数由客户端在握手里定, 服务端只跟随"一节).
 
 客户端只有模板单元一种形态 (`run.sh` 不带参数时读 `/opt/ga/ga.conf`, 那条路径留给服务端和
 手工排查, 客户端单元始终带 `%i`). `ga-observer` 每台宿主只有一个 `ga-observer.service`, 自动

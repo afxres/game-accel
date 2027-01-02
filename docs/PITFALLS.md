@@ -328,58 +328,29 @@ return idle_no_peer ? 0 : -1;
 否则丢的恰好是最后一个 ACK 时, 状态机没有后续数据可触发重发, 只能等超时. 面板上
 "应用都成功了但 streams 不归零, bad 在涨"就是这一类.
 
-**同一个控制环接到 TCP 上还有两处坑**:
-- RTT 样本频率: `RateProbe` 的 `rtt_stale_ns` (抬速新鲜度) 是 400ms, 而纯探测/回显直通默认
-  1s 一次 PING; 不把 `--tcp` 会话与直通中继整形器的 PING 提到 100ms (与 FEC 整形同频),
-  抬速条件永远不满足, 速率锁在起始值 (旧版把 400ms 判成 RTT 失联并乘性退让, 面板 rate
-  一直 64 kbps, bo 在涨).
-  高丢包链路上 PONG 连续缺席由 `rtt_lost_ns` (1.5s, 同一段只退一次) 兜底, 不再用 400ms.
+**同一个控制环接到 TCP 上还有两处坑** (细节见 `docs/DESIGN.md` 的"可选 TCP CONNECT: fakeTCP 隧道上的最低限度可靠流"一节):
+- RTT 样本频率: 纯探测/回显直通默认 1s 一次 PING, 不满足抬速的新鲜度要求; `--tcp` 会话与直通
+  中继整形器都要把 PING 提到 100ms, 否则速率锁在起始值. 高丢包链路上 PONG 连续缺席由
+  `rtt_lost_ns` (1.5s, 同一段只退一次) 兜底.
 - 抬速前提必须是"速率本身在卡": 有可读数据 (`FIONREAD` 看到) 但令牌不足才算积压; 窗口满
-  等 ACK 时抬速没有意义 (会越探越高), 空闲或只有 ACK/重传时更不能抬. 丢包样本现在只按
-  0.90/0.75/0.50 温和折减 TCP 预算, 不再冻结抬速或触发乘性退让 — 否则丢包一消失又得
-  从地板慢慢爬.
+  等 ACK, 空闲或只有 ACK/重传时不抬. 丢包只温和折减 TCP 预算, 不冻结抬速也不触发乘性退让.
 
 ## 9. TCP 长流吞吐: 小帧, 错 RTT, ACK 洪水三种伪装
 
 **症状**: 跨主机长流只有 20-30 Mbps, `thr` 每秒数万次, 平均帧长只有数百字节, `retx`/`fast`
 很高, 但同一路径直连内核 TCP 能跑 400+ Mbps.
 
-**原因与修复**:
-- **令牌桶按小切片放行**: 旧逻辑"够 256 B 就发", 主循环又每收到一个入站包就醒来一次,
-  每次只攒到两三百字节令牌并读同样多的数据, 把数据切成小帧; 包率, ACK 数, 每包主循环
-  成本一起涨. 现在默认按整帧 `min(1387, 窗口余量, 本轮剩余配额)` 等令牌并直接 `recv`;
-  只有令牌不足一整帧时才查 `FIONREAD` 看有没有一小段可读数据, 不够发时不监听 `POLLIN`
-  (否则可读 fd 让 poll 原地打转). 每流还把 `FIONREAD` 值缓存为下界 `rx_pending_hint`
-  (每次 recv 扣减; 新到数据只会让它变大), `>= 1387` 时 poll/deadline/发送路径都不进
-  ioctl — 否则一帧一次 ioctl, `perf` 下客户端约 8%, 服务端约 4% CPU 耗在 FIONREAD 上.
-  延迟 ACK 也从每 2 帧放到每 8 帧 (5ms 定时兜底), 主循环在读完一包后先再取队列里的下一包.
-- **总窗口按全部活流均分**: 游戏平台常驻十几条空闲长连接时, 8 MiB 总窗口被摊成每流
-  410-524 KiB, 134ms RTT 下单流被窗口卡在 ~3 MB/s (面板 `win` 只有几百 KiB 而 `wlim`
-  持续上涨). 现在只在有未确认段或本地待读数据的流之间均分, 空闲流保留 16 KiB, 单流
-  上限放到 4 MiB.
-- **RTT 样本取自错误平面**: PING/PONG 的往返常绕过数据队列 (面板瞬时 1.7-2ms, 10s 均值
-  却 20ms), 拿它算窗口和 RTO 会把窗口算小到只够 20-30 Mbps, RTO 也偏小导致重传. 现在
-  `SendState` 记录每段首次发出时间, 累计 ACK/SACK 覆盖时采数据面 RTT (重传段按 Karn
-  跳过), 窗口/RTO 用它; PING/PONG 只驱动全局探测. 单流发送窗口上限也从 512 KiB 放到
-  4 MiB (与验收上限一致).
+**原因与修复** (细节与实测见 `docs/DESIGN.md` 的"可选 TCP CONNECT: fakeTCP 隧道上的最低限度可靠流"一节):
+- **令牌桶按小切片放行**: 旧逻辑主循环每收一包就醒来发几百字节; 改为按整帧 `min(1387, 窗口余量, 本轮剩余配额)` 等令牌并直接 `recv`, 令牌不足一整帧才查 `FIONREAD`; `rx_pending_hint` 缓存避免每帧 ioctl; 延迟 ACK 每 8 帧 (5ms 定时).
+- **总窗口按全部活流均分**: 空闲长连接把 8 MiB 摊薄; 改为只在有未确认段或本地待读数据的流之间均分, 空闲流保留 16 KiB, 单流上限 4 MiB.
+- **RTT 样本取自错误平面**: PING/PONG 可能绕开数据队列; 改用 ACK 实测的数据面 RTT (重传段按 Karn 跳过) 算窗口与 RTO.
 
-**排除的假方向**: fakeTCP 的"模拟重传"标签会被接收端高水位丢当重复段, 但关掉 `--no-retx`
-后吞吐几乎不变 (28.9 vs 29.0 Mbps), 所以它不是主因. 每包固定开销的两类修复
-(`RAND_bytes`/`EVP_CIPHER_CTX` 复用与 `FIONREAD` 下界缓存) 及全部实测数字见
-`DESIGN.md` 的"可选 TCP CONNECT"一节.
+**排除的假方向**: `--no-retx` 后吞吐几乎不变 (28.9 vs 29.0 Mbps), 不是主因.
 
-**1 Gbps 探测上限下的三个新坑**: 把 `--probe-max-kbps` 放开后单机 netns 无丢包链路
-应用侧只有约 95-108 Mbps, 最终帧计数看似对得上但 `retx`/`fast` 很高; 逐个插桩才看到
-是 `FakeTcpCable` 收到的帧比发出少几十个 (真实丢包), 而单个缺口就能触发整窗重传:
-- RTO 50ms 在排队 50ms 的链路上会假超时, 且 `append_retransmit` 把整窗未确认段一次
-  全入队; 一次假 RTO 就倒出上千个重复帧, 对端为每个重复帧回 ACK, 反馈放大. RTO 下限
-  改 200ms, 单次 RTO 最多 8 个最早缺口, SACK 区间从 6 提到 32 防止漏报缺口后被当未确认.
-- 默认 1400 B 的 fakeTCP ACK 阈值让每个满载数据段都带回一个纯 ACK, 加上主循环在
-  timeout=0 时仍每包 `poll` + 一次多余 payload 拷贝/1.4 KiB 清零, 单核很快被包率吃掉;
-  改为会话层按 8 帧回 ACK, 握手完成后 BPF 丢弃纯 ACK, timeout=0 直接 `recvfrom`.
-- 1 MiB 的 SO_RCVBUF 按 skb truesize 只够排几百个包, 短暂抖动就丢帧; 提高到 4 MiB
-  (内核上限内) 后掉包显著减少. 结论: 1 Gbps 只是探测安全顶, 不是单线程用户态可达线速;
-  CPU 或缓冲任何一处跟不上都会先表现为零星丢帧, 再经整窗重传放大.
+**1 Gbps 探测上限下的三个新坑** (`--probe-max-kbps` 放开后应用侧只有约 95-108 Mbps):
+- RTO 50ms 在排队链路上会假超时并倒出整窗重传; RTO 下限 200ms, 单次 RTO 最多 8 个最早缺口, SACK 区间上限 32.
+- 每数据帧回纯 ACK 与每包 `poll`/拷贝吃满单核; 改为会话层每 8 帧回 ACK, 握手后 BPF 丢弃纯 ACK, `timeout=0` 直接 `recvfrom`.
+- 1 MiB `SO_RCVBUF` 按 skb truesize 只够几百包; 提高到 4 MiB. 1 Gbps 是探测安全顶, 不是线速承诺.
 
 ## 10. 高丢包抖动链路的带宽探测: 把路径抖动和 PONG 丢失当拥塞
 
@@ -387,20 +358,15 @@ return idle_no_peer ? 0 : -1;
 15%~40%) 上, 一跑业务 `pace` 就被压到地板, `bko` 持续增长; 历史日志里半小时涨到 2446 次,
 `rate` 停在 0.1Mbps, 而链路本身还有余量.
 
-**原因**: 探测阈值只有 `base + max(slack, ratio*base)`, `base` 是 16 样本最小值. 高抖动
-链路上某个偏低样本把 base 拉低后, 正常 RTT 摆动全部越线; 同时 `ratio*base` 在高基础延迟
-链路上会把允许排队量放大到几十毫秒, 把真实排队盖掉. 另外 PONG 不走 FEC, 高丢包下连续 4 发
-丢失很常见, 400ms 无样本就判失联并乘性退让; 空载越线也会更新冷却起点并暂停 stream, 和
-"空载不暂停"的设计不符.
+**原因**: 探测阈值只有 `base + max(slack, ratio*base)`, 16 样本最小值会被抖动拉低, 高基础延迟
+又放大允许排队量; PONG 不走 FEC, 连续 4 发丢失很常见; 空载越线也会更新冷却并暂停 stream.
 
-**处置**: `RttThresholdModel` 改用 60s 长期窗口的 P5 低基线与 P95 高包络, 阈值 = 高包络 +
-`rtt_slack` 固定余量 + 帧串行化项, 稳定后长期窗口只收空载的非越线样本; 抖动 `jit` 只用空载
-或基础阈值内的干净样本对更新且只作诊断, 不再进阈值. 路径漂移按方向重基线; 失联退让改成
-`rtt_lost_ns` 1.5s 且同一段无样本期只退一次, 短空窗只冻结抬速; 空载越线不再暂停/更新冷却.
-`[link]` 面板保留 `jit` 字段, `[CABLE]` 增加 `mdev` (日志窗口 RTT 标准差). 单测在
-`tests/test_rate_probe.cpp`, `tests/test_rtt_threshold.cpp` 与
-`tests/test_link_budget.cpp`, 端到端由 `regress-pacing.sh` 与 `regress-lowflow-latency.sh`
-覆盖.
+**处置**: `RttThresholdModel` 改用 60s 长期窗口 P5/P95 包络 + 固定余量 + 帧串行化项, 稳定后只收
+空载样本; 抖动 `jit` 只作诊断; 路径漂移按方向重基线; 失联退让改为 `rtt_lost_ns` 1.5s 且同一段
+只退一次; 空载越线不暂停/更新冷却. `[link]` 增加 `jit`, `[CABLE]` 增加 `mdev`. 单测在
+`tests/test_rate_probe.cpp`, `tests/test_rtt_threshold.cpp` 与 `tests/test_link_budget.cpp`,
+端到端由 `regress-pacing.sh` 与 `regress-lowflow-latency.sh` 覆盖. 设计理由见 `docs/DESIGN.md`
+的"发送侧整形: 给 critical 留出瓶颈队列"一节.
 
 ## 11. 宽终端/ASCII 图表时间尺度错乱: RTT 左侧永久空白, ASCII 只看半段
 
@@ -418,9 +384,8 @@ return idle_no_peer ? 0 : -1;
 **处置**: 删掉固定点数上限, 历史按时间窗追加 (`append_chart_sample`, 用 `sampled_ns` 采样
 时刻, 窗前保留一个锚点, 断档超过窗长清旧点); 所有指标/布局/字符模式共用同一个
 `--chart-window` 时间窗 (10..600 秒, 默认 300), 曲线和刻度统一按时间戳映射到点阵, 终端宽度与
-Braille/ASCII 只决定横向分辨率; 未满窗仍按时间比例右对齐, 满窗铺满. (Web 化时旧 TUI 及其
-渲染单测移除, 后由 ga-tui 恢复并适配 observer 的 12 列历史; 曲线按最新样本时间戳裁剪窗口的
-原则沿用到 Web 面板与 observer 历史缓存.)
+Braille/ASCII 只决定横向分辨率; 未满窗仍按时间比例右对齐, 满窗铺满. Web 面板与 observer 历史
+缓存沿用按时间窗裁剪的原则.
 
 ## 12. 窄/矮终端图表: 同 Braille 格只留高优先级导致顶部 thr 折线消失
 
@@ -435,13 +400,13 @@ Braille/ASCII 只决定横向分辨率; 未满窗仍按时间比例右对齐, �
 
 **处置**: `resolve` 同格内多序列按优先级顺序每个终端格轮换, 每格只保留被选中序列的 bits
 和颜色 (点迹高度相同或不同都轮换, 与 ASCII 一致): 不丢低优先级折线, 也不把不同高度的点迹
-合并成同格双行. (旧 TUI 渲染与其单测在 Web 化时移除, 后随 ga-tui 恢复并适配.)
+合并成同格双行.
 
 ## 13. 单样本 jitter 显示 0.00ms: 未知值被三套可用性口径吞掉
 
 **症状**: 链路建立后的第一个 RTT 样本回来, `ga watch` 的 DETAIL `CARRIER` 列, `--once`
-的 `jit`, 以及 `[link]` 日志都显示 `jit 0.00ms`; 实际 jitter 需要两个连续合格样本才建立,
-此前本应显示 `-`. (旧 TUI 的 `--ascii` 同样受影响; Web 化后该开关一度移除, 现由 ga-tui 的 `--ascii` 提供.)
+的 `jit`, `ga-tui --ascii` 以及 `[link]` 日志都显示 `jit 0.00ms`; 实际 jitter 需要两个连续
+合格样本才建立, 此前本应显示 `-`.
 
 **原因**: `RttThresholdModel::jitter_ms()` 在 `!have_jitter_` 时返回 `0.0` 而不是哨兵,
 `RateProbeStats` 与 `LinkBudgetStats` 的 `rtt_jitter_ms` 默认也是 `0.0`; `make_monitor_slot`
