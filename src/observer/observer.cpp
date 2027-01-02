@@ -787,6 +787,9 @@ void Daemon::maybe_start_fetches(std::int64_t now_ms) {
     const bool log_sub = has_sse(r.id, true);
     if (snap_sub && !r.snap_active) {
       r.snap_active = true;
+      // 新订阅先重新拉服务端历史, 补上无订阅期间的空洞; 只靠后续快照
+      // 追加会让图表把两端旧点直接连成一条直线.
+      r.history_seeded = false;
       r.snap_next_ms = now_ms;
     } else if (!snap_sub) {
       r.snap_active = false;

@@ -1899,6 +1899,8 @@
     }
     const endX = width - padR;
     const startX = xOf(now - windowMs);
+    const sampleMs = (state.snap && state.snap.header && state.snap.header.sample_ms) || 2000;
+    const gapMs = Math.max(4000, sampleMs * 3);
 
     for (const s of def.series) {
       if (hiddenMap[s.term]) continue;
@@ -1910,10 +1912,12 @@
       let started = false;
       let lastX = startX;
       let lastY = 0;
+      let lastT = null;
       for (const p of points) {
         const v = p[s.idx];
         if (typeof v !== "number" || !isFinite(v) || v < 0) {
           started = false;
+          lastT = null;
           continue;
         }
         const x = Math.max(padL, Math.min(endX, xOf(p[0])));
@@ -1921,11 +1925,14 @@
         if (!started) {
           ctx.moveTo(x, y);
           started = true;
+        } else if (lastT !== null && p[0] - lastT > gapMs) {
+          ctx.moveTo(x, y);
         } else {
           ctx.lineTo(x, y);
         }
         lastX = x;
         lastY = y;
+        lastT = p[0];
       }
       ctx.stroke();
       if (started) {
