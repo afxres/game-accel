@@ -1987,6 +1987,7 @@
     const isOpen = !overlay.classList.contains("hidden");
     if (open === isOpen) return;
     overlay.classList.toggle("hidden", !open);
+    document.documentElement.classList.toggle("glossary-open", open);
     $("glossary-toggle").classList.toggle("active", open);
     hideTip();
     if (open) {

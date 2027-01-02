@@ -1108,10 +1108,18 @@ input[type="search"] {
   gap: 6px;
 }
 
+.worker-bar .panel-head.compact {
+  margin-bottom: 0;
+}
+
 .worker-tabs {
   display: flex;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+.worker-tabs:empty {
+  display: none;
 }
 
 .worker-tab {
@@ -1445,6 +1453,12 @@ input[type="search"] {
   padding: 32px 14px;
   background: rgba(15, 23, 32, 0.45);
   overflow: auto;
+  overscroll-behavior: contain;
+}
+
+html.glossary-open,
+html.glossary-open body {
+  overflow: hidden;
 }
 
 .glossary-overlay .glossary-root {
@@ -1532,6 +1546,7 @@ input[type="search"] {
 
 .glossary-list {
   overflow: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 12px;

@@ -46,7 +46,7 @@
       return options.glossary || { version: 0, groups: {}, terms: {} };
     }
 
-    const page = make("div", "glossary-page");
+    const page = make("div", mode === "page" ? "glossary-page" : "glossary-modal-page");
     const panel = make("section", "panel glossary-panel" + (mode === "page" ? " glossary-page-panel" : ""));
     panel.setAttribute("role", mode === "page" ? "region" : "dialog");
     if (mode === "modal") panel.setAttribute("aria-modal", "true");

@@ -230,6 +230,7 @@ if os.path.isfile(os.path.join(web_root, "index.html")):
         gloss_js = r.read().decode("utf-8")
     assert "GAGlossary" in gloss_js and "glossary-panel" in gloss_js and "glossary-search" in gloss_js
     assert "glossary-scope" in gloss_js and "glossary-standalone" in gloss_js
+    assert "glossary-modal-page" in gloss_js and 'mode === "page" ? "glossary-page"' in gloss_js
     with urllib.request.urlopen("http://127.0.0.1:%d/glossary-data.js" % cli_port, timeout=4) as r:
         assert "javascript" in r.headers.get("Content-Type", ""), r.headers
         gloss_bundle = r.read().decode("utf-8")
@@ -239,10 +240,12 @@ if os.path.isfile(os.path.join(web_root, "index.html")):
     assert "EventSource" in js and "prefers-color-scheme" in js
     assert "GAObserverCore" in js and "i18n.json" in js and "glossary.json" in js
     assert "openChartModal" in js and "updateChartTooltip" in js
-    assert "GAGlossary" in js and "glossary-root" in js
+    assert "GAGlossary" in js and "glossary-root" in js and "glossary-open" in js
     with urllib.request.urlopen("http://127.0.0.1:%d/style.css" % cli_port, timeout=4) as r:
         css = r.read().decode("utf-8")
     assert "font-mono" in css and "data-theme" in css and ".glossary-page" in css
+    assert "overscroll-behavior: contain" in css and "html.glossary-open" in css
+    assert ".worker-tabs:empty" in css and ".worker-bar .panel-head.compact" in css
 
     # i18n and glossary JSON are served by the observer with JSON MIME.
     def get_web_json(path):
