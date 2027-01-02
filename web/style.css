@@ -1447,6 +1447,10 @@ input[type="search"] {
   overflow: auto;
 }
 
+.glossary-overlay .glossary-root {
+  width: min(1040px, 100%);
+}
+
 .glossary-panel {
   width: min(1040px, 100%);
   max-height: calc(100vh - 64px);
@@ -1458,6 +1462,72 @@ input[type="search"] {
 
 .glossary-head {
   margin-bottom: 4px;
+}
+
+.glossary-title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.glossary-notes {
+  color: var(--muted);
+  font-size: 0.84rem;
+  line-height: 1.5;
+  margin: 2px 0 6px;
+}
+
+.glossary-notes p {
+  margin: 0 0 4px;
+}
+
+.glossary-notes p:last-child {
+  margin-bottom: 0;
+}
+
+.glossary-page-body {
+  padding: 0;
+}
+
+.glossary-page {
+  width: 100%;
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 18px 14px 48px;
+}
+
+.glossary-page .glossary-panel {
+  width: 100%;
+  max-height: none;
+  padding: 14px 16px;
+}
+
+.glossary-page .glossary-head {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  background: var(--surface);
+  padding: 4px 0 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.glossary-page .glossary-heading {
+  font-size: 1.15rem;
+}
+
+.glossary-page .glossary-list {
+  overflow: visible;
+}
+
+.glossary-page .glossary-controls select {
+  max-width: 190px;
+}
+
+.glossary-control-label {
+  color: var(--muted);
+  font-size: 0.82rem;
 }
 
 .glossary-list {

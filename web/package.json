@@ -9,9 +9,11 @@
   "scripts": {
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "syntax": "node --check core.js && node --check app.js && node --check tests/core.test.js",
+    "glossary:generate": "node tools/embed-glossary.js --write",
+    "glossary:check": "node tools/embed-glossary.js --check",
+    "syntax": "node --check core.js && node --check glossary.js && node --check app.js && node --check glossary-data.js && node --check tools/embed-glossary.js && node --check tests/core.test.js && node --check tests/glossary.test.js",
     "test": "node --test tests/*.test.js",
-    "check": "npm run format:check && npm run syntax && npm test"
+    "check": "npm run format:check && npm run syntax && npm run glossary:check && npm test"
   },
   "devDependencies": {
     "prettier": "3.10.3"

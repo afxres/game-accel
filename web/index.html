@@ -170,28 +170,7 @@
       </div>
 
       <div id="glossary-overlay" class="glossary-overlay hidden">
-        <section
-          id="glossary-panel"
-          class="panel glossary-panel"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="glossary-heading"
-        >
-          <div class="panel-head glossary-head">
-            <h2 id="glossary-heading" data-i18n="glossary.title">Glossary</h2>
-            <span id="glossary-count" class="muted small"></span>
-            <div class="controls">
-              <input
-                id="glossary-search"
-                type="search"
-                data-i18n-placeholder="glossary.search_placeholder"
-                placeholder="Filter terms"
-              />
-              <button id="glossary-close" class="btn small-btn" type="button" data-i18n="glossary.close">Close</button>
-            </div>
-          </div>
-          <div id="glossary-list" class="glossary-list"></div>
-        </section>
+        <div id="glossary-root" class="glossary-root"></div>
       </div>
 
       <div id="chart-overlay" class="chart-overlay hidden">
@@ -228,6 +207,7 @@
       </div>
     </div>
     <script src="/core.js"></script>
+    <script src="/glossary.js"></script>
     <script src="/app.js"></script>
   </body>
 </html>

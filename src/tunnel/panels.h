@@ -12,9 +12,10 @@
 
 namespace ga::tunnel {
 
-// 面板字段缩写 (日志全英文, 靠缩写压宽度; 对照表见 README.md 的"日志字段"一节):
-// 用户真正要的那块面板: 丢包率, FEC 倍率, 以及"倍率为什么是这个值".
-// 全部取自累计计数器与平滑后的观测, 没有一个数是本地猜的瞬时值.
+// 面板字段缩写 (日志全英文, 靠缩写压宽度; 对照表见 web/glossary.json 与
+// web/glossary.html): 用户真正要的那块面板: 丢包率, FEC 倍率,
+// 以及"倍率为什么是这个值". 全部取自累计计数器与平滑后的观测,
+// 没有一个数是本地猜的瞬时值.
 void print_block_panel(const char* who, double elapsed_s,
                        ga::wire::LayeredSender* tx, ga::wire::BlockReceiver* rx,
                        const LinkSim& sim, std::int64_t tns);

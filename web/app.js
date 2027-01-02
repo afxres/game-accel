@@ -22,7 +22,6 @@
     compileLogFilter,
     interpolate,
     pickMessage,
-    glossarySearchText,
     formatDetailValue,
     upsertChartPoint,
     bootChanged,
@@ -30,7 +29,7 @@
   } = core;
 
   const TOKEN = new URLSearchParams(window.location.search).get("token") || "";
-  const GLOSSARY_GROUPS = ["ui", "carrier", "link", "tcp", "relay", "fec", "other"];
+  let glossaryCtl = null;
 
   const state = {
     build: "",
@@ -70,6 +69,7 @@
     },
     glossary: {
       version: 0,
+      groups: {},
       terms: {},
     },
     locale: "en",
@@ -211,6 +211,10 @@
     return terms[key] || null;
   }
 
+  function glossaryGroupTitle(groupId) {
+    return core.glossaryGroupTitle(groupId, state.glossary, localeOrder());
+  }
+
   function termName(key) {
     return core.termName(key, termEntry(key), localeOrder());
   }
@@ -335,8 +339,8 @@
     }
     $("log-pause").textContent = t(state.logPaused ? "logs.resume" : "logs.pause");
     $("log-pause").classList.toggle("active", state.logPaused);
-    if (!$("glossary-overlay").classList.contains("hidden")) {
-      renderGlossary();
+    if (glossaryCtl) {
+      glossaryCtl.update({ glossary: state.glossary, t: t, localeOrder: localeOrder() });
     }
     renderInstanceList();
     renderSummary();
@@ -1192,7 +1196,7 @@
     hideTip();
     const groups = [
       {
-        titleKey: "group.carrier",
+        group: "carrier",
         keys: [
           "cable_kind",
           "rx_packets",
@@ -1220,7 +1224,7 @@
         ],
       },
       {
-        titleKey: "group.link",
+        group: "link",
         keys: [
           "link_rate_bps",
           "udp_cap_bps",
@@ -1243,7 +1247,7 @@
         ],
       },
       {
-        titleKey: "group.tcp",
+        group: "tcp",
         keys: [
           "tcp_active",
           "tcp_max",
@@ -1276,7 +1280,7 @@
         ],
       },
       {
-        titleKey: "group.relay",
+        group: "relay",
         keys: [
           "relay_flows",
           "relay_max",
@@ -1305,7 +1309,7 @@
         ],
       },
       {
-        titleKey: "group.fec",
+        group: "fec",
         keys: [
           "fec_enabled",
           "fec_blocks",
@@ -1357,7 +1361,7 @@
       if (rows.length) {
         html +=
           '<div><div class="detail-group-title">' +
-          escapeHtml(t(g.titleKey)) +
+          escapeHtml(glossaryGroupTitle(g.group)) +
           '</div><div class="kv-table">' +
           rows.join("") +
           "</div></div>";
@@ -1370,7 +1374,7 @@
       const rows = extraKeys.map((k) => detailRow(k, formatDetailValue(k, slot[k])));
       html +=
         '<div><div class="detail-group-title">' +
-        escapeHtml(t("group.other")) +
+        escapeHtml(glossaryGroupTitle("other")) +
         '</div><div class="kv-table">' +
         rows.join("") +
         "</div></div>";
@@ -1963,90 +1967,19 @@
     return plotHover;
   }
 
-  function glossaryGroupTitle(group) {
-    const key = "group." + group;
-    const msg = lookupMessage(key);
-    return msg !== null ? msg : String(group || "other").toUpperCase();
-  }
-
-  function renderGlossary() {
-    const list = $("glossary-list");
-    const terms = state.glossary.terms || {};
-    const keys = Object.keys(terms);
-    const query = ($("glossary-search").value || "").trim().toLowerCase();
-    const matched = keys.filter((key) => !query || glossarySearchText(key, terms[key]).indexOf(query) >= 0);
-    const total = keys.length;
-    $("glossary-count").textContent = t("glossary.count", {
-      n: matched.length === total ? total : matched.length + "/" + total,
+  function ensureGlossary() {
+    if (glossaryCtl) return glossaryCtl;
+    const root = $("glossary-root");
+    if (!root || !window.GAGlossary) return null;
+    glossaryCtl = window.GAGlossary.mount(root, {
+      mode: "modal",
+      glossary: state.glossary,
+      t: t,
+      localeOrder: localeOrder(),
+      standaloneHref: "glossary.html",
+      onClose: () => setGlossaryOpen(false),
     });
-    if (!matched.length) {
-      list.innerHTML = '<div class="empty-state">' + escapeHtml(t("glossary.empty")) + "</div>";
-      return;
-    }
-    const buckets = new Map();
-    for (const key of matched) {
-      let group = terms[key] && typeof terms[key].group === "string" ? terms[key].group : "other";
-      if (GLOSSARY_GROUPS.indexOf(group) < 0) group = "other";
-      if (!buckets.has(group)) buckets.set(group, []);
-      buckets.get(group).push(key);
-    }
-    let html = "";
-    for (const group of GLOSSARY_GROUPS) {
-      const gkeys = buckets.get(group);
-      if (!gkeys || !gkeys.length) continue;
-      const items = gkeys
-        .map((key) => {
-          const entry = terms[key] || {};
-          const abbr = entry.abbr || "";
-          const name = termName(key);
-          const full = termFull(key);
-          const help = termHelp(key);
-          const unit = entry.unit || "";
-          const showFull = !!full && full !== name && full !== abbr;
-          const summary =
-            '<summary><span class="glossary-summary-main">' +
-            '<span class="glossary-name">' +
-            escapeHtml(name) +
-            "</span>" +
-            (abbr ? '<span class="term-abbr">' + escapeHtml(abbr) + "</span>" : "") +
-            '<code class="glossary-key">' +
-            escapeHtml(key) +
-            "</code>" +
-            "</span>" +
-            (unit ? '<span class="glossary-unit">' + escapeHtml(unit) + "</span>" : "") +
-            "</summary>";
-          const body =
-            '<div class="glossary-body">' +
-            (showFull ? '<div class="glossary-full">' + escapeHtml(full) + "</div>" : "") +
-            (help ? '<div class="glossary-help">' + escapeHtml(help) + "</div>" : "") +
-            '<div class="glossary-meta">' +
-            "<span>" +
-            escapeHtml(t("glossary.abbr")) +
-            ": " +
-            escapeHtml(abbr || "-") +
-            "</span>" +
-            "<span>" +
-            escapeHtml(t("glossary.unit")) +
-            ": " +
-            escapeHtml(unit || "-") +
-            "</span>" +
-            "<span>key: " +
-            escapeHtml(key) +
-            "</span>" +
-            "</div></div>";
-          return (
-            '<details class="glossary-item" data-term-item="' + escapeHtml(key) + '">' + summary + body + "</details>"
-          );
-        })
-        .join("");
-      html +=
-        '<div class="glossary-group"><div class="detail-group-title">' +
-        escapeHtml(glossaryGroupTitle(group)) +
-        '</div><div class="glossary-items">' +
-        items +
-        "</div></div>";
-    }
-    list.innerHTML = html;
+    return glossaryCtl;
   }
 
   function setGlossaryOpen(open) {
@@ -2057,8 +1990,11 @@
     $("glossary-toggle").classList.toggle("active", open);
     hideTip();
     if (open) {
-      renderGlossary();
-      $("glossary-search").focus();
+      const ctl = ensureGlossary();
+      if (ctl) {
+        ctl.update({ glossary: state.glossary, t: t, localeOrder: localeOrder() });
+        ctl.focusSearch();
+      }
     } else {
       $("glossary-toggle").focus();
     }
@@ -2068,8 +2004,6 @@
     $("glossary-toggle").addEventListener("click", () => {
       setGlossaryOpen($("glossary-overlay").classList.contains("hidden"));
     });
-    $("glossary-close").addEventListener("click", () => setGlossaryOpen(false));
-    $("glossary-search").addEventListener("input", renderGlossary);
     $("glossary-overlay").addEventListener("click", (e) => {
       if (e.target === $("glossary-overlay")) setGlossaryOpen(false);
     });
@@ -2276,7 +2210,7 @@
         if (!data || typeof data !== "object" || !data.terms || typeof data.terms !== "object") {
           throw new Error("/glossary.json missing terms");
         }
-        state.glossary = { version: data.version || 0, terms: data.terms };
+        state.glossary = { version: data.version || 0, groups: data.groups || {}, terms: data.terms };
       })
       .catch((err) => {
         errors.push(String(err && err.message ? err.message : err));

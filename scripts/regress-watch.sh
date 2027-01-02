@@ -205,8 +205,9 @@ if os.path.isfile(os.path.join(web_root, "index.html")):
     with urllib.request.urlopen("http://127.0.0.1:%d/" % cli_port, timeout=4) as r:
         html = r.read().decode("utf-8")
     assert "GA Observer" in html and "/app.js" in html and "/style.css" in html
-    assert "/core.js" in html and html.index("/core.js") < html.index("/app.js")
-    assert "setting-language" in html and "glossary-panel" in html and "term-tooltip" in html
+    assert "/core.js" in html and "/glossary.js" in html and "/glossary-data.js" not in html
+    assert html.index("/core.js") < html.index("/glossary.js") < html.index("/app.js")
+    assert "setting-language" in html and "glossary-overlay" in html and "glossary-root" in html and "term-tooltip" in html
     assert "chart-overlay" in html and "chart-modal-canvas" in html and "chart-tooltip" in html
     win_a = re.search(r'<select id="setting-window">(.*?)</select>', html, re.S)
     win_b = re.search(r'<select id="chart-window">(.*?)</select>', html, re.S)
@@ -214,18 +215,34 @@ if os.path.isfile(os.path.join(web_root, "index.html")):
     assert re.findall(r'value="(\d+)"', win_a.group(1)) == re.findall(
         r'value="(\d+)"', win_b.group(1)
     ), "window select options differ"
+    with urllib.request.urlopen("http://127.0.0.1:%d/glossary.html" % cli_port, timeout=4) as r:
+        assert "text/html" in r.headers.get("Content-Type", ""), r.headers
+        gloss_html = r.read().decode("utf-8")
+    assert "GA Glossary" in gloss_html and "glossary-root" in gloss_html
+    assert gloss_html.index("core.js") < gloss_html.index("glossary-data.js") < gloss_html.index("glossary.js")
     with urllib.request.urlopen("http://127.0.0.1:%d/core.js" % cli_port, timeout=4) as r:
         core_js = r.read().decode("utf-8")
     assert "GAObserverCore" in core_js and "fmtRateMbps" in core_js
     assert "formatChartTime" in core_js and "nearestPointIndex" in core_js
+    assert "buildGlossaryView" in core_js and "glossaryGroupIds" in core_js
+    with urllib.request.urlopen("http://127.0.0.1:%d/glossary.js" % cli_port, timeout=4) as r:
+        assert "javascript" in r.headers.get("Content-Type", ""), r.headers
+        gloss_js = r.read().decode("utf-8")
+    assert "GAGlossary" in gloss_js and "glossary-panel" in gloss_js and "glossary-search" in gloss_js
+    assert "glossary-scope" in gloss_js and "glossary-standalone" in gloss_js
+    with urllib.request.urlopen("http://127.0.0.1:%d/glossary-data.js" % cli_port, timeout=4) as r:
+        assert "javascript" in r.headers.get("Content-Type", ""), r.headers
+        gloss_bundle = r.read().decode("utf-8")
+    assert "GA_GLOSSARY_DATA" in gloss_bundle
     with urllib.request.urlopen("http://127.0.0.1:%d/app.js" % cli_port, timeout=4) as r:
         js = r.read().decode("utf-8")
     assert "EventSource" in js and "prefers-color-scheme" in js
     assert "GAObserverCore" in js and "i18n.json" in js and "glossary.json" in js
     assert "openChartModal" in js and "updateChartTooltip" in js
+    assert "GAGlossary" in js and "glossary-root" in js
     with urllib.request.urlopen("http://127.0.0.1:%d/style.css" % cli_port, timeout=4) as r:
         css = r.read().decode("utf-8")
-    assert "font-mono" in css and "data-theme" in css
+    assert "font-mono" in css and "data-theme" in css and ".glossary-page" in css
 
     # i18n and glossary JSON are served by the observer with JSON MIME.
     def get_web_json(path):
@@ -235,6 +252,11 @@ if os.path.isfile(os.path.join(web_root, "index.html")):
 
     i18n = get_web_json("/i18n.json")
     glossary = get_web_json("/glossary.json")
+    match = re.search(r"window\.GA_GLOSSARY_DATA = (\{.*\});\s*\Z", gloss_bundle, re.S)
+    assert match, "glossary-data.js payload missing"
+    bundle = json.loads(match.group(1))
+    assert bundle.get("glossary") == glossary, "glossary-data.js is stale vs glossary.json"
+    assert bundle.get("i18n", {}).get("locales") == i18n.get("locales")
     locales = ("zh-CN", "en")
     assert i18n.get("version") == 1 and i18n.get("default") == "en", i18n
     assert set(locales) <= set(i18n.get("locales", [])), i18n.get("locales")
@@ -255,14 +277,42 @@ if os.path.isfile(os.path.join(web_root, "index.html")):
         ), key
     for key in re.findall(r'data-i18n(?:-placeholder)?="([^"]+)"', html):
         assert key in keys_en, "HTML i18n key missing: %s" % key
+    for source_name, source in (("app.js", js), ("glossary.js", gloss_js), ("glossary.html", gloss_html)):
+        for key in re.findall(r'\bt\("([A-Za-z0-9_.]+)"(?:,|\))', source):
+            assert key in keys_en, "%s i18n key missing: %s" % (source_name, key)
     for key in ("value.connecting", "value.idle"):
         assert key in keys_en, "dynamic status i18n key missing: %s" % key
+    for loc in locales:
+        for key in bundle.get("i18n", {}).get("messages", {}).get(loc, {}):
+            assert key in messages[loc], "bundle i18n key missing from i18n.json: %s" % key
+        for key in ("glossary.title", "glossary.search_placeholder", "glossary.scope.all", "theme.auto"):
+            assert key in bundle.get("i18n", {}).get("messages", {}).get(loc, {}), (loc, key)
 
-    assert glossary.get("version") == 1 and glossary.get("terms"), glossary.get("version")
+    assert glossary.get("version") == 2 and glossary.get("groups") and glossary.get("terms")
+    assert set(locales) <= set(glossary.get("locales", [])), glossary.get("locales")
+    groups = glossary["groups"]
+    kinds = {"snapshot", "log", "tools"}
+    orders = set()
+    for gid, group in groups.items():
+        assert group.get("kind") in kinds, gid
+        order = group.get("order")
+        assert isinstance(order, int) and not isinstance(order, bool) and order not in orders, gid
+        orders.add(order)
+        for field in ("title", "notes"):
+            if field not in group:
+                continue
+            obj = group.get(field)
+            assert isinstance(obj, dict), (gid, field)
+            for loc in locales:
+                assert isinstance(obj.get(loc), str) and obj[loc].strip(), (gid, field, loc)
     terms = glossary["terms"]
-    valid_groups = {"ui", "carrier", "link", "tcp", "relay", "fec", "other"}
     for key, term in terms.items():
-        assert term.get("group") in valid_groups, key
+        assert "group" not in term, key
+        term_groups = term.get("groups")
+        assert isinstance(term_groups, list) and term_groups, key
+        assert len(term_groups) == len(set(term_groups)), key
+        for gid in term_groups:
+            assert gid in groups, (key, gid)
         for field in ("name", "full", "help"):
             obj = term.get(field)
             assert isinstance(obj, dict), (key, field)
@@ -271,6 +321,19 @@ if os.path.isfile(os.path.join(web_root, "index.html")):
         for field in ("abbr", "unit"):
             if field in term:
                 assert isinstance(term[field], str) and term[field].strip(), (key, field)
+    for kind in kinds:
+        assert any(g.get("kind") == kind for g in groups.values()), kind
+    for gid in (
+        "log_loss", "log_cable", "log_proc", "log_fec", "log_link",
+        "log_entry", "log_relay", "log_tcp", "log_tools",
+    ):
+        assert gid in groups, gid
+        assert any(gid in t.get("groups", []) for t in terms.values()), gid
+    for gid, group in groups.items():
+        if group.get("kind") == "log":
+            assert any(gid in t.get("groups", []) for t in terms.values()), gid
+    assert "standard deviation" in terms["rtt_mdev_ms"]["help"]["en"].lower()
+    assert "标准差" in terms["rtt_mdev_ms"]["help"]["zh-CN"]
     detail_keys = []
     for block in re.findall(r"keys:\s*\[(.*?)\]", js, re.S):
         detail_keys += re.findall(r'"([a-z0-9_]+)"', block)
@@ -283,8 +346,11 @@ if os.path.isfile(os.path.join(web_root, "index.html")):
         "cpu_pct", "rss_bytes", "flows",
     ):
         assert key in terms, "glossary missing key: %s" % key
-    for key in re.findall(r'\bt\("([A-Za-z0-9_.]+)"(?:,|\))', js):
-        assert key in keys_en, "app.js i18n key missing: %s" % key
+    for key in (
+        "log_cable_dlv", "log_cable_vol", "log_fec_red", "log_fec_q",
+        "log_link_paused", "log_link_cong", "log_tools_dec", "log_tools_note",
+    ):
+        assert key in terms, "glossary missing log key: %s" % key
 
 # Auto-discovery: two client profiles plus their remote server entries.
 def all_instances():

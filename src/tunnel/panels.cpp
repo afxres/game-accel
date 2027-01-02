@@ -7,13 +7,13 @@
 
 namespace ga::tunnel {
 
-// 面板字段缩写 (日志全英文, 靠缩写压宽度; 对照表见 README.md 的"日志字段"一节):
-// rx 收包 dlv 交付 tx 发帧 bad 畸形 gso GRO 拆
-// loss 丢包 (pre-FEC) amp 倍率 red 冗余 blkmiss 对账失块 crit 关键
-// blk 出块 shard 片 fb 反馈 mchg 改 m rxblk 回向收到块 lost 丢块
-// auth 认证失败 simdrop 模拟丢片 assoc 关联 flows 流 up/down 上行/下行
-// noflow 无流 unresolved 解析失败 txfail/sendfail 发送失败 hold 流攒批 gap
-// 流间隔 retx 被标成重传的帧 retxB 这些帧的载荷字节 dup 收到的不推进高水位的段
+// 面板字段缩写 (日志全英文, 靠缩写压宽度; 对照表见 web/glossary.json 与
+// web/glossary.html): rx 收包 dlv 交付 tx 发帧 bad 畸形 gso GRO 拆 loss 丢包
+// (pre-FEC) amp 倍率 red 冗余 blkmiss 对账失块 crit 关键 blk 出块 shard 片 fb
+// 反馈 mchg 改 m rxblk 回向收到块 lost 丢块 auth 认证失败 simdrop 模拟丢片
+// assoc 关联 flows 流 up/down 上行/下行 noflow 无流 unresolved 解析失败
+// txfail/sendfail 发送失败 hold 流攒批 gap 流间隔 retx 被标成重传的帧 retxB
+// 这些帧的载荷字节 dup 收到的不推进高水位的段
 //
 // 用户真正要的那块面板: 丢包率, FEC 倍率, 以及"倍率为什么是这个值".
 // 全部取自累计计数器与平滑后的观测, 没有一个数是本地猜的瞬时值.

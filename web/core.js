@@ -75,9 +75,28 @@
     return entry ? locText(entry.help, order) : "";
   }
 
-  function glossarySearchText(key, entry) {
+  function escapeHtml(value) {
+    return String(value === null || value === undefined ? "" : value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function glossaryGroupIds(entry) {
+    if (!entry) return [];
+    if (Array.isArray(entry.groups)) {
+      return entry.groups.filter((g) => typeof g === "string" && g);
+    }
+    if (typeof entry.group === "string" && entry.group) return [entry.group];
+    return [];
+  }
+
+  function glossarySearchText(key, entry, extra) {
     const term = entry || {};
-    const parts = [key, term.abbr || "", term.unit || "", term.group || ""];
+    const parts = [key, term.abbr || "", term.unit || "", extra || ""];
+    for (const g of glossaryGroupIds(term)) parts.push(g);
     for (const field of ["name", "full", "help"]) {
       const obj = term[field];
       if (obj && typeof obj === "object") {
@@ -89,6 +108,79 @@
       }
     }
     return parts.join(" ").trim().toLowerCase();
+  }
+
+  function localizedFieldText(obj, order) {
+    if (!obj || typeof obj !== "object") return "";
+    const parts = [];
+    for (const loc of order || []) {
+      if (typeof obj[loc] === "string" && obj[loc]) parts.push(obj[loc]);
+    }
+    for (const loc of Object.keys(obj)) {
+      if (typeof obj[loc] === "string" && obj[loc] && parts.indexOf(obj[loc]) < 0) {
+        parts.push(obj[loc]);
+      }
+    }
+    return parts.join(" ");
+  }
+
+  function glossaryGroupTitle(groupId, glossary, order) {
+    const group = glossary && glossary.groups ? glossary.groups[groupId] : null;
+    return locText(group && group.title, order) || String(groupId || "other");
+  }
+
+  function glossaryGroupNotes(group, order) {
+    return group && group.notes ? locText(group.notes, order) : "";
+  }
+
+  function glossaryScopeMatches(kind, scope) {
+    if (!scope || scope === "all") return true;
+    return (kind || "snapshot") === scope;
+  }
+
+  function buildGlossaryView(glossary, query, scope, order) {
+    const terms = (glossary && glossary.terms) || {};
+    const groups = (glossary && glossary.groups) || {};
+    const ordered = Object.keys(groups)
+      .map((id) => Object.assign({ id: id }, groups[id]))
+      .sort((a, b) => {
+        const delta = (Number(a.order) || 0) - (Number(b.order) || 0);
+        return delta !== 0 ? delta : a.id.localeCompare(b.id);
+      });
+    const needle = String(query || "")
+      .trim()
+      .toLowerCase();
+    const buckets = new Map();
+    let matched = 0;
+    let total = 0;
+    for (const key of Object.keys(terms)) {
+      const entry = terms[key] || {};
+      const ids = glossaryGroupIds(entry).filter((id) => groups[id]);
+      const allowed = ids.filter((id) => glossaryScopeMatches(groups[id].kind, scope));
+      if (!allowed.length) continue;
+      total += 1;
+      if (needle) {
+        const extras = [];
+        for (const id of allowed) {
+          const group = groups[id];
+          extras.push(id, localizedFieldText(group.title, order), localizedFieldText(group.notes, order));
+        }
+        const text = glossarySearchText(key, entry, extras.join(" "));
+        if (text.indexOf(needle) < 0) continue;
+      }
+      matched += 1;
+      for (const id of allowed) {
+        if (!buckets.has(id)) buckets.set(id, []);
+        buckets.get(id).push(key);
+      }
+    }
+    const view = [];
+    for (const group of ordered) {
+      const keys = buckets.get(group.id);
+      if (!keys || !keys.length) continue;
+      view.push({ id: group.id, group: group, keys: keys });
+    }
+    return { groups: view, matched: matched, total: total };
   }
 
   function fmtRateMbps(mbps) {
@@ -313,11 +405,16 @@
     pickMessage,
     resolveLocale,
     locText,
+    escapeHtml,
     termName,
     termAbbr,
     termFull,
     termHelp,
+    glossaryGroupIds,
     glossarySearchText,
+    glossaryGroupTitle,
+    glossaryGroupNotes,
+    buildGlossaryView,
     fmtRateMbps,
     fmtBps,
     fmtPct,

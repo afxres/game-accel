@@ -1269,8 +1269,12 @@ void Daemon::handle_static(int fd, const std::string& path) {
   static constexpr StaticAsset kStaticAssets[] = {
       {"/", "index.html", "text/html; charset=utf-8"},
       {"/index.html", "index.html", "text/html; charset=utf-8"},
+      {"/glossary.html", "glossary.html", "text/html; charset=utf-8"},
       {"/app.js", "app.js", "application/javascript; charset=utf-8"},
       {"/core.js", "core.js", "application/javascript; charset=utf-8"},
+      {"/glossary.js", "glossary.js", "application/javascript; charset=utf-8"},
+      {"/glossary-data.js", "glossary-data.js",
+       "application/javascript; charset=utf-8"},
       {"/style.css", "style.css", "text/css; charset=utf-8"},
       {"/glossary.json", "glossary.json", "application/json; charset=utf-8"},
       {"/i18n.json", "i18n.json", "application/json; charset=utf-8"},

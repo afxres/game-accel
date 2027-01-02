@@ -59,7 +59,7 @@
 - ack 跳过洞, 只有有状态的全量观察者能识破. 这是刻意接受的取舍: ack 冻结是每个单包设备都能
   看出, 且持续几分钟的异常, ack 跳洞需要完整重组才成立.
 - 丢包率 p 来自 PING/PONG 带回的对端 `rx_frames` 与本端 `tx_frames` 对账:
-  `p = 1 - Δrx_peer / Δtx_self` (与 `floss` 共用样本窗口, 见 README.md 的"日志字段").
+  `p = 1 - Δrx_peer / Δtx_self` (与 `floss` 共用样本窗口, 字段口径见 `web/glossary.json` 的 `floss_pct` 词条).
   样本不足时保持 0; 此处 p 超过 50% 按 50% 封顶. 真正贴标签的比例
   是 p 的一半 (`kRetxScale`): 目标只是让观察者看到重传形状, 不复刻真 TCP 的 1:1 重传;
   减半后 seq 前进更平滑, 中高丢包下也不会让面板看起来像在刷重传. 高水位 ACK 始终生效.
@@ -214,7 +214,7 @@ m=3, 变成 4 x (20 + 64) = 336 B (28 倍) — 省头的前提是块里装的是
 PING/PONG 共用同一份 24 B 固定载荷 (小端), 字段依次为 `seq(8)` / `tns(8)` /
 `rx_frames(8)`. `rx_frames` 是本端累计收到的数据帧数; 对端拿它与自己的 `tx_frames`
 对账 (`p = 1 - Δrx_peer / Δtx_self`), 得到对端出方向的底层数据帧丢包率 (`floss`),
-采样窗口和有效条件见 README.md 的"日志字段"一节.
+采样窗口和有效条件见 `web/glossary.json` 的 `floss_pct` 词条与 `log_loss` 分组说明.
 **PONG 只原样回带 `seq` 与 `tns`** (`tns` 用于发起端算 RTT), `rx_frames` 必须换成应答方
 自己的累计值; 原样回带会让发起端把本地值当对端值, 丢包对账恒为 0. `seq = 0` 是 rekey
 确认帧, 不进心跳丢包统计. 载荷填充规则与线上总长见上文 `ga/3` 的说明.
@@ -1185,14 +1185,19 @@ JSON 快照, `ga-observer` 作为独立常驻进程采集指标/日志并提供�
 - **前端**: 原生 HTML/CSS/JS (无构建步骤/框架, 无外链 CDN), 静态文件安装到 `/opt/ga/web`, 直接读盘
   所以改前端无需重启 observer. 默认等宽字体, 字体族/字号, 亮暗/跟随系统主题, 宽度响应式布局
   都可配置并存 localStorage; 统一 UTF-8, 不再有 ASCII/Unicode 两套输出. 图表用 Canvas 绘制,
-  日志面板支持回溯/过滤/暂停/跟随. 界面文案在 `web/i18n.json` (zh-CN/en), 术语表在
-  `web/glossary.json` (按协议字段 key 索引 name/full/help/abbr/unit); 默认语言跟随浏览器
-  `navigator.language` 并回落英文, Settings 可切换并存 localStorage; 日志搜索支持子串与正则开关
-  (无效正则提示错误), 日志时间格式可选跟随浏览器/24 小时制/12 小时制. 指标卡片与图例用缩写,
-  DETAIL 以本地化名称为主副显 raw key; 术语帮助在悬浮/聚焦/点击时以 tooltip 弹出, 顶栏
-  Glossary 打开可搜索, 可按组展开的术语面板. 趋势图点击或右上角按钮打开大图, 悬浮在常规/大图
-  画布上显示十字线, 时间与各序列详细值. 纯函数抽在 `web/core.js` 供浏览器与 Node 共用;
-  开发期在 `web/` 内用 Node >= 20 + Prettier 格式与 `node:test` 单测, 只作用于 `web/` 且不部署.
+  日志面板支持回溯/过滤/暂停/跟随. 界面文案在 `web/i18n.json` (zh-CN/en), 终端日志字段, 离线工具
+  字段与 Web 面板指标统一收录在 `web/glossary.json` v2: `groups` 存分组 kind/order/双语标题与面板级
+  notes, `terms` 按稳定 ID 索引, 每条带 `groups` 数组与双语 name/full/help, 可选 abbr/unit, 同一
+  概念可跨组共享; 默认语言跟随浏览器 `navigator.language` 并回落英文, Settings 可切换并存
+  localStorage; 日志搜索支持子串与正则开关 (无效正则提示错误), 日志时间格式可选跟随浏览器/24 小时制/
+  12 小时制. 指标卡片与图例用缩写, DETAIL 以本地化名称为主副显 raw key; 术语帮助在悬浮/聚焦/点击时
+  以 tooltip 弹出. 术语表渲染抽成共享控件 `web/glossary.js` (`window.GAGlossary.mount`), 顶栏
+  Glossary 弹层与独立页面 `web/glossary.html` 复用同一控件与数据; 独立页面支持搜索, 分组折叠,
+  范围筛选 (全部/面板指标/日志字段/离线工具) 与语言/主题切换, 由生成物 `web/glossary-data.js` 内联
+  术语和控件文案, 不依赖 fetch 或 ES module, 可直接以 `file://` 双击离线打开; `ga-observer` 也提供
+  `/glossary.html`. 趋势图点击或右上角按钮打开大图, 悬浮在常规/大图画布上显示十字线, 时间与各序列
+  详细值. 纯函数抽在 `web/core.js` 供浏览器与 Node 共用; 开发期在 `web/` 内用 Node >= 20 + Prettier
+  格式与 `node:test` 单测, `web/tools/embed-glossary.js` 生成/校验离线数据包, 只作用于 `web/` 且不部署.
 - **ga-tui**: 独立终端前端可执行, 只通过 `ga-observer` HTTP API 取 `/api/instances` /
   `snapshot` / `history`, 不直接读 monitor.sock; 恢复旧 TUI 的 OVERVIEW / FOCUS / CHART /
   DETAIL 渲染层 (放在 `src/observer/tui/`, 去掉 peer loss 图表与字段, 历史曲线按 observer

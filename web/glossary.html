@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>GA Glossary</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body class="glossary-page-body">
+    <main id="glossary-root"></main>
+    <script src="core.js"></script>
+    <script src="glossary-data.js"></script>
+    <script src="glossary.js"></script>
+    <script>
+      (function () {
+        "use strict";
+        const core = window.GAObserverCore;
+        const data = window.GA_GLOSSARY_DATA;
+        if (!core || !data || !data.glossary || !data.i18n) {
+          document.getElementById("glossary-root").innerHTML =
+            '<div class="empty-state">Failed to load glossary data (glossary-data.js). Run: cd web && npm run glossary:generate</div>';
+          return;
+        }
+        const STORAGE_KEY = "ga-observer-settings";
+        let saved = {};
+        try {
+          const raw = window.localStorage.getItem(STORAGE_KEY);
+          if (raw) saved = JSON.parse(raw) || {};
+        } catch (_) {}
+        let languagePref = ["auto", "zh-CN", "en"].indexOf(saved.language) >= 0 ? saved.language : "auto";
+        let themePref = ["auto", "light", "dark"].indexOf(saved.theme) >= 0 ? saved.theme : "auto";
+        let locale = "en";
+        let messages = data.i18n.messages || {};
+        const locales =
+          Array.isArray(data.i18n.locales) && data.i18n.locales.length ? data.i18n.locales : ["zh-CN", "en"];
+        const defaultLocale = typeof data.i18n.default === "string" ? data.i18n.default : "en";
+
+        function localeOrder() {
+          const list = [locale];
+          for (const loc of locales) {
+            if (list.indexOf(loc) < 0) list.push(loc);
+          }
+          return list;
+        }
+
+        function t(key, vars, fallback) {
+          const msg = core.pickMessage(messages, localeOrder(), key);
+          if (msg === null) return fallback !== undefined ? fallback : key;
+          return core.interpolate(msg, vars);
+        }
+
+        function applyTheme() {
+          let resolved = themePref;
+          if (themePref === "auto") {
+            resolved =
+              window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+          }
+          document.documentElement.setAttribute("data-theme", resolved);
+        }
+
+        function savePrefs() {
+          try {
+            saved.theme = themePref;
+            saved.language = languagePref;
+            window.localStorage.setItem(STORAGE_KEY, JSON.stringify(saved));
+          } catch (_) {}
+        }
+
+        function refresh() {
+          const nav = String((navigator.languages && navigator.languages[0]) || navigator.language || "");
+          locale = core.resolveLocale(languagePref, nav, locales, defaultLocale, Object.keys(messages).length > 0);
+          document.documentElement.setAttribute("lang", locale);
+          applyTheme();
+          document.title = t("glossary.page_title", null, "GA Glossary");
+          controller.update({
+            glossary: data.glossary,
+            t: t,
+            localeOrder: localeOrder(),
+            language: languagePref,
+            theme: themePref,
+          });
+        }
+
+        const controller = window.GAGlossary.mount(document.getElementById("glossary-root"), {
+          mode: "page",
+          glossary: data.glossary,
+          t: t,
+          localeOrder: localeOrder(),
+          language: languagePref,
+          theme: themePref,
+          onLanguageChange: function (value) {
+            languagePref = value;
+            savePrefs();
+            refresh();
+          },
+          onThemeChange: function (value) {
+            themePref = value;
+            savePrefs();
+            refresh();
+          },
+        });
+        if (window.matchMedia) {
+          const mq = window.matchMedia("(prefers-color-scheme: dark)");
+          if (mq.addEventListener) {
+            mq.addEventListener("change", function () {
+              if (themePref === "auto") applyTheme();
+            });
+          }
+        }
+        window.addEventListener("languagechange", function () {
+          if (languagePref === "auto") refresh();
+        });
+        refresh();
+      })();
+    </script>
+  </body>
+</html>

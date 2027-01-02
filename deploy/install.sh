@@ -77,7 +77,8 @@ install -m755 "$SELF_DIR/run-tui.sh" "$DEST/run-tui.sh"
 install -m644 "$SELF_DIR/ga-observer.service" "$DEST/ga-observer.service"
 install -d -m755 "$DEST/web"
 if [[ -f "$ROOT/web/index.html" ]]; then
-  install -m644 "$ROOT/web/index.html" "$ROOT/web/app.js" "$ROOT/web/core.js" \
+  install -m644 "$ROOT/web/index.html" "$ROOT/web/glossary.html" "$ROOT/web/app.js" \
+    "$ROOT/web/core.js" "$ROOT/web/glossary.js" "$ROOT/web/glossary-data.js" \
     "$ROOT/web/style.css" "$ROOT/web/glossary.json" "$ROOT/web/i18n.json" \
     "$DEST/web/"
 else

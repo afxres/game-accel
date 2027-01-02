@@ -39,8 +39,10 @@ JSON 解析, 日志环与文件 tail, `tests/test_observer_remote.cpp` 用本地
 实例自动发现, 曲线/日志缓存, HTTP/SSE API, 以及客户 observer 经 ga TCP 流 (SOCKS5
 CONNECT) 取服务端 observer 的指标和日志. 前端为 `web/` 下的原生静态文件 (缺失时回归
 跳过静态页面断言, 仍覆盖全部后端接口), 提供后回归覆盖 `/core.js` / `/app.js` / `/style.css`
-可访问, `i18n.json` / `glossary.json` 的 JSON MIME 与结构 (双语文案 key/占位符对齐, DETAIL
-字段全部有术语条目) 以及页面关键配置/主题/字体标记.
+可访问, `i18n.json` / `glossary.json` 的 JSON MIME 与结构 (双语文案 key/占位符对齐, 统一术语表
+groups/terms schema, DETAIL 与日志/离线字段全部有术语条目), `glossary.html` / `glossary.js` /
+`glossary-data.js` 的静态访问与 MIME, `glossary-data.js` 与 `glossary.json`/`i18n.json` 同步, 以及
+页面关键配置/主题/字体标记.
 
 `tests/test_tui_render*.cpp` 覆盖从旧 TUI 恢复并移除 peer loss 后的渲染层,
 `tests/test_tui_client.cpp` 覆盖 `ga-tui` 的 URL/HTTP/观察者 JSON 解析; `regress-watch`
@@ -49,8 +51,9 @@ CONNECT) 取服务端 observer 的指标和日志. 前端为 `web/` 下的原生
 
 `web/` 的格式化与 JS 单测用 Node >= 20 (不参与 `ga`/`ga-observer` 构建, 运行和部署也不需要
 Node, 且 Node 只作用于 `web/` 目录): 首次或 `web/package-lock.json` 变化后执行
-`cd web && npm ci`, 然后 `cd web && npm run check`; 只格式化执行 `cd web && npm run format`
-或根目录 `bash scripts/check-web.sh --fix`. `scripts/check-web.sh` 已加入
+`cd web && npm ci`, 然后 `cd web && npm run check` (含 `glossary:check` 生成物漂移校验); 只格式化
+执行 `cd web && npm run format`, 重新生成离线术语表数据执行 `cd web && npm run glossary:generate`,
+或根目录 `bash scripts/check-web.sh --fix` (先生成再格式化). `scripts/check-web.sh` 已加入
 `scripts/regress-all.sh quick`, 缺 Node/npm 或 `web/node_modules` 会直接失败.
 
 ### 1.2 跨机构建 (钉 ABI)
@@ -259,7 +262,7 @@ sudo ga watch --once --recent-average --socket /run/ga-server/monitor.sock  # --
 日志从 journald (`ga-client@<profile>` / `ga-server`) 读取; 观察者以 `ga` 用户运行并加入
 `systemd-journal` 组, 失败不影响隧道数据面.
 
-`README.md` 的"日志字段"一节是面板缩写对照表; `[socks5]` / `[forward]` / `[relay]` 行的 `trunc` 非 0
+字段口径统一见 `web/glossary.json` (独立页面 `web/glossary.html`); `[socks5]` / `[forward]` / `[relay]` 行的 `trunc` 非 0
 说明有超长包被丢弃 (入口/回包超过 1500 B, 或直通记录层 `seal()` 拒绝明文 >1400 B 即应用载荷 >=1390 B);
 `[CABLE]` 行的 `trunc` 只在 UDP 分支出现, 统计线缆接收超长, 不是链路坏了.
 

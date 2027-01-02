@@ -72,18 +72,118 @@ test("locText and glossary term helpers pick localized fields", () => {
 
 test("glossarySearchText indexes key, metadata and all locales", () => {
   const entry = {
-    group: "carrier",
+    groups: ["carrier", "log_loss"],
     abbr: "HBLOSS",
     unit: "%",
     name: { "zh-CN": "心跳丢包", en: "Heartbeat loss" },
     full: { "zh-CN": "心跳窗口丢包率", en: "Heartbeat-window packet loss rate" },
     help: { "zh-CN": "最近窗口内 PING/PONG 对账.", en: "PING/PONG accounting." },
   };
-  const text = core.glossarySearchText("hbloss_pct", entry);
-  for (const needle of ["hbloss_pct", "hbloss", "carrier", "%", "心跳丢包", "heartbeat-window", "pong"]) {
+  const text = core.glossarySearchText("hbloss_pct", entry, "loss & latency");
+  for (const needle of [
+    "hbloss_pct",
+    "hbloss",
+    "carrier",
+    "log_loss",
+    "loss & latency",
+    "%",
+    "心跳丢包",
+    "heartbeat-window",
+    "pong",
+  ]) {
     assert.ok(text.includes(needle), needle);
   }
   assert.equal(core.glossarySearchText("plain_key", null), "plain_key");
+  const legacy = { group: "ui", name: "Name" };
+  assert.ok(core.glossarySearchText("k", legacy).includes("ui"));
+  assert.deepEqual(core.glossaryGroupIds(legacy), ["ui"]);
+  assert.deepEqual(core.glossaryGroupIds(entry), ["carrier", "log_loss"]);
+  assert.deepEqual(core.glossaryGroupIds(null), []);
+});
+
+test("buildGlossaryView orders groups, filters by scope/query and shares terms", () => {
+  const glossary = {
+    version: 2,
+    groups: {
+      log_loss: {
+        kind: "log",
+        order: 20,
+        title: { "zh-CN": "丢包与延迟", en: "Loss & latency" },
+        notes: { "zh-CN": "面板说明", en: "Panel notes" },
+      },
+      carrier: { kind: "snapshot", order: 10, title: { "zh-CN": "线缆与丢包", en: "Cable & loss" } },
+      log_tools: { kind: "tools", order: 30, title: { "zh-CN": "离线工具", en: "Offline tools" } },
+      log_cable: { kind: "log", order: 40, title: { "zh-CN": "线缆", en: "Cable" } },
+    },
+    terms: {
+      rloss_pct: {
+        groups: ["carrier", "log_loss"],
+        abbr: "rloss",
+        name: { "zh-CN": "片级丢失率", en: "Shard loss" },
+        full: { "zh-CN": "片级丢失率", en: "Shard loss" },
+        help: { "zh-CN": "原始丢包.", en: "Raw loss." },
+      },
+      log_tools_note: {
+        groups: ["log_tools"],
+        abbr: "note",
+        name: { "zh-CN": "表尾备注", en: "Table note" },
+        full: { "zh-CN": "表尾备注", en: "Table note" },
+        help: { "zh-CN": "备注.", en: "Note." },
+      },
+      log_cable_rx: {
+        groups: ["log_cable"],
+        abbr: "rx",
+        name: { "zh-CN": "收包", en: "RX" },
+        full: { "zh-CN": "收包", en: "RX" },
+        help: { "zh-CN": "收包数.", en: "Packets." },
+      },
+    },
+  };
+  const order = ["zh-CN", "en"];
+  const all = core.buildGlossaryView(glossary, "", "all", order);
+  assert.equal(all.matched, 3);
+  assert.equal(all.total, 3);
+  assert.deepEqual(
+    all.groups.map((g) => g.id),
+    ["carrier", "log_loss", "log_tools", "log_cable"]
+  );
+  assert.deepEqual(all.groups[0].keys, ["rloss_pct"]);
+  assert.deepEqual(all.groups[1].keys, ["rloss_pct"]);
+
+  const logOnly = core.buildGlossaryView(glossary, "", "log", order);
+  assert.equal(logOnly.matched, 2);
+  assert.equal(logOnly.total, 2);
+  assert.deepEqual(
+    logOnly.groups.map((g) => g.id),
+    ["log_loss", "log_cable"]
+  );
+
+  const tools = core.buildGlossaryView(glossary, "note", "tools", order);
+  assert.equal(tools.matched, 1);
+  assert.equal(tools.total, 1);
+  assert.deepEqual(
+    tools.groups.map((g) => g.id),
+    ["log_tools"]
+  );
+
+  const byNotes = core.buildGlossaryView(glossary, "panel notes", "log", order);
+  assert.equal(byNotes.matched, 1);
+  assert.deepEqual(
+    byNotes.groups.map((g) => g.id),
+    ["log_loss"]
+  );
+
+  assert.equal(core.glossaryGroupTitle("carrier", glossary, order), "线缆与丢包");
+  assert.equal(core.glossaryGroupTitle("missing", glossary, order), "missing");
+  assert.equal(core.glossaryGroupTitle("carrier", glossary, ["en"]), "Cable & loss");
+  assert.equal(core.glossaryGroupNotes(glossary.groups.log_loss, order), "面板说明");
+  assert.equal(core.glossaryGroupNotes(glossary.groups.carrier, order), "");
+});
+
+test("escapeHtml encodes markup-sensitive characters", () => {
+  assert.equal(core.escapeHtml('<a href="x">&\'</a>'), "&lt;a href=&quot;x&quot;&gt;&amp;&#39;&lt;/a&gt;");
+  assert.equal(core.escapeHtml(null), "");
+  assert.equal(core.escapeHtml(0), "0");
 });
 
 test("formatting helpers cover units, invalid values and durations", () => {
