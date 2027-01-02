@@ -112,6 +112,8 @@ socks-udp 同时比对面板与 netem 设定, 两边都在骗人的时候才会�
   截断, `seal()` 返回 false, `send` 返回值没人看, 面板整段被 `if` 关掉. 要么计数, 要么打印,
   两个都不做的路径等于不存在.
 - 配置永不 `source` (`deploy/lib.sh` 只做字面解析). 给 conf 加一行不该等于给代码执行权.
+- **重复字符串扫描 (仅警告)**: 找适合提取公共常量的重复字面量, 跑 `bash scripts/scan-string-dupes.sh`
+  (默认扫 `src/`, 支持 `--min-count` / `--min-len` / `--min-files` 与显式路径). 结果只输出警告, 脚本不因命中退出非 0.
 
 ## 3. 文档纪律
 

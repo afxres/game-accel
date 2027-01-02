@@ -44,6 +44,13 @@ constexpr int kRetryIntervalMs = 2000;
 constexpr int kSseHeartbeatMs = 15000;
 constexpr int kMaxHttpClients = 64;
 
+constexpr const char* kMimeHtml = "text/html; charset=utf-8";
+constexpr const char* kMimeJs = "application/javascript; charset=utf-8";
+constexpr const char* kMimeCss = "text/css; charset=utf-8";
+constexpr const char* kMimeJson = "application/json; charset=utf-8";
+constexpr const char* kNotFound = "not found";
+constexpr const char* kUnknownInstance = "unknown instance";
+
 volatile sig_atomic_t g_stop = 0;
 
 void on_signal(int /*sig*/) { g_stop = 1; }
@@ -1225,7 +1232,7 @@ void Daemon::respond(HttpConn* c, int status, const std::string& content_type,
 }
 
 void Daemon::respond_json(HttpConn* c, int status, const json& j) {
-  respond(c, status, "application/json; charset=utf-8", j.dump());
+  respond(c, status, kMimeJson, j.dump());
 }
 
 void Daemon::respond_error(HttpConn* c, int status, const std::string& msg) {
@@ -1267,17 +1274,16 @@ void Daemon::handle_static(int fd, const std::string& path) {
     const char* mime;
   };
   static constexpr StaticAsset kStaticAssets[] = {
-      {"/", "index.html", "text/html; charset=utf-8"},
-      {"/index.html", "index.html", "text/html; charset=utf-8"},
-      {"/glossary.html", "glossary.html", "text/html; charset=utf-8"},
-      {"/app.js", "app.js", "application/javascript; charset=utf-8"},
-      {"/core.js", "core.js", "application/javascript; charset=utf-8"},
-      {"/glossary.js", "glossary.js", "application/javascript; charset=utf-8"},
-      {"/glossary-data.js", "glossary-data.js",
-       "application/javascript; charset=utf-8"},
-      {"/style.css", "style.css", "text/css; charset=utf-8"},
-      {"/glossary.json", "glossary.json", "application/json; charset=utf-8"},
-      {"/i18n.json", "i18n.json", "application/json; charset=utf-8"},
+      {"/", "index.html", kMimeHtml},
+      {"/index.html", "index.html", kMimeHtml},
+      {"/glossary.html", "glossary.html", kMimeHtml},
+      {"/app.js", "app.js", kMimeJs},
+      {"/core.js", "core.js", kMimeJs},
+      {"/glossary.js", "glossary.js", kMimeJs},
+      {"/glossary-data.js", "glossary-data.js", kMimeJs},
+      {"/style.css", "style.css", kMimeCss},
+      {"/glossary.json", "glossary.json", kMimeJson},
+      {"/i18n.json", "i18n.json", kMimeJson},
   };
   const StaticAsset* asset = nullptr;
   for (const StaticAsset& entry : kStaticAssets) {
@@ -1287,7 +1293,7 @@ void Daemon::handle_static(int fd, const std::string& path) {
     }
   }
   if (asset == nullptr) {
-    respond_error(c, 404, "not found");
+    respond_error(c, 404, kNotFound);
     return;
   }
   const std::string full = opts_.web_root + "/" + asset->file;
@@ -1480,7 +1486,7 @@ void Daemon::handle_api(int fd, const HttpRequest& req, std::int64_t now_ms) {
     parts.erase(parts.begin());
   }
   if (parts.empty()) {
-    respond_error(c, 404, "not found");
+    respond_error(c, 404, kNotFound);
     return;
   }
   if (parts.size() == 1 && parts[0] == "meta") {
@@ -1498,7 +1504,7 @@ void Daemon::handle_api(int fd, const HttpRequest& req, std::int64_t now_ms) {
     return;
   }
   if (parts.size() < 3 || parts[0] != "instances") {
-    respond_error(c, 404, "not found");
+    respond_error(c, 404, kNotFound);
     return;
   }
   const std::string id = parts[1];
@@ -1508,7 +1514,7 @@ void Daemon::handle_api(int fd, const HttpRequest& req, std::int64_t now_ms) {
       tail == "logs" && parts.size() >= 4 && parts[3] == "stream";
   if (tail == "stream" && parts.size() == 3) {
     if (!is_remote && instances_.find(id) == instances_.end()) {
-      respond_error(c, 404, "unknown instance");
+      respond_error(c, 404, kUnknownInstance);
       return;
     }
     begin_sse(c, id, false, 0, now_ms);
@@ -1516,7 +1522,7 @@ void Daemon::handle_api(int fd, const HttpRequest& req, std::int64_t now_ms) {
   }
   if (is_logs_stream && parts.size() == 4) {
     if (!is_remote && instances_.find(id) == instances_.end()) {
-      respond_error(c, 404, "unknown instance");
+      respond_error(c, 404, kUnknownInstance);
       return;
     }
     const long long after_ll = query_int(req, "after", 0);
@@ -1533,7 +1539,7 @@ void Daemon::handle_api(int fd, const HttpRequest& req, std::int64_t now_ms) {
                       r.error.empty() ? "no remote snapshot yet" : r.error);
         return;
       }
-      respond(c, 200, "application/json; charset=utf-8", r.snap_json);
+      respond(c, 200, kMimeJson, r.snap_json);
       return;
     }
     if (tail == "history") {
@@ -1582,12 +1588,12 @@ void Daemon::handle_api(int fd, const HttpRequest& req, std::int64_t now_ms) {
       respond_json(c, 200, j);
       return;
     }
-    respond_error(c, 404, "not found");
+    respond_error(c, 404, kNotFound);
     return;
   }
   const auto lit = instances_.find(id);
   if (lit == instances_.end()) {
-    respond_error(c, 404, "unknown instance");
+    respond_error(c, 404, kUnknownInstance);
     return;
   }
   const LocalInstance& inst = lit->second;
@@ -1597,7 +1603,7 @@ void Daemon::handle_api(int fd, const HttpRequest& req, std::int64_t now_ms) {
                     inst.error.empty() ? "no snapshot yet" : inst.error);
       return;
     }
-    respond(c, 200, "application/json; charset=utf-8", inst.snap_json);
+    respond(c, 200, kMimeJson, inst.snap_json);
     return;
   }
   if (tail == "history") {
@@ -1646,7 +1652,7 @@ void Daemon::handle_api(int fd, const HttpRequest& req, std::int64_t now_ms) {
     respond_json(c, 200, j);
     return;
   }
-  respond_error(c, 404, "not found");
+  respond_error(c, 404, kNotFound);
 }
 
 void Daemon::handle_http_request(int fd, HttpRequest* req,
