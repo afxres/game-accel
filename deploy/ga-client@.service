@@ -3,10 +3,8 @@ Description=ga tunnel client (profile %i)
 After=network-online.target
 Wants=network-online.target
 
-# 客户端最常见的一次失败是"服务端还没起来 / 正在重启", 那是暂时的.
-# systemd 默认 5 次 / 10 秒的启动限流会把它锁成 failed 并**不再重试** —
-# 服务端回来了, 客户端却永远不回来. 这正是隧道客户端最不该有的行为,
-# 所以关掉限流: 只要没被 stop, 就一直按 RestartSec 重试.
+# 客户端关闭启动限流: 服务端暂时未起是常态, 被锁成 failed 后永不重试是最不该有的行为.
+# systemd 默认 5 次 / 10 秒, 客户端单元必须设为 0; 服务端保留默认值.
 StartLimitIntervalSec=0
 
 [Service]
@@ -14,7 +12,7 @@ Type=simple
 User=ga
 Group=ga
 WorkingDirectory=/opt/ga
-# %i is the profile name; each profile exposes its own monitor socket.
+# 本机 monitor.sock 目录: ga-observer / ga watch --once 从这里读.
 RuntimeDirectory=ga-client-%i
 RuntimeDirectoryMode=0750
 # %i 是 profile 名: 配置, 密钥, 防火墙名字都按它分开 (见 run.sh).

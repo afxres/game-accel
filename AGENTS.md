@@ -30,6 +30,7 @@
 | `bash scripts/check-secrets.sh` | 真实 IP, 真实主机名, 邮箱, 家目录, 私钥 | 换代号或文档保留段, 见"脱敏"一节; `--report-only` 只在脱敏进行中临时用 |
 | `bash scripts/check-text.sh` | 全角标点, `——`, 中英接缝与 `)` 后缺空格, `)(` 相邻, 同级列表项之间的空行与 marker 不一致 (散文, 注释, `ga --help` 输出; 代码块与行内代码豁免) | 换半角标点, 接缝处补一个空格, 列表收紧 |
 | `bash scripts/check-dns.sh` | `src/` 内出现 glibc `getaddrinfo` | 域名解析统一走 `net/dns_resolver` 的 c-ares (`ares_getaddrinfo` 不算) |
+| `bash scripts/check-deploy-templates.sh` | `deploy/` 服务端与客户端模板的公共章节顺序, 公共键顺序/章节/默认值, 角色专属键与读取点, systemd 单元公共指令顺序与取值 | 按报告调整模板; 键名以 `deploy/run.sh` / `run-observer.sh` 的读取点为准 |
 | `bash scripts/check-web.sh` | `web/` 下 JS/HTML/CSS/JSON 的 Prettier 格式, JS 语法 (`node --check`), `glossary.json` schema, `glossary-data.js` 生成物漂移与 `node:test` 单测; Node 只服务 `web/`, 缺 Node/npm 或 `web/node_modules` 退出 2 | 跑 `bash scripts/check-web.sh --fix` (会先重新生成 `glossary-data.js` 再格式化); 首次先装 Node >= 20 并 `cd web && npm ci` |
 
 ### 按改动面追加的回归

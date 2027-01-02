@@ -1,11 +1,24 @@
-# ga-observer 服务端内部端点配置. 只监听回环, 供客户端 observer 经 ga 隧道访问,
-# 不要把 OBSERVER_LISTEN 改成公网地址.
+# ga-observer 服务端内部端点配置. 每行 KEY=VALUE, 值里不得有空格.
+# 服务端 observer 只采集本机 ga-server 的 monitor.sock 与 journald 日志; 只监听回环,
+# 供客户端 observer 经 ga 隧道访问, 不要把 OBSERVER_LISTEN 改成公网地址.
+
+# ── 监听与历史 ──────────────────────────────────────────────────────────────
+# 监听地址与端口. 服务端默认 127.0.0.1:4043, 只监听回环; 客户端模板监听 0.0.0.0:8080.
 OBSERVER_LISTEN=127.0.0.1:4043
 
-# 服务端 observer 只负责本机 ga-server 的 monitor.sock 与 journald 日志.
-OBSERVER_REMOTE_PORT=4043
+# 曲线历史缓存时长 (秒), 默认 600, 决定页面打开时最多能回看多久.
 OBSERVER_HISTORY_S=600
+# 每个实例保留的日志行数.
 OBSERVER_LOG_LINES=2000
+# 静态前端目录; 留空由 run-observer.sh 指向安装目录下的 web/.
 # OBSERVER_WEB_ROOT=/opt/ga/web
-# 开启后客户端 observer 必须配同值的 OBSERVER_REMOTE_TOKEN, 否则远端拉取返回 401.
+
+# ── 远端端口 ────────────────────────────────────────────────────────────────
+# 服务端 observer 的监听端口, 与客户端 observer 的 OBSERVER_REMOTE_PORT 对应;
+# 两端保持一致 (本机 OBSERVER_LISTEN 的端口).
+OBSERVER_REMOTE_PORT=4043
+
+# ── 只读 API token ──────────────────────────────────────────────────────────
+# 开启后客户端 observer 必须配同值的 OBSERVER_REMOTE_TOKEN, 否则远端拉取返回 401;
+# 浏览器用 ?token=<value> 访问. 留空 = 不校验.
 # OBSERVER_TOKEN=

@@ -3,15 +3,22 @@
 
 ROLE=server
 
+# ── 连接与密钥 ──────────────────────────────────────────────────────────────
 # 监听端口. 客户端 PEER 指向这个端口; 它的本地源端口由客户端自己的
 # LOCAL_PORT 决定 (不要相同).
 LISTEN=4042
+# 监听地址; 默认 0.0.0.0.
 BIND=0.0.0.0
 
 # 相对路径按本目录解析, 整目录搬家不用改这里.
 PSK_FILE=psk
 
-# 出口中继: 把信封投递给真实目标. 不用可设 0.
+# 上游 DNS 服务器 (两端共用, 逗号分隔); 未指定时只查 8.8.8.8,1.1.1.1,
+# 不读系统 resolv.conf / hosts.
+# DNS_SERVERS=8.8.8.8,1.1.1.1
+
+# ── 出口中继 (可选) ────────────────────────────────────────────────────────
+# 把信封投递给真实目标. 不用可设 0.
 RELAY=1
 # 中继流量的块类别由**客户端**在握手里决定 (客户端看到的是业务类型, 服务端
 # 只看得到信封). 这里不配 RELAY_CLASS, 配了 run.sh 会拒绝启动.
@@ -22,22 +29,22 @@ RELAY=1
 # RELAY_BIND6=::
 # 出口侧域名解析族偏好: v4 (默认, 先 A 再 AAAA 回退) 或 v6 (先 AAAA 再 A).
 # RELAY_DNS_PREFER=v4
-# 上游 DNS 服务器 (两端共用, 逗号分隔); 未指定时只查 8.8.8.8,1.1.1.1,
-# 不读系统 resolv.conf / hosts.
-# DNS_SERVERS=8.8.8.8,1.1.1.1
 
 # ── TCP 流代理 (可选) ──────────────────────────────────────────────────────
-# 打开 --tcp (需 RELAY=1): 接受客户端 SOCKS5 CONNECT 与 --tcp-forward 的
+# 打开 --tcp (需 RELAY=1): 接受客户端 SOCKS5 CONNECT 与 TCP_FORWARD_N 的
 # TCP 流帧, 出口连真实 TCP 目标; 流帧走记录层, 不经过 FEC.
 # TCP=1
 # TCP_MAX_STREAMS=96
 # TCP_IDLE_MS=1200000
 # TCP_RATE_KBPS=0
 
-# FEC 由客户端配置, 服务端纯跟随: 是否启用块层, k/m 上限, 片长都写在握手
-# 的会话选项里, 服务端只做校验 (非法即拒绝会话) 与夹住 (超出硬上限时回显
-# 实际值). 所以这里没有 FEC= / FEC_K= / FEC_M= / FEC_TARGET= / INTERLEAVE= / FB_MS= / CRIT_GAP_MS=.
+# ── FEC (客户端策略, 服务端跟随握手) ───────────────────────────────────────
+# 块层是否启用, k/m 上限, 片长, 交织与校验片间隔都由客户端在握手的会话选项里
+# 决定, 服务端只做校验 (非法即拒绝会话) 与夹住 (超出硬上限时回显实际值).
+# 所以这里没有 FEC= / FEC_K= / FEC_M= / FEC_TARGET= / INTERLEAVE= / FB_MS= / CRIT_GAP_MS=.
+# 配了 run.sh 会拒绝启动; 客户端对应配置见 ga-client.conf.example 的 FEC 一节.
 
+# ── 采样, 判活与周期日志 ───────────────────────────────────────────────────
 # 采样/watch 快照周期默认 min(STATS_MS, LOG_MS), 周期日志默认 10s; 判活超时默认 idle 15s
 # (纯探测/回显 1s PING, 整形/中继/TCP 10Hz PING, 超过 idle 没有认证帧才判死).
 # 服务端 idle 同时是 worker 等 SYN 的时长与认领槽的保留时长; 客户端据此判对端失联.
@@ -52,19 +59,21 @@ RELAY=1
 # 路径探测速率上限 (kbps, 0 = 不设上限, 默认 200 Mbps); UDP stream 与 TCP
 # 共用同一份探测速率, 两端需同值.
 # PROBE_MAX_KBPS=200000
-# ga-observer / `ga watch --once` monitor socket; default
-# /run/ga-server/monitor.sock; off disables.
+# ga-observer / `ga watch --once` 读取的本地 monitor socket; 默认
+# /run/ga-server/monitor.sock; 写 off 关闭.
 # WATCH_SOCKET=off
 
+# ── UDP 流表 ────────────────────────────────────────────────────────────────
 # UDP 流表上限 (默认 96, 两端各自限制, 建议两端配同值). 超过后所有流
 # (含客户端 UDP_FORWARD_N 产生的) 按 LRU 淘汰; 与 TCP_MAX_STREAMS 各自独立.
 # UDP_MAX_FLOWS=96
 # 流表的空闲回收 (默认 600s). 两端各扫自己那张表, 判定规则必须一致:
 # 一端先回收就会出现"我还在用, 你已经删了"的重建, 源端口随之改变.
-# 服务端 LRU 只在表满 96 时挤掉旧流, 没有新流时出口 socket 会挂在 RELAY_BIND4
+# 服务端 LRU 只在表满时挤掉旧流, 没有新流时出口 socket 会挂在 RELAY_BIND4/6
 # (回环目标为 127.0.0.1 / ::1) 上, TTL 收掉的是这种残留; 别把它当安全边界, 也别调到秒级.
 # FLOW_TTL_MS=600000
 
+# ── 服务端 worker 池 ────────────────────────────────────────────────────────
 # 并发客户端上限 (1..64). 服务完一个客户端会回池子复用, 不是累计上限.
 WORKERS=8
 

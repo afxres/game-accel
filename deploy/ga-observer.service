@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 User=ga
 Group=ga
-# Read ga-client@*/ga-server logs from journald.
+# 从 journald 读取 ga-client@*/ga-server 日志.
 SupplementaryGroups=systemd-journal
 WorkingDirectory=/opt/ga
 ExecStart=/opt/ga/run-observer.sh

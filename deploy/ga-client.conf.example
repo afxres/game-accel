@@ -1,15 +1,13 @@
 # ga 客户端配置. 每行 KEY=VALUE, 值里不得有空格; # 之后是注释.
-# 目录形态同服务端; 密钥 psk 必须和服务端那个文件**逐字节相同**.
+# 目录内自包含: 二进制 bin/ga, 密钥 psk, 本配置, 防火墙规则模板, run.sh.
+# 密钥 psk 必须和服务端那个文件**逐字节相同**.
 
 ROLE=client
 
+# ── 连接与密钥 ──────────────────────────────────────────────────────────────
 # 服务端地址, 可写 IPv4 或域名. 域名由程序在每次重连时重新解析,
 # 服务端地址变了不用重启客户端; 端口要和对方 LISTEN 一致.
 PEER=203.0.113.10:4042
-
-# 上游 DNS 服务器 (两端共用, 逗号分隔); 未指定时只查 8.8.8.8,1.1.1.1,
-# 不读系统 resolv.conf / hosts.
-# DNS_SERVERS=8.8.8.8,1.1.1.1
 
 # 本地源端口. 不要等于对端端口: fakeTCP 旧行为是两端同端口, 那是一条
 # "一眼假"的被动指纹 (真实 TCP 几乎不会 sport==dport). 改这里也要确认
@@ -19,6 +17,11 @@ LOCAL_PORT=51820
 # 相对路径按本目录解析, 整目录搬家不用改这里.
 PSK_FILE=psk
 
+# 上游 DNS 服务器 (两端共用, 逗号分隔); 未指定时只查 8.8.8.8,1.1.1.1,
+# 不读系统 resolv.conf / hosts.
+# DNS_SERVERS=8.8.8.8,1.1.1.1
+
+# ── 本地 SOCKS5 入口 ────────────────────────────────────────────────────────
 # 本地 SOCKS5 UDP ASSOCIATE 入口. 写法 [bind:]port, 省略 bind 即 127.0.0.1.
 # TCP 控制监听与 UDP relay 固定共用这个端口号, 防火墙按 TCP+UDP 一起放行.
 # 示例绑 0.0.0.0: 局域网里的手机/主机也能连; 只给本机用就改成 1080.
@@ -40,14 +43,18 @@ SOCKS5=0.0.0.0:1080
 # 每个连接各自是一条 TCP 流; 隐含客户端 --tcp. 需要服务端 RELAY=1 且 TCP=1.
 # TCP_FORWARD_1=127.0.0.1:27015=203.0.113.10:27015
 # TCP_FORWARD_2=0.0.0.0:27016=1.2.3.4:27016
-# 走 SOCKS5 CONNECT 时开 TCP=1; 每会话并发流上限/idle 同服务端语义.
+
+# ── TCP 流代理 (可选) ──────────────────────────────────────────────────────
+# 打开 --tcp (TCP_FORWARD_N 隐含): 接受 SOCKS5 CONNECT 与 TCP_FORWARD_N 的
+# TCP 流帧, 服务端连真实 TCP 目标; 流帧走记录层, 不经过 FEC.
 # TCP=1
 # TCP_MAX_STREAMS=96
 # TCP_IDLE_MS=1200000
 # TCP_RATE_KBPS=0
 
-# FEC 是客户端策略, 服务端跟随握手. FEC=0 直通 (无块层/FEC, 中继 UDP 仍走
-# RecordPacer/LinkBudget 整形), FEC=1 走块层.
+# ── FEC (客户端策略, 服务端跟随握手) ───────────────────────────────────────
+# FEC=0 直通 (无块层/FEC, 中继 UDP 仍走 RecordPacer/LinkBudget 整形),
+# FEC=1 走块层. 服务端没有 FEC 配置, 块层参数由这里决定并在握手里协商.
 FEC=1
 # 连续流每块数据片数 (关键流固定 k=1).
 # FEC_K=6
@@ -70,6 +77,7 @@ FEC=1
 # critical (强制 k=1 副本) 或 stream (强制块编码).
 # RELAY_CLASS=adaptive
 
+# ── 采样, 判活与周期日志 ───────────────────────────────────────────────────
 # 采样/watch 快照周期默认 min(STATS_MS, LOG_MS), 周期日志默认 10s; 判活超时默认 idle 15s
 # (纯探测/回显 1s PING, 整形/中继/TCP 10Hz PING, 超过 idle 没有认证帧才判死).
 # 服务端 idle 同时是 worker 等 SYN 的时长与认领槽的保留时长; 客户端据此判对端失联.
@@ -84,17 +92,18 @@ FEC=1
 # 路径探测速率上限 (kbps, 0 = 不设上限, 默认 200 Mbps); UDP stream 与 TCP
 # 共用同一份探测速率, 两端需同值.
 # PROBE_MAX_KBPS=200000
-# ga-observer / `ga watch --once` monitor socket; default
-# /run/ga-client-<profile>/monitor.sock; off disables.
+# ga-observer / `ga watch --once` 读取的本地 monitor socket; 默认
+# /run/ga-client-<profile>/monitor.sock; 写 off 关闭.
 # WATCH_SOCKET=off
 
+# ── UDP 流表 ────────────────────────────────────────────────────────────────
 # UDP 流表上限 (默认 96, 两端各自限制, 建议两端配同值). 超过后所有流
-# (含 UDP_FORWARD_N) 按 LRU 淘汰; 与 TCP_MAX_STREAMS 各自独立.
+# (含 UDP_FORWARD_N 产生的) 按 LRU 淘汰; 与 TCP_MAX_STREAMS 各自独立.
 # UDP_MAX_FLOWS=96
 # 流表的空闲回收 (默认 600s). 两端各扫自己那张表, 判定规则必须一致:
 # 一端先回收就会出现"我还在用, 你已经删了"的重建, 源端口随之改变.
-# 服务端 LRU 只在表满 96 时挤掉旧流, 没有新流时出口 socket 会挂在 RELAY_BIND4
-# (回环目标为 127.0.0.1) 上, TTL 收掉的是这种残留; 别把它当安全边界, 也别调到秒级.
+# 服务端 LRU 只在表满时挤掉旧流, 没有新流时出口 socket 会挂在 RELAY_BIND4/6
+# (回环目标为 127.0.0.1 / ::1) 上, TTL 收掉的是这种残留; 别把它当安全边界, 也别调到秒级.
 # FLOW_TTL_MS=600000
 
 # ── 内核 RST 抑制 ──────────────────────────────────────────────────────────

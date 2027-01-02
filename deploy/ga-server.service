@@ -8,9 +8,10 @@ Type=simple
 User=ga
 Group=ga
 WorkingDirectory=/opt/ga
-# ga-observer / `ga watch --once` read the local monitor socket under here.
+# 本机 monitor.sock 目录: ga-observer / ga watch --once 从这里读.
 RuntimeDirectory=ga-server
 RuntimeDirectoryMode=0750
+# 单实例服务端: run.sh 读 /opt/ga/ga.conf 后 exec bin/ga.
 ExecStart=/opt/ga/run.sh
 # run.sh 结尾用 exec 把 PID 换成 ga, 所以 shell 的 trap 不会被触发;
 # 清理交给这个钩子: 主进程以任何方式退出 (正常 / 崩溃 / SIGKILL) 都会执行.
